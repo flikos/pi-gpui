@@ -546,6 +546,36 @@ pub fn branch(workspace: &Path) -> Option<String> {
     (!commit.is_empty()).then(|| commit.to_owned())
 }
 
+/// Local branches of the repository `workspace` is in, in git's own order.
+/// Empty outside one.
+pub fn branches(workspace: &Path) -> Vec<String> {
+    let Ok(output) = git(
+        workspace,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "--sort=refname",
+            "refs/heads",
+        ],
+    ) else {
+        return Vec::new();
+    };
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Switches `workspace` to `branch`. The error is git's own reason: for a
+/// dirty tree it says which files would be overwritten.
+pub fn checkout(workspace: &Path, branch: &str) -> Result<(), String> {
+    git(workspace, &["checkout", branch])
+        .map(|_| ())
+        .map_err(GitError::message)
+}
+
 fn git(directory: &Path, arguments: &[&str]) -> Result<String, GitError> {
     let output = Command::new("git")
         .arg("-C")
@@ -840,6 +870,32 @@ Binary files a/logo.png and b/logo.png differ
             .unwrap();
         let name = branch(&directory).unwrap();
         assert!(!name.is_empty() && name != "HEAD", "got {name:?}");
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn lists_the_local_branches_and_the_one_in_use() {
+        let directory =
+            std::env::temp_dir().join(format!("pi-gpui-branches-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let git = |arguments: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&directory)
+                .args(["-c", "user.name=test", "-c", "user.email=test@test"])
+                .args(arguments)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{arguments:?} failed");
+        };
+        git(&["init", "--quiet"]);
+        git(&["commit", "--quiet", "--allow-empty", "-m", "init"]);
+        git(&["branch", "feature"]);
+        let names = branches(&directory);
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(names.contains(&"feature".to_string()), "{names:?}");
+        let current = branch(&directory).unwrap();
+        assert!(names.contains(&current), "{current:?} is not listed");
         std::fs::remove_dir_all(&directory).unwrap();
     }
 }

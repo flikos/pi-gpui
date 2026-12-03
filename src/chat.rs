@@ -376,6 +376,8 @@ pub struct ChatView {
     workspace: PathBuf,
     /// Branch of the workspace, for the title bar; see `refresh_branch`.
     branch: Option<SharedString>,
+    /// Local branches, for the title bar menu; read with `branch`.
+    branches: Vec<SharedString>,
     session_file: Option<PathBuf>,
     session_name: Option<String>,
     installation: Installation,
@@ -534,6 +536,7 @@ impl ChatView {
             plugin_calls: HashMap::new(),
             workspace,
             branch: None,
+            branches: Vec::new(),
             session_file,
             session_name: None,
             installation,
@@ -650,6 +653,11 @@ impl ChatView {
         self.branch.as_ref()
     }
 
+    /// Local branches of the workspace; empty outside a repository.
+    pub fn branches(&self) -> &[SharedString] {
+        &self.branches
+    }
+
     /// Scrolls to the newest message containing `line` (from session
     /// search), now or once the history has loaded. A line on another branch
     /// of the tree is not in the transcript; then nothing moves.
@@ -661,17 +669,27 @@ impl ChatView {
         cx.notify();
     }
 
-    /// Reads the workspace branch in the background: the title bar shows it.
+    /// Reads the workspace branch and its local branches in the background:
+    /// both are shown in the title bar.
     pub fn refresh_branch(&mut self, cx: &mut Context<Self>) {
         let load = cx.background_spawn({
             let workspace = self.workspace.clone();
-            async move { crate::diff::branch(&workspace) }
+            async move {
+                (
+                    crate::diff::branch(&workspace),
+                    crate::diff::branches(&workspace),
+                )
+            }
         });
         cx.spawn(async move |this, cx| {
-            let branch = load.await.map(SharedString::from);
+            let (branch, branches) = load.await;
+            let branch = branch.map(SharedString::from);
+            let branches: Vec<SharedString> =
+                branches.into_iter().map(SharedString::from).collect();
             this.update(cx, |this, cx| {
-                if this.branch != branch {
+                if this.branch != branch || this.branches != branches {
                     this.branch = branch;
+                    this.branches = branches;
                     cx.notify();
                 }
             })

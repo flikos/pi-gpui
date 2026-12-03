@@ -365,6 +365,8 @@ pub struct HubView {
     files_panel: Entity<FilesPanel>,
     /// Right-click menu of a side panel.
     panel_menu: Option<PanelMenu>,
+    /// Branch menu of the title bar.
+    branch_menu: Option<BranchMenu>,
     /// A dock edge is being dragged.
     resizing_dock: Option<DockSide>,
     /// The chat the panels last followed; they catch up in the next render.
@@ -534,6 +536,7 @@ impl HubView {
             diff_panel,
             files_panel,
             panel_menu: None,
+            branch_menu: None,
             resizing_dock: None,
             panels_follow: None,
             tab_order: Vec::new(),
@@ -2172,6 +2175,110 @@ impl HubView {
         )
         .with_priority(1)
         .into_any_element()
+    }
+
+    /// The local branches of the project, opened from the title bar; a click
+    /// checks one out.
+    fn render_branch_menu(&self, menu: &BranchMenu, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors.clone();
+        let (current, branches) = match &self.active_chat {
+            Some(chat) => {
+                let chat = chat.read(cx);
+                (chat.branch().cloned(), chat.branches().to_vec())
+            }
+            None => (None, Vec::new()),
+        };
+        if branches.is_empty() {
+            return div().into_any_element();
+        }
+        let mut items = Vec::new();
+        for (index, branch) in branches.into_iter().enumerate() {
+            let selected = current.as_ref() == Some(&branch);
+            let target = branch.clone();
+            items.push(
+                h_flex()
+                    .id(("branch-menu-item", index))
+                    .h(px(28.))
+                    .px(px(8.))
+                    .gap(px(8.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(colors.element_hover))
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Label::new(branch).size(LabelSize::Small)),
+                    )
+                    .when(selected, |this| {
+                        this.child(
+                            Icon::new(IconName::Check)
+                                .size(IconSize::XSmall)
+                                .color(Color::Accent),
+                        )
+                    })
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.switch_branch(target.clone(), cx)),
+                    )
+                    .into_any_element(),
+            );
+        }
+        deferred(
+            anchored().position(menu.position).child(
+                v_flex()
+                    .id("branch-menu")
+                    .w(px(220.))
+                    .max_h(px(320.))
+                    .overflow_y_scroll()
+                    .p(px(4.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.elevated_surface_background)
+                    .shadow_lg()
+                    .occlude()
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.branch_menu = None;
+                        cx.notify();
+                    }))
+                    .children(items),
+            ),
+        )
+        .with_priority(1)
+        .into_any_element()
+    }
+
+    /// Runs `git checkout` off the UI thread; git's own refusal (dirty tree) is
+    /// shown as a notice instead of a panic.
+    fn switch_branch(&mut self, branch: SharedString, cx: &mut Context<Self>) {
+        let Some(chat) = self.active_chat.clone() else {
+            return;
+        };
+        self.branch_menu = None;
+        let workspace = chat.read(cx).workspace().to_path_buf();
+        let name = branch.clone();
+        let run = cx.background_spawn(async move { crate::diff::checkout(&workspace, &name) });
+        cx.spawn(async move |this, cx| {
+            let result = run.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    // Another branch means other files on disk.
+                    Ok(()) => {
+                        chat.update(cx, |chat, cx| chat.refresh_branch(cx));
+                        this.refresh_diff(cx);
+                        this.refresh_files(cx);
+                    }
+                    Err(message) => {
+                        this.notice = Some((
+                            format!("Could not switch to {branch}: {message}"),
+                            Color::Warning,
+                        ));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// What the macOS menu bar holds, for platforms without one.
@@ -4456,8 +4563,17 @@ impl HubView {
 
         let (breadcrumb, status) = match &self.active_chat {
             Some(chat) => {
-                let chat = chat.read(cx);
-                let workspace = chat.workspace();
+                // Read before the listeners below take the context mutably.
+                let (workspace, title, chat_status, branch) = {
+                    let chat = chat.read(cx);
+                    (
+                        chat.workspace().to_path_buf(),
+                        chat.title(),
+                        chat.status(),
+                        chat.branch().cloned(),
+                    )
+                };
+                let workspace = workspace.as_path();
                 let workspace_name = workspace
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
@@ -4479,13 +4595,17 @@ impl HubView {
                                 .color(Color::Muted),
                         ),
                     )
-                    .when_some(chat.branch().cloned(), |this, branch| {
+                    .when_some(branch, |this, branch| {
                         this.child(
                             h_flex()
                                 .id("title-branch")
                                 .flex_none()
                                 .gap(px(4.))
-                                .tooltip(Tooltip::text("Current branch"))
+                                .px(px(3.))
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(colors.element_hover))
+                                .tooltip(Tooltip::text("Switch branch"))
                                 .child(
                                     Icon::new(IconName::Fork)
                                         .size(IconSize::XSmall)
@@ -4495,7 +4615,13 @@ impl HubView {
                                     Label::new(branch)
                                         .size(LabelSize::Small)
                                         .color(Color::Muted),
-                                ),
+                                )
+                                .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                                    this.branch_menu = Some(BranchMenu {
+                                        position: event.position(),
+                                    });
+                                    cx.notify();
+                                })),
                         )
                     })
                     .child(
@@ -4505,7 +4631,7 @@ impl HubView {
                     )
                     .child(
                         div().min_w(px(0.)).child(
-                            Label::new(chat.title())
+                            Label::new(title)
                                 .size(LabelSize::Small)
                                 .weight(FontWeight::MEDIUM)
                                 .color(text_color)
@@ -4513,7 +4639,7 @@ impl HubView {
                         ),
                     )
                     .into_any_element();
-                let status = match chat.status() {
+                let status = match chat_status {
                     ChatStatus::Busy => h_flex()
                         .gap(px(6.))
                         .child(Spinner::new().size(IconSize::XSmall).color(Color::Accent))
@@ -5018,6 +5144,11 @@ impl Render for HubView {
                     .map(|menu| self.render_panel_menu(menu, cx)),
             )
             .children(
+                self.branch_menu
+                    .as_ref()
+                    .map(|menu| self.render_branch_menu(menu, cx)),
+            )
+            .children(
                 self.app_menu
                     .map(|position| self.render_app_menu(position, cx)),
             );
@@ -5077,6 +5208,11 @@ fn render_window_controls(window: &Window) -> Option<AnyElement> {
 
 struct PanelMenu {
     kind: PanelKind,
+    position: Point<Pixels>,
+}
+
+/// Local branches of the active session's project, opened from the title bar.
+struct BranchMenu {
     position: Point<Pixels>,
 }
 
