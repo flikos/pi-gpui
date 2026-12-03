@@ -530,6 +530,22 @@ impl GitError {
     }
 }
 
+/// The branch `workspace` is on, or the short commit when HEAD is detached.
+/// None outside a repository: the title bar then shows no branch.
+pub fn branch(workspace: &Path) -> Option<String> {
+    // Works before the first commit too, unlike `rev-parse --abbrev-ref`, which
+    // says "HEAD" until then.
+    if let Ok(name) = git(workspace, &["symbolic-ref", "--short", "-q", "HEAD"]) {
+        let name = name.trim();
+        if !name.is_empty() {
+            return Some(name.to_owned());
+        }
+    }
+    let commit = git(workspace, &["rev-parse", "--short", "HEAD"]).ok()?;
+    let commit = commit.trim();
+    (!commit.is_empty()).then(|| commit.to_owned())
+}
+
 fn git(directory: &Path, arguments: &[&str]) -> Result<String, GitError> {
     let output = Command::new("git")
         .arg("-C")
@@ -809,5 +825,21 @@ Binary files a/logo.png and b/logo.png differ
         assert_eq!(files[3].path, "c d.txt");
         assert_eq!(files[3].old_path.as_deref(), Some("a b.txt"));
         assert!(files[4].binary);
+    }
+
+    #[test]
+    fn reads_the_branch_and_nothing_outside_a_repository() {
+        let directory = std::env::temp_dir().join(format!("pi-gpui-branch-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        assert_eq!(branch(&directory), None, "a plain folder has no branch");
+        Command::new("git")
+            .arg("init")
+            .arg("--quiet")
+            .arg(&directory)
+            .status()
+            .unwrap();
+        let name = branch(&directory).unwrap();
+        assert!(!name.is_empty() && name != "HEAD", "got {name:?}");
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 }

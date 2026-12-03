@@ -374,6 +374,8 @@ pub struct ChatView {
     /// pi commands sent for plugins, by request id.
     plugin_calls: HashMap<String, remote::PluginCall>,
     workspace: PathBuf,
+    /// Branch of the workspace, for the title bar; see `refresh_branch`.
+    branch: Option<SharedString>,
     session_file: Option<PathBuf>,
     session_name: Option<String>,
     installation: Installation,
@@ -531,6 +533,7 @@ impl ChatView {
             handle: remote::next_handle(),
             plugin_calls: HashMap::new(),
             workspace,
+            branch: None,
             session_file,
             session_name: None,
             installation,
@@ -596,6 +599,7 @@ impl ChatView {
             focus_prompt: false,
         };
         this.start_process(cx);
+        this.refresh_branch(cx);
         this
     }
 
@@ -641,6 +645,11 @@ impl ChatView {
         &self.workspace
     }
 
+    /// Branch the workspace is on; none outside a repository.
+    pub fn branch(&self) -> Option<&SharedString> {
+        self.branch.as_ref()
+    }
+
     /// Scrolls to the newest message containing `line` (from session
     /// search), now or once the history has loaded. A line on another branch
     /// of the tree is not in the transcript; then nothing moves.
@@ -650,6 +659,25 @@ impl ChatView {
             self.apply_reveal();
         }
         cx.notify();
+    }
+
+    /// Reads the workspace branch in the background: the title bar shows it.
+    pub fn refresh_branch(&mut self, cx: &mut Context<Self>) {
+        let load = cx.background_spawn({
+            let workspace = self.workspace.clone();
+            async move { crate::diff::branch(&workspace) }
+        });
+        cx.spawn(async move |this, cx| {
+            let branch = load.await.map(SharedString::from);
+            this.update(cx, |this, cx| {
+                if this.branch != branch {
+                    this.branch = branch;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Starts reading the header of every linked session file not seen yet.
@@ -1072,6 +1100,8 @@ impl ChatView {
             cx.emit(ChatEvent::Changed);
         }
         if settled || std::mem::take(&mut self.forked) {
+            // The agent may have committed or switched branch.
+            self.refresh_branch(cx);
             cx.emit(ChatEvent::Settled);
         }
         cx.notify();

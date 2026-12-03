@@ -500,6 +500,10 @@ impl HubView {
         cx.observe_window_activation(window, |this: &mut Self, window, cx| {
             if window.is_window_active() {
                 this.refresh_visible_panels(cx);
+                // A checkout in a terminal changes the branch, not the files.
+                if let Some(chat) = &this.active_chat {
+                    chat.update(cx, |chat, cx| chat.refresh_branch(cx));
+                }
             }
         })
         .detach();
@@ -4475,6 +4479,25 @@ impl HubView {
                                 .color(Color::Muted),
                         ),
                     )
+                    .when_some(chat.branch().cloned(), |this, branch| {
+                        this.child(
+                            h_flex()
+                                .id("title-branch")
+                                .flex_none()
+                                .gap(px(4.))
+                                .tooltip(Tooltip::text("Current branch"))
+                                .child(
+                                    Icon::new(IconName::Fork)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Muted),
+                                )
+                                .child(
+                                    Label::new(branch)
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted),
+                                ),
+                        )
+                    })
                     .child(
                         Icon::new(IconName::ChevronRight)
                             .size(IconSize::XSmall)
