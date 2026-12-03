@@ -372,6 +372,8 @@ pub struct HubView {
     /// Left edge of the branch chip, measured in the last frame: the menu opens
     /// exactly under it, not under the pointer.
     branch_chip_left: Rc<Cell<f32>>,
+    /// Keeps the hub redrawing while the branch filter changes.
+    _branch_filter_subscription: Option<Subscription>,
     /// A dock edge is being dragged.
     resizing_dock: Option<DockSide>,
     /// The chat the panels last followed; they catch up in the next render.
@@ -543,6 +545,7 @@ impl HubView {
             panel_menu: None,
             branch_menu: None,
             branch_chip_left: Rc::new(Cell::new(TRAFFIC_LIGHT_PADDING)),
+            _branch_filter_subscription: None,
             resizing_dock: None,
             panels_follow: None,
             tab_order: Vec::new(),
@@ -2197,8 +2200,13 @@ impl HubView {
         if branches.is_empty() {
             return div().into_any_element();
         }
+        let needle = menu.filter.read(cx).text().to_lowercase();
         let mut items = Vec::new();
-        for (index, branch) in branches.into_iter().enumerate() {
+        for (index, branch) in branches
+            .into_iter()
+            .filter(|branch| branch.to_lowercase().contains(&needle))
+            .enumerate()
+        {
             let selected = current.as_ref() == Some(&branch);
             let target = branch.clone();
             items.push(
@@ -2244,8 +2252,19 @@ impl HubView {
                     .occlude()
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                         this.branch_menu = None;
+                        this._branch_filter_subscription = None;
                         cx.notify();
                     }))
+                    .child(div().w_full().pb(px(4.)).child(menu.filter.clone()))
+                    .when(items.is_empty(), |this| {
+                        this.child(
+                            div().px(px(8.)).py(px(4.)).child(
+                                Label::new("No branch matches")
+                                    .size(LabelSize::Small)
+                                    .color(Color::Placeholder),
+                            ),
+                        )
+                    })
                     .children(items),
             ),
         )
@@ -4669,13 +4688,21 @@ impl HubView {
                                                 .size(LabelSize::Small)
                                                 .color(Color::Muted),
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            let filter = cx.new(|cx| {
+                                                TextInput::single_line("Filter branches", cx)
+                                            });
+                                            this._branch_filter_subscription =
+                                                Some(cx.observe(&filter, |_, _, cx| cx.notify()));
+                                            let focus = filter.read(cx).focus_handle(cx);
                                             this.branch_menu = Some(BranchMenu {
                                                 position: point(
                                                     px(this.branch_chip_left.get()),
                                                     px(TITLE_BAR_HEIGHT),
                                                 ),
+                                                filter,
                                             });
+                                            window.focus(&focus);
                                             cx.notify();
                                         })),
                                 ),
@@ -5287,6 +5314,8 @@ struct PanelMenu {
 /// Local branches of the active session's project, opened from the title bar.
 struct BranchMenu {
     position: Point<Pixels>,
+    /// Narrows the list as the user types.
+    filter: Entity<TextInput>,
 }
 
 fn load_docks(path: &Path) -> Docks {
