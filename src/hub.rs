@@ -4597,7 +4597,8 @@ impl HubView {
             Color::Muted
         };
 
-        let (breadcrumb, status) = match &self.active_chat {
+        // The session name sits in the middle of the bar, the project on the left.
+        let (breadcrumb, centre, status) = match &self.active_chat {
             Some(chat) => {
                 // Read before the listeners below take the context mutably.
                 let (workspace, title, chat_status, branch) = {
@@ -4660,20 +4661,12 @@ impl HubView {
                                 })),
                         )
                     })
-                    .child(
-                        Icon::new(IconName::ChevronRight)
-                            .size(IconSize::XSmall)
-                            .color(Color::Placeholder),
-                    )
-                    .child(
-                        div().min_w(px(0.)).child(
-                            Label::new(title)
-                                .size(LabelSize::Small)
-                                .weight(FontWeight::MEDIUM)
-                                .color(text_color)
-                                .truncate(),
-                        ),
-                    )
+                    .into_any_element();
+                let centre = Label::new(title)
+                    .size(LabelSize::Small)
+                    .weight(FontWeight::MEDIUM)
+                    .color(text_color)
+                    .truncate()
                     .into_any_element();
                 let status = match chat_status {
                     ChatStatus::Busy => h_flex()
@@ -4697,13 +4690,14 @@ impl HubView {
                                 .color(Color::Muted),
                         ),
                 };
-                (breadcrumb, Some(status))
+                (breadcrumb, Some(centre), Some(status))
             }
             None => (
                 Label::new("Pi GPUI")
                     .size(LabelSize::Small)
                     .color(Color::Placeholder)
                     .into_any_element(),
+                None,
                 None,
             ),
         };
@@ -4714,17 +4708,20 @@ impl HubView {
         } else {
             None
         };
-        let (breadcrumb, status) = if let Some(title) = page_title {
+        let (breadcrumb, centre, status) = if let Some(title) = page_title {
             (
-                Label::new(title)
-                    .size(LabelSize::Small)
-                    .weight(FontWeight::MEDIUM)
-                    .color(text_color)
-                    .into_any_element(),
+                div().into_any_element(),
+                Some(
+                    Label::new(title)
+                        .size(LabelSize::Small)
+                        .weight(FontWeight::MEDIUM)
+                        .color(text_color)
+                        .into_any_element(),
+                ),
                 None,
             )
         } else {
-            (breadcrumb, status)
+            (breadcrumb, centre, status)
         };
 
         let plugin_statuses: Vec<AnyElement> = self
@@ -4826,6 +4823,20 @@ impl HubView {
                     .gap(px(12.))
                     .children(self.render_dock_toggle(DockSide::Left, cx))
                     .child(div().flex_1().min_w(px(0.)).flex().child(breadcrumb))
+                    // No id and no handlers: the window still drags from here.
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(0.))
+                            .bottom(px(0.))
+                            .left(px(0.))
+                            .right(px(0.))
+                            .px(px(160.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(div().min_w(px(0.)).children(centre)),
+                    )
                     .children(plugin_statuses)
                     .children(status)
                     .children(self.render_update_chip(cx))
