@@ -13,8 +13,8 @@ use std::rc::Rc;
 use gpui::{
     AnyElement, AnyView, App, ClickEvent, Context, ElementId, Entity, FocusHandle, Focusable,
     FontWeight, KeyBinding, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    Pixels, Point, SharedString, StyleRefinement, Subscription, Task, Window, WindowControlArea,
-    actions, anchored, deferred, div, point, px,
+    Pixels, Point, ScrollHandle, SharedString, StyleRefinement, Subscription, Task, Window,
+    WindowControlArea, actions, anchored, deferred, div, point, px,
 };
 use serde_json::{Value, json};
 
@@ -57,7 +57,8 @@ actions!(
         CloseSessionSearch,
         ToggleSearchCase,
         ToggleSearchWord,
-        ToggleSearchRegex
+        ToggleSearchRegex,
+        CloseBranchMenu
     ]
 );
 
@@ -73,6 +74,7 @@ pub struct SelectSession {
 
 const KEY_CONTEXT: &str = "Hub";
 const RENAME_CONTEXT: &str = "SessionRename";
+const BRANCH_MENU_CONTEXT: &str = "BranchMenu";
 const SETTINGS_FIELD_CONTEXT: &str = "SettingsField";
 /// The "Wide" choice of the chat width setting, in pixels.
 const WIDE_CONTENT_WIDTH: f32 = 1200.;
@@ -102,6 +104,7 @@ pub fn bind_keys(cx: &mut App) {
             Some(KEY_CONTEXT),
         ),
         KeyBinding::new("escape", CancelRename, Some(RENAME_CONTEXT)),
+        KeyBinding::new("escape", CloseBranchMenu, Some(BRANCH_MENU_CONTEXT)),
         KeyBinding::new(
             &crate::keys::binding("cmd-,"),
             OpenSettings,
@@ -2186,28 +2189,37 @@ impl HubView {
         .into_any_element()
     }
 
-    /// The local branches of the project, opened from the title bar; a click
-    /// checks one out.
-    fn render_branch_menu(&self, menu: &BranchMenu, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors.clone();
-        let (current, branches) = match &self.active_chat {
-            Some(chat) => {
-                let chat = chat.read(cx);
-                (chat.branch().cloned(), chat.branches().to_vec())
-            }
-            None => (None, Vec::new()),
+    /// The branches the filter lets through, in git's order.
+    fn branch_matches(&self, cx: &App) -> Vec<SharedString> {
+        let (needle, branches) = match (&self.active_chat, &self.branch_menu) {
+            (Some(chat), Some(menu)) => (
+                menu.filter.read(cx).text().to_lowercase(),
+                chat.read(cx).branches().to_vec(),
+            ),
+            _ => return Vec::new(),
         };
-        if branches.is_empty() {
-            return div().into_any_element();
-        }
-        let needle = menu.filter.read(cx).text().to_lowercase();
-        let mut items = Vec::new();
-        for (index, branch) in branches
+        branches
             .into_iter()
             .filter(|branch| branch.to_lowercase().contains(&needle))
-            .enumerate()
-        {
-            let selected = current.as_ref() == Some(&branch);
+            .collect()
+    }
+
+    /// The local branches of the project, opened from the title bar; a click
+    /// or Enter checks one out, the arrows move the highlighted row.
+    fn render_branch_menu(&self, menu: &BranchMenu, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors.clone();
+        let current = self
+            .active_chat
+            .as_ref()
+            .and_then(|chat| chat.read(cx).branch().cloned());
+        let matches = self.branch_matches(cx);
+        if matches.is_empty() && menu.filter.read(cx).text().is_empty() {
+            return div().into_any_element();
+        }
+        let highlighted = menu.selected.min(matches.len().saturating_sub(1));
+        let mut items = Vec::new();
+        for (index, branch) in matches.into_iter().enumerate() {
+            let checked = current.as_ref() == Some(&branch);
             let target = branch.clone();
             items.push(
                 h_flex()
@@ -2217,13 +2229,16 @@ impl HubView {
                     .gap(px(8.))
                     .rounded(px(5.))
                     .cursor_pointer()
+                    .when(index == highlighted, |this| {
+                        this.bg(colors.element_selected)
+                    })
                     .hover(|style| style.bg(colors.element_hover))
                     .child(
                         div()
                             .flex_1()
                             .child(Label::new(branch).size(LabelSize::Small)),
                     )
-                    .when(selected, |this| {
+                    .when(checked, |this| {
                         this.child(
                             Icon::new(IconName::Check)
                                 .size(IconSize::XSmall)
@@ -2241,8 +2256,6 @@ impl HubView {
                 v_flex()
                     .id("branch-menu")
                     .w(px(220.))
-                    .max_h(px(320.))
-                    .overflow_y_scroll()
                     .p(px(4.))
                     .rounded(px(8.))
                     .border_1()
@@ -2250,26 +2263,77 @@ impl HubView {
                     .bg(colors.elevated_surface_background)
                     .shadow_lg()
                     .occlude()
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.branch_menu = None;
-                        this._branch_filter_subscription = None;
-                        cx.notify();
+                    .key_context(BRANCH_MENU_CONTEXT)
+                    .on_action(
+                        cx.listener(|this, _: &CloseBranchMenu, _, cx| this.close_branch_menu(cx)),
+                    )
+                    .on_action(cx.listener(|this, _: &crate::chat::Submit, _, cx| {
+                        this.switch_to_selected_branch(cx)
                     }))
+                    .capture_action(cx.listener(|this, _: &crate::text_input::Up, _, cx| {
+                        this.move_branch_selection(-1, cx)
+                    }))
+                    .capture_action(cx.listener(|this, _: &crate::text_input::Down, _, cx| {
+                        this.move_branch_selection(1, cx)
+                    }))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_branch_menu(cx)))
                     .child(div().w_full().pb(px(4.)).child(menu.filter.clone()))
-                    .when(items.is_empty(), |this| {
-                        this.child(
-                            div().px(px(8.)).py(px(4.)).child(
-                                Label::new("No branch matches")
-                                    .size(LabelSize::Small)
-                                    .color(Color::Placeholder),
-                            ),
-                        )
-                    })
-                    .children(items),
+                    .child(
+                        div()
+                            .id("branch-menu-list")
+                            .w_full()
+                            .max_h(px(320.))
+                            .overflow_y_scroll()
+                            .track_scroll(&menu.list_scroll)
+                            .when(items.is_empty(), |this| {
+                                this.child(
+                                    div().px(px(8.)).py(px(4.)).child(
+                                        Label::new("No branch matches")
+                                            .size(LabelSize::Small)
+                                            .color(Color::Placeholder),
+                                    ),
+                                )
+                            })
+                            .children(items),
+                    ),
             ),
         )
         .with_priority(1)
         .into_any_element()
+    }
+
+    fn close_branch_menu(&mut self, cx: &mut Context<Self>) {
+        self.branch_menu = None;
+        self._branch_filter_subscription = None;
+        cx.notify();
+    }
+
+    /// Moves the highlighted row and keeps it in view.
+    fn move_branch_selection(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let count = self.branch_matches(cx).len();
+        if count == 0 {
+            return;
+        }
+        let Some(menu) = self.branch_menu.as_mut() else {
+            return;
+        };
+        let last = (count - 1) as i32;
+        menu.selected = (menu.selected as i32 + delta).clamp(0, last) as usize;
+        menu.list_scroll.scroll_to_item(menu.selected);
+        cx.notify();
+    }
+
+    /// Enter: the highlighted branch, or the first one the filter lets through.
+    fn switch_to_selected_branch(&mut self, cx: &mut Context<Self>) {
+        let matches = self.branch_matches(cx);
+        let Some(menu) = &self.branch_menu else {
+            return;
+        };
+        let index = menu.selected.min(matches.len().saturating_sub(1));
+        let Some(branch) = matches.get(index).cloned() else {
+            return;
+        };
+        self.switch_branch(branch, cx);
     }
 
     /// Runs `git checkout` off the UI thread; git's own refusal (dirty tree) is
@@ -2279,6 +2343,7 @@ impl HubView {
             return;
         };
         self.branch_menu = None;
+        self._branch_filter_subscription = None;
         let workspace = chat.read(cx).workspace().to_path_buf();
         let name = branch.clone();
         let run = cx.background_spawn(async move { crate::diff::checkout(&workspace, &name) });
@@ -4693,7 +4758,12 @@ impl HubView {
                                                 TextInput::single_line("Filter branches", cx)
                                             });
                                             this._branch_filter_subscription =
-                                                Some(cx.observe(&filter, |_, _, cx| cx.notify()));
+                                                Some(cx.observe(&filter, |this, _, cx| {
+                                                    if let Some(menu) = &mut this.branch_menu {
+                                                        menu.selected = 0;
+                                                    }
+                                                    cx.notify();
+                                                }));
                                             let focus = filter.read(cx).focus_handle(cx);
                                             this.branch_menu = Some(BranchMenu {
                                                 position: point(
@@ -4701,6 +4771,8 @@ impl HubView {
                                                     px(TITLE_BAR_HEIGHT),
                                                 ),
                                                 filter,
+                                                selected: 0,
+                                                list_scroll: ScrollHandle::new(),
                                             });
                                             window.focus(&focus);
                                             cx.notify();
@@ -5316,6 +5388,10 @@ struct BranchMenu {
     position: Point<Pixels>,
     /// Narrows the list as the user types.
     filter: Entity<TextInput>,
+    /// Row the arrows point at, an index into the filtered list.
+    selected: usize,
+    /// Keeps the selected row in view while the arrows move it.
+    list_scroll: ScrollHandle,
 }
 
 fn load_docks(path: &Path) -> Docks {
