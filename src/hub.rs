@@ -2231,12 +2231,20 @@ impl HubView {
                     .cursor_pointer()
                     .when(index == highlighted, |this| {
                         this.bg(colors.element_selected)
+                            .border_l_2()
+                            .border_color(colors.text_accent)
                     })
                     .hover(|style| style.bg(colors.element_hover))
                     .child(
                         div()
                             .flex_1()
-                            .child(Label::new(branch).size(LabelSize::Small)),
+                            .child(Label::new(branch).size(LabelSize::Small).color(
+                                if index == highlighted {
+                                    Color::Accent
+                                } else {
+                                    Color::Default
+                                },
+                            )),
                     )
                     .when(checked, |this| {
                         this.child(
