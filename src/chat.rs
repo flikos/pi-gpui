@@ -606,6 +606,10 @@ impl ChatView {
         this
     }
 
+    pub fn composer_text(&self, cx: &App) -> SharedString {
+        self.composer.read(cx).text()
+    }
+
     pub fn composer_focus_handle(&self, cx: &App) -> FocusHandle {
         self.composer.read(cx).focus_handle(cx)
     }

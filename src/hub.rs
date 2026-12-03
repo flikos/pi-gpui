@@ -32,6 +32,7 @@ use crate::plugins::{
 use crate::sessions::{self, SessionSummary};
 use crate::settings::{self, Settings};
 use crate::text_input::TextInput;
+use crate::terminal;
 use crate::ui::AnimationTicker;
 use crate::ui::prelude::*;
 use crate::updater::{AutoUpdater, UpdateStatus};
@@ -60,7 +61,8 @@ actions!(
         ToggleSearchRegex,
         CloseBranchMenu,
         ToggleTerminal,
-        NewTerminal
+        NewTerminal,
+        AddTerminalSelection
     ]
 );
 
@@ -183,7 +185,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-~", NewTerminal, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-shift-`", NewTerminal, Some(KEY_CONTEXT)),
     ]);
-
+    // Add the terminal selection to the message, like copy in a terminal.
+    cx.bind_keys([KeyBinding::new(
+        &crate::keys::binding("cmd-shift-a"),
+        AddTerminalSelection,
+        Some(terminal::KEY_CONTEXT),
+    )]);
 }
 
 enum InstallationState {

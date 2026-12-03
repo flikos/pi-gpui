@@ -9,9 +9,10 @@ use gpui::{
 };
 
 use super::{
-    HubView, NewTerminal, TERMINAL_HEADER_HEIGHT, TERMINAL_MAX_SHARE, TERMINAL_MIN_HEIGHT,
-    ToggleTerminal,
+    AddTerminalSelection, HubView, NewTerminal, TERMINAL_HEADER_HEIGHT, TERMINAL_MAX_SHARE,
+    TERMINAL_MIN_HEIGHT, ToggleTerminal,
 };
+use crate::plugins::PluginEvent;
 use crate::terminal::{TerminalEvent, TerminalView};
 use crate::ui::prelude::*;
 
@@ -140,6 +141,34 @@ impl HubView {
         cx.notify();
     }
 
+    /// "Add to chat": the terminal selection goes into the composer as a code
+    /// block.
+    pub(super) fn add_terminal_selection(
+        &mut self,
+        _: &AddTerminalSelection,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(text) = self
+            .active_terminal(cx)
+            .and_then(|terminal| terminal.read(cx).selection_text())
+        else {
+            return;
+        };
+        let Some(chat) = self.active_chat.clone() else {
+            return;
+        };
+        let after_text = !chat.read(cx).composer_text(cx).trim().is_empty();
+        let edit = PluginEvent::ComposerInsert {
+            text: fenced(&text, after_text),
+            replace_last: false,
+            space_before: false,
+        };
+        chat.update(cx, |chat, cx| chat.apply_plugin_edit(&edit, cx));
+        self.focus_active_chat = true;
+        cx.notify();
+    }
+
     pub(super) fn render_terminal_drawer(
         &mut self,
         window: &mut Window,
@@ -160,6 +189,7 @@ impl HubView {
         };
         let colors = cx.theme().colors.clone();
         let active = tabs.active().cloned()?;
+        let has_selection = active.read(cx).selection_text().is_some();
         let several = tabs.tabs.len() > 1;
         let chips = tabs.tabs.iter().enumerate().map(|(index, (view, _))| {
             let is_active = index == tabs.active;
@@ -233,6 +263,21 @@ impl HubView {
                     })),
             )
             .child(div().flex_1())
+            .when(has_selection, |this| {
+                this.child(
+                    Button::new("terminal-add-to-chat", "Add to chat")
+                        .icon(IconName::Plus)
+                        .style(ButtonStyle::Subtle)
+                        .size(ButtonSize::Compact)
+                        .tooltip(Tooltip::with_optional_keys(
+                            "Add the selection to the message as a code block",
+                            Some(crate::keys::label("cmd-shift-a").into()),
+                        ))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.add_terminal_selection(&AddTerminalSelection, window, cx)
+                        })),
+                )
+            })
             .child(
                 IconButton::new("terminal-hide", IconName::ChevronDown)
                     .size(ButtonSize::Compact)
@@ -287,5 +332,26 @@ impl HubView {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+/// A terminal excerpt as a fenced block, on its own lines; a longer fence when
+/// the text itself holds one.
+fn fenced(text: &str, after_text: bool) -> String {
+    let text = text.trim_end();
+    let fence = if text.contains("```") { "````" } else { "```" };
+    let before = if after_text { "\n" } else { "" };
+    format!("{before}{fence}\n{text}\n{fence}\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fenced;
+
+    #[test]
+    fn selections_become_code_blocks() {
+        assert_eq!(fenced("git status\n\n", false), "```\ngit status\n```\n");
+        assert_eq!(fenced("ls", true), "\n```\nls\n```\n");
+        assert_eq!(fenced("a ``` b", false), "````\na ``` b\n````\n");
     }
 }
