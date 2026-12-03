@@ -4,9 +4,11 @@
 //! Every opened session owns its own pi process. Switching between them never
 //! stops work; closing the app closes stdin of each process.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use gpui::{
     AnyElement, AnyView, App, ClickEvent, Context, ElementId, Entity, FocusHandle, Focusable,
@@ -367,6 +369,10 @@ pub struct HubView {
     panel_menu: Option<PanelMenu>,
     /// Branch menu of the title bar.
     branch_menu: Option<BranchMenu>,
+    /// Where the title bar's left and right groups end, measured in the last
+    /// frame: the session name is centered and truncates to the room between.
+    title_left_end: Rc<Cell<f32>>,
+    title_right_start: Rc<Cell<f32>>,
     /// A dock edge is being dragged.
     resizing_dock: Option<DockSide>,
     /// The chat the panels last followed; they catch up in the next render.
@@ -537,6 +543,8 @@ impl HubView {
             files_panel,
             panel_menu: None,
             branch_menu: None,
+            title_left_end: Rc::new(Cell::new(0.)),
+            title_right_start: Rc::new(Cell::new(f32::MAX)),
             resizing_dock: None,
             panels_follow: None,
             tab_order: Vec::new(),
@@ -4724,6 +4732,15 @@ impl HubView {
             (breadcrumb, centre, status)
         };
 
+        // The name is centered in the window; it may only use the room the two
+        // groups leave, measured in the previous frame.
+        let centre_x = f32::from(window.bounds().size.width) / 2.;
+        let title_room = ((centre_x - self.title_left_end.get())
+            .min(self.title_right_start.get() - centre_x)
+            * 2.
+            - 16.)
+            .max(64.);
+
         let plugin_statuses: Vec<AnyElement> = self
             .plugins
             .read(cx)
@@ -4822,7 +4839,25 @@ impl HubView {
                     .pr(px(10.))
                     .gap(px(12.))
                     .children(self.render_dock_toggle(DockSide::Left, cx))
-                    .child(div().flex_1().min_w(px(0.)).flex().child(breadcrumb))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .on_children_prepainted({
+                                let end = self.title_left_end.clone();
+                                move |bounds, _, _| {
+                                    let right = bounds
+                                        .iter()
+                                        .map(|bound| {
+                                            f32::from(bound.origin.x) + f32::from(bound.size.width)
+                                        })
+                                        .fold(0., f32::max);
+                                    end.set(right);
+                                }
+                            })
+                            .child(breadcrumb),
+                    )
                     // No id and no handlers: the window still drags from here.
                     .child(
                         div()
@@ -4831,75 +4866,98 @@ impl HubView {
                             .bottom(px(0.))
                             .left(px(0.))
                             .right(px(0.))
-                            .px(px(160.))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(div().min_w(px(0.)).children(centre)),
+                            .child(div().min_w(px(0.)).max_w(px(title_room)).children(centre)),
                     )
-                    .children(plugin_statuses)
-                    .children(status)
-                    .children(self.render_update_chip(cx))
-                    .when(
-                        !self.workspaces.iter().all(|entry| entry.chats.is_empty()),
-                        |this| {
-                            this.child(
-                                IconButton::new("reload-sessions", IconName::Refresh)
-                                    .loading(self.reloading_sessions)
-                                    .tooltip(Tooltip::with_keys("Reload all open sessions", "⌘⇧R"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.reload_sessions(&ReloadSessions, window, cx)
-                                    })),
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .gap(px(12.))
+                            .on_children_prepainted({
+                                let start = self.title_right_start.clone();
+                                move |bounds, _, _| {
+                                    let left = bounds
+                                        .iter()
+                                        .map(|bound| f32::from(bound.origin.x))
+                                        .fold(f32::MAX, f32::min);
+                                    start.set(left);
+                                }
+                            })
+                            .children(plugin_statuses)
+                            .children(status)
+                            .children(self.render_update_chip(cx))
+                            .when(
+                                !self.workspaces.iter().all(|entry| entry.chats.is_empty()),
+                                |this| {
+                                    this.child(
+                                        IconButton::new("reload-sessions", IconName::Refresh)
+                                            .loading(self.reloading_sessions)
+                                            .tooltip(Tooltip::with_keys(
+                                                "Reload all open sessions",
+                                                "⌘⇧R",
+                                            ))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.reload_sessions(&ReloadSessions, window, cx)
+                                            })),
+                                    )
+                                },
                             )
-                        },
-                    )
-                    .when_some(self.active_chat.clone(), |this, chat| {
-                        this.child(
-                            IconButton::new("session-tree", IconName::ListTree)
-                                .tooltip(Tooltip::with_keys("Session tree", "⌘⇧T"))
-                                .on_click(move |_, window, cx| {
-                                    chat.update(cx, |chat, cx| chat.toggle_tree(window, cx))
-                                }),
-                        )
-                    })
-                    .child({
-                        let expanded = cx.global::<DetailsExpanded>().expanded;
-                        IconButton::new(
-                            "toggle-details",
-                            if expanded {
-                                IconName::Eye
-                            } else {
-                                IconName::EyeOff
-                            },
-                        )
-                        .tooltip(Tooltip::with_keys(
-                            if expanded {
-                                "Collapse step details"
-                            } else {
-                                "Expand step details"
-                            },
-                            "⌘⇧E",
-                        ))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_details(&ToggleDetails, window, cx)
-                        }))
-                    })
-                    .children(self.render_dock_toggle(DockSide::Right, cx))
-                    .when(!cfg!(target_os = "macos"), |this| {
-                        this.child(
-                            IconButton::new("app-menu", IconName::Ellipsis)
-                                .toggle_state(self.app_menu.is_some())
-                                .tooltip(Tooltip::text("Settings and more"))
-                                .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
-                                    // Below the button, right edges roughly aligned.
-                                    let click = event.position();
-                                    this.app_menu =
-                                        Some(point(click.x + px(14.), click.y + px(18.)));
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .children(render_window_controls(window)),
+                            .when_some(self.active_chat.clone(), |this, chat| {
+                                this.child(
+                                    IconButton::new("session-tree", IconName::ListTree)
+                                        .tooltip(Tooltip::with_keys("Session tree", "⌘⇧T"))
+                                        .on_click(move |_, window, cx| {
+                                            chat.update(cx, |chat, cx| chat.toggle_tree(window, cx))
+                                        }),
+                                )
+                            })
+                            .child({
+                                let expanded = cx.global::<DetailsExpanded>().expanded;
+                                IconButton::new(
+                                    "toggle-details",
+                                    if expanded {
+                                        IconName::Eye
+                                    } else {
+                                        IconName::EyeOff
+                                    },
+                                )
+                                .tooltip(Tooltip::with_keys(
+                                    if expanded {
+                                        "Collapse step details"
+                                    } else {
+                                        "Expand step details"
+                                    },
+                                    "⌘⇧E",
+                                ))
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.toggle_details(&ToggleDetails, window, cx)
+                                    },
+                                ))
+                            })
+                            .children(self.render_dock_toggle(DockSide::Right, cx))
+                            .when(!cfg!(target_os = "macos"), |this| {
+                                this.child(
+                                    IconButton::new("app-menu", IconName::Ellipsis)
+                                        .toggle_state(self.app_menu.is_some())
+                                        .tooltip(Tooltip::text("Settings and more"))
+                                        .on_click(cx.listener(
+                                            |this, event: &ClickEvent, _, cx| {
+                                                // Below the button, right edges roughly aligned.
+                                                let click = event.position();
+                                                this.app_menu = Some(point(
+                                                    click.x + px(14.),
+                                                    click.y + px(18.),
+                                                ));
+                                                cx.notify();
+                                            },
+                                        )),
+                                )
+                            })
+                            .children(render_window_controls(window)),
+                    ),
             )
     }
 
