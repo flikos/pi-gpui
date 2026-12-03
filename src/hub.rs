@@ -4,11 +4,9 @@
 //! Every opened session owns its own pi process. Switching between them never
 //! stops work; closing the app closes stdin of each process.
 
-use std::cell::Cell;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
 use gpui::{
     AnyElement, AnyView, App, ClickEvent, Context, ElementId, Entity, FocusHandle, Focusable,
@@ -369,10 +367,6 @@ pub struct HubView {
     panel_menu: Option<PanelMenu>,
     /// Branch menu of the title bar.
     branch_menu: Option<BranchMenu>,
-    /// Where the title bar's left and right groups end, measured in the last
-    /// frame: the session name is centered and truncates to the room between.
-    title_left_end: Rc<Cell<f32>>,
-    title_right_start: Rc<Cell<f32>>,
     /// A dock edge is being dragged.
     resizing_dock: Option<DockSide>,
     /// The chat the panels last followed; they catch up in the next render.
@@ -543,8 +537,6 @@ impl HubView {
             files_panel,
             panel_menu: None,
             branch_menu: None,
-            title_left_end: Rc::new(Cell::new(0.)),
-            title_right_start: Rc::new(Cell::new(f32::MAX)),
             resizing_dock: None,
             panels_follow: None,
             tab_order: Vec::new(),
@@ -4605,8 +4597,7 @@ impl HubView {
             Color::Muted
         };
 
-        // The session name sits in the middle of the bar, the project on the left.
-        let (breadcrumb, centre, status) = match &self.active_chat {
+        let (breadcrumb, status) = match &self.active_chat {
             Some(chat) => {
                 // Read before the listeners below take the context mutably.
                 let (workspace, title, chat_status, branch) = {
@@ -4669,12 +4660,22 @@ impl HubView {
                                 })),
                         )
                     })
-                    .into_any_element();
-                let centre = Label::new(title)
-                    .size(LabelSize::Small)
-                    .weight(FontWeight::MEDIUM)
-                    .color(text_color)
-                    .truncate()
+                    .child(
+                        Icon::new(IconName::ChevronRight)
+                            .size(IconSize::XSmall)
+                            .color(Color::Placeholder),
+                    )
+                    // Takes the rest of the bar and truncates: it never reaches
+                    // the buttons on the right.
+                    .child(
+                        div().flex_1().min_w(px(0.)).child(
+                            Label::new(title)
+                                .size(LabelSize::Small)
+                                .weight(FontWeight::MEDIUM)
+                                .color(text_color)
+                                .truncate(),
+                        ),
+                    )
                     .into_any_element();
                 let status = match chat_status {
                     ChatStatus::Busy => h_flex()
@@ -4698,14 +4699,13 @@ impl HubView {
                                 .color(Color::Muted),
                         ),
                 };
-                (breadcrumb, Some(centre), Some(status))
+                (breadcrumb, Some(status))
             }
             None => (
                 Label::new("Pi GPUI")
                     .size(LabelSize::Small)
                     .color(Color::Placeholder)
                     .into_any_element(),
-                None,
                 None,
             ),
         };
@@ -4716,30 +4716,18 @@ impl HubView {
         } else {
             None
         };
-        let (breadcrumb, centre, status) = if let Some(title) = page_title {
+        let (breadcrumb, status) = if let Some(title) = page_title {
             (
-                div().into_any_element(),
-                Some(
-                    Label::new(title)
-                        .size(LabelSize::Small)
-                        .weight(FontWeight::MEDIUM)
-                        .color(text_color)
-                        .into_any_element(),
-                ),
+                Label::new(title)
+                    .size(LabelSize::Small)
+                    .weight(FontWeight::MEDIUM)
+                    .color(text_color)
+                    .into_any_element(),
                 None,
             )
         } else {
-            (breadcrumb, centre, status)
+            (breadcrumb, status)
         };
-
-        // The name is centered in the window; it may only use the room the two
-        // groups leave, measured in the previous frame.
-        let centre_x = f32::from(window.bounds().size.width) / 2.;
-        let title_room = ((centre_x - self.title_left_end.get())
-            .min(self.title_right_start.get() - centre_x)
-            * 2.
-            - 16.)
-            .max(64.);
 
         let plugin_statuses: Vec<AnyElement> = self
             .plugins
@@ -4839,52 +4827,11 @@ impl HubView {
                     .pr(px(10.))
                     .gap(px(12.))
                     .children(self.render_dock_toggle(DockSide::Left, cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .flex()
-                            .on_children_prepainted({
-                                let end = self.title_left_end.clone();
-                                move |bounds, _, _| {
-                                    let right = bounds
-                                        .iter()
-                                        .map(|bound| {
-                                            f32::from(bound.origin.x) + f32::from(bound.size.width)
-                                        })
-                                        .fold(0., f32::max);
-                                    end.set(right);
-                                }
-                            })
-                            .child(breadcrumb),
-                    )
-                    // No id and no handlers: the window still drags from here.
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(0.))
-                            .bottom(px(0.))
-                            .left(px(0.))
-                            .right(px(0.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(div().min_w(px(0.)).max_w(px(title_room)).children(centre)),
-                    )
+                    .child(div().flex_1().min_w(px(0.)).flex().child(breadcrumb))
                     .child(
                         h_flex()
                             .flex_none()
                             .gap(px(12.))
-                            .on_children_prepainted({
-                                let start = self.title_right_start.clone();
-                                move |bounds, _, _| {
-                                    let left = bounds
-                                        .iter()
-                                        .map(|bound| f32::from(bound.origin.x))
-                                        .fold(f32::MAX, f32::min);
-                                    start.set(left);
-                                }
-                            })
                             .children(plugin_statuses)
                             .children(status)
                             .children(self.render_update_chip(cx))
