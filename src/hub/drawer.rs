@@ -91,8 +91,12 @@ impl HubView {
                     &view,
                     window,
                     move |this, view, event: &TerminalEvent, window, cx| {
-                        if matches!(event, TerminalEvent::Exited) {
-                            this.close_terminal(&path, view.entity_id(), window, cx);
+                        match event {
+                            TerminalEvent::Exited => {
+                                this.close_terminal(&path, view.entity_id(), window, cx);
+                            }
+                            // The header shows "Add to chat" only with a selection.
+                            TerminalEvent::SelectionChanged => cx.notify(),
                         }
                     },
                 );

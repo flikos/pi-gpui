@@ -62,6 +62,9 @@ pub fn bind_keys(cx: &mut App) {
 pub enum TerminalEvent {
     /// The shell ended (`exit`); its tab can go.
     Exited,
+    /// A selection appeared or went away: the drawer's "Add to chat" button
+    /// follows it.
+    SelectionChanged,
 }
 
 #[derive(Clone)]
@@ -91,6 +94,8 @@ pub struct TerminalView {
     /// Wheel movement not yet worth a whole line.
     scroll_remainder: f32,
     selecting: bool,
+    /// Whether the last event we sent said there was a selection.
+    had_selection: bool,
     _events: Task<()>,
 }
 
@@ -146,6 +151,7 @@ impl TerminalView {
             window_size: Rc::new(Cell::new(window_size)),
             scroll_remainder: 0.,
             selecting: false,
+            had_selection: false,
             _events: cx.spawn(async move |this, cx| {
                 while let Some(event) = receiver.next().await {
                     let mut batch = vec![event];
@@ -209,6 +215,16 @@ impl TerminalView {
         self.term.lock().selection_to_string().filter(|text| !text.trim().is_empty())
     }
 
+    /// Tells the drawer when a selection appears or goes away, and only then:
+    /// it re-renders its header to show or hide "Add to chat".
+    fn sync_selection(&mut self, cx: &mut Context<Self>) {
+        let has_selection = self.selection_text().is_some();
+        if has_selection != self.had_selection {
+            self.had_selection = has_selection;
+            cx.emit(TerminalEvent::SelectionChanged);
+        }
+    }
+
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = self.selection_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -221,6 +237,7 @@ impl TerminalView {
         };
         let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
         self.input(paste_bytes(&text, bracketed));
+        self.sync_selection(cx);
         cx.notify();
     }
 
@@ -236,6 +253,7 @@ impl TerminalView {
         {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             self.term.lock().selection = None;
+            self.sync_selection(cx);
             cx.notify();
             cx.stop_propagation();
             return;
@@ -243,6 +261,7 @@ impl TerminalView {
         let app_cursor = self.term.lock().mode().contains(TermMode::APP_CURSOR);
         if let Some(bytes) = key_bytes(keystroke, app_cursor) {
             self.input(bytes);
+            self.sync_selection(cx);
             cx.notify();
             cx.stop_propagation();
         }
@@ -298,6 +317,7 @@ impl TerminalView {
         };
         self.term.lock().selection = Some(Selection::new(kind, point, side));
         self.selecting = true;
+        self.sync_selection(cx);
         cx.notify();
     }
 
@@ -322,6 +342,8 @@ impl TerminalView {
         if term.selection.as_ref().is_some_and(|selection| selection.is_empty()) {
             term.selection = None;
         }
+        drop(term);
+        self.sync_selection(cx);
         cx.notify();
     }
 
@@ -330,6 +352,7 @@ impl TerminalView {
         if self.selection_text().is_some() {
             self.copy(&Copy, window, cx);
             self.term.lock().selection = None;
+            self.sync_selection(cx);
             cx.notify();
         } else {
             self.paste(&Paste, window, cx);
