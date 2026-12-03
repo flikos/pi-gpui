@@ -4,9 +4,11 @@
 //! Every opened session owns its own pi process. Switching between them never
 //! stops work; closing the app closes stdin of each process.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use gpui::{
     AnyElement, AnyView, App, ClickEvent, Context, ElementId, Entity, FocusHandle, Focusable,
@@ -367,6 +369,9 @@ pub struct HubView {
     panel_menu: Option<PanelMenu>,
     /// Branch menu of the title bar.
     branch_menu: Option<BranchMenu>,
+    /// Left edge of the branch chip, measured in the last frame: the menu opens
+    /// exactly under it, not under the pointer.
+    branch_chip_left: Rc<Cell<f32>>,
     /// A dock edge is being dragged.
     resizing_dock: Option<DockSide>,
     /// The chat the panels last followed; they catch up in the next render.
@@ -537,6 +542,7 @@ impl HubView {
             files_panel,
             panel_menu: None,
             branch_menu: None,
+            branch_chip_left: Rc::new(Cell::new(TRAFFIC_LIGHT_PADDING)),
             resizing_dock: None,
             panels_follow: None,
             tab_order: Vec::new(),
@@ -4633,31 +4639,46 @@ impl HubView {
                     )
                     .when_some(branch, |this, branch| {
                         this.child(
-                            h_flex()
-                                .id("title-branch")
+                            div()
                                 .flex_none()
-                                .gap(px(4.))
-                                .px(px(3.))
-                                .rounded(px(4.))
-                                .cursor_pointer()
-                                .hover(|style| style.bg(colors.element_hover))
-                                .tooltip(Tooltip::text("Switch branch"))
+                                .on_children_prepainted({
+                                    let left = self.branch_chip_left.clone();
+                                    move |bounds, _, _| {
+                                        if let Some(bound) = bounds.first() {
+                                            left.set(f32::from(bound.origin.x));
+                                        }
+                                    }
+                                })
                                 .child(
-                                    Icon::new(IconName::Fork)
-                                        .size(IconSize::XSmall)
-                                        .color(Color::Muted),
-                                )
-                                .child(
-                                    Label::new(branch)
-                                        .size(LabelSize::Small)
-                                        .color(Color::Muted),
-                                )
-                                .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
-                                    this.branch_menu = Some(BranchMenu {
-                                        position: event.position(),
-                                    });
-                                    cx.notify();
-                                })),
+                                    h_flex()
+                                        .id("title-branch")
+                                        .flex_none()
+                                        .gap(px(4.))
+                                        .px(px(3.))
+                                        .rounded(px(4.))
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(colors.element_hover))
+                                        .tooltip(Tooltip::text("Switch branch"))
+                                        .child(
+                                            Icon::new(IconName::Fork)
+                                                .size(IconSize::XSmall)
+                                                .color(Color::Muted),
+                                        )
+                                        .child(
+                                            Label::new(branch)
+                                                .size(LabelSize::Small)
+                                                .color(Color::Muted),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.branch_menu = Some(BranchMenu {
+                                                position: point(
+                                                    px(this.branch_chip_left.get()),
+                                                    px(TITLE_BAR_HEIGHT),
+                                                ),
+                                            });
+                                            cx.notify();
+                                        })),
+                                ),
                         )
                     })
                     .child(
