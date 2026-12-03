@@ -32,7 +32,6 @@ use crate::plugins::{
 use crate::sessions::{self, SessionSummary};
 use crate::settings::{self, Settings};
 use crate::text_input::TextInput;
-use crate::terminal::TerminalView;
 use crate::ui::AnimationTicker;
 use crate::ui::prelude::*;
 use crate::updater::{AutoUpdater, UpdateStatus};
@@ -60,13 +59,16 @@ actions!(
         ToggleSearchWord,
         ToggleSearchRegex,
         CloseBranchMenu,
-        ToggleTerminal
+        ToggleTerminal,
+        NewTerminal
     ]
 );
 
 mod login;
 mod drawer;
 mod search;
+
+use drawer::TerminalTabs;
 
 /// ⌘1…⌘9: the n-th open session tab (1-based).
 #[derive(Clone, PartialEq, Debug, gpui::Action)]
@@ -175,6 +177,13 @@ pub fn bind_keys(cx: &mut App) {
         ToggleTerminal,
         Some(KEY_CONTEXT),
     )]);
+    // Ctrl+Shift+`: gpui reports the shifted key as `~` on a real keyboard and
+    // as shift+` elsewhere; bind both.
+    cx.bind_keys([
+        KeyBinding::new("ctrl-~", NewTerminal, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-shift-`", NewTerminal, Some(KEY_CONTEXT)),
+    ]);
+
 }
 
 enum InstallationState {
@@ -393,9 +402,9 @@ pub struct HubView {
     _branch_filter_subscription: Option<Subscription>,
     /// A dock edge is being dragged.
     resizing_dock: Option<DockSide>,
-    /// Terminal drawer below the chat: one shell per project, kept while the
-    /// app runs.
-    terminals: HashMap<PathBuf, Entity<TerminalView>>,
+    /// Terminal drawer below the chat: shells per project, kept while the app
+    /// runs.
+    terminals: HashMap<PathBuf, TerminalTabs>,
     terminal_open: bool,
     terminal_height: f32,
     /// The drawer's top edge is being dragged.

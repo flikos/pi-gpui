@@ -38,7 +38,7 @@ use crate::ui::ThemeColors;
 
 actions!(terminal, [Copy, Paste]);
 
-const KEY_CONTEXT: &str = "Terminal";
+pub const KEY_CONTEXT: &str = "Terminal";
 /// Output is drawn at most this often, however fast the shell writes.
 const FRAME: Duration = Duration::from_millis(16);
 

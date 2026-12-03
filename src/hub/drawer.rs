@@ -1,20 +1,41 @@
-//! The terminal drawer below the chat (⌘J), like T3 Code's: one shell per
-//! project, kept while the app runs, so switching between chats of the same
-//! project keeps the terminal.
+//! The terminal drawer below the chat (⌘J), like T3 Code's: one tab per shell,
+//! kept per project while the app runs, so switching between chats of the same
+//! project keeps the same terminals.
 
 use std::path::{Path, PathBuf};
 
-use gpui::{AnyElement, Context, Focusable, MouseButton, Window, div, px};
+use gpui::{
+    AnyElement, Context, Entity, EntityId, Focusable, MouseButton, Subscription, Window, div, px,
+};
 
 use super::{
-    HubView, TERMINAL_HEADER_HEIGHT, TERMINAL_MAX_SHARE, TERMINAL_MIN_HEIGHT, ToggleTerminal,
+    HubView, NewTerminal, TERMINAL_HEADER_HEIGHT, TERMINAL_MAX_SHARE, TERMINAL_MIN_HEIGHT,
+    ToggleTerminal,
 };
 use crate::terminal::{TerminalEvent, TerminalView};
 use crate::ui::prelude::*;
 
+/// The shells open in one project, and the one on screen.
+#[derive(Default)]
+pub(super) struct TerminalTabs {
+    tabs: Vec<(Entity<TerminalView>, Subscription)>,
+    active: usize,
+}
+
+impl TerminalTabs {
+    fn active(&self) -> Option<&Entity<TerminalView>> {
+        self.tabs.get(self.active).map(|(view, _)| view)
+    }
+}
+
 impl HubView {
     fn terminal_workspace(&self, cx: &Context<Self>) -> Option<PathBuf> {
         Some(self.active_chat.as_ref()?.read(cx).workspace().to_path_buf())
+    }
+
+    fn active_terminal(&self, cx: &Context<Self>) -> Option<Entity<TerminalView>> {
+        let tabs = self.terminals.get(&self.terminal_workspace(cx)?)?;
+        tabs.active().cloned()
     }
 
     pub(super) fn toggle_terminal(
@@ -38,7 +59,7 @@ impl HubView {
             return;
         };
         self.terminal_open = true;
-        match self.terminals.get(&workspace) {
+        match self.active_terminal(cx) {
             Some(terminal) => {
                 window.focus(&terminal.focus_handle(cx));
                 self.focus_active_chat = false;
@@ -48,17 +69,35 @@ impl HubView {
         cx.notify();
     }
 
+    pub(super) fn new_terminal(
+        &mut self,
+        _: &NewTerminal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.terminal_workspace(cx) else {
+            return;
+        };
+        self.terminal_open = true;
+        self.add_terminal(&workspace, window, cx);
+    }
+
     fn add_terminal(&mut self, workspace: &Path, window: &mut Window, cx: &mut Context<Self>) {
         match TerminalView::new(workspace, cx) {
             Ok(view) => {
                 let path = workspace.to_path_buf();
-                cx.subscribe_in(&view, window, move |this, _, event: &TerminalEvent, _window, cx| {
-                    if matches!(event, TerminalEvent::Exited) {
-                        this.close_terminal(&path, cx);
-                    }
-                })
-                .detach();
-                self.terminals.insert(workspace.to_path_buf(), view.clone());
+                let subscription = cx.subscribe_in(
+                    &view,
+                    window,
+                    move |this, view, event: &TerminalEvent, window, cx| {
+                        if matches!(event, TerminalEvent::Exited) {
+                            this.close_terminal(&path, view.entity_id(), window, cx);
+                        }
+                    },
+                );
+                let tabs = self.terminals.entry(workspace.to_path_buf()).or_default();
+                tabs.tabs.push((view.clone(), subscription));
+                tabs.active = tabs.tabs.len() - 1;
                 window.focus(&view.focus_handle(cx));
                 self.focus_active_chat = false;
             }
@@ -70,12 +109,33 @@ impl HubView {
         cx.notify();
     }
 
-    /// The shell ended: go back to the chat.
-    fn close_terminal(&mut self, workspace: &Path, cx: &mut Context<Self>) {
-        self.terminals.remove(workspace);
+    /// A shell ended or its chip was closed: show the next tab, or go back to
+    /// the chat when none is left.
+    fn close_terminal(
+        &mut self,
+        workspace: &Path,
+        id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tabs) = self.terminals.get_mut(workspace) else {
+            return;
+        };
+        tabs.tabs.retain(|(view, _)| view.entity_id() != id);
+        tabs.active = tabs.active.min(tabs.tabs.len().saturating_sub(1));
+        let empty = tabs.tabs.is_empty();
+        let next = tabs.active().cloned();
+        if empty {
+            self.terminals.remove(workspace);
+        }
         if self.terminal_open && self.terminal_workspace(cx).as_deref() == Some(workspace) {
-            self.terminal_open = false;
-            self.focus_active_chat = true;
+            match next {
+                Some(terminal) => window.focus(&terminal.focus_handle(cx)),
+                None => {
+                    self.terminal_open = false;
+                    self.focus_active_chat = true;
+                }
+            }
         }
         cx.notify();
     }
@@ -89,7 +149,7 @@ impl HubView {
             return None;
         }
         let workspace = self.terminal_workspace(cx)?;
-        let Some(terminal) = self.terminals.get(&workspace).cloned() else {
+        let Some(tabs) = self.terminals.get(&workspace) else {
             // Switched to a chat of another project: give it a terminal too.
             cx.defer_in(window, |this, window, cx| {
                 if this.terminal_open {
@@ -99,14 +159,96 @@ impl HubView {
             return None;
         };
         let colors = cx.theme().colors.clone();
-        let name = terminal.read(cx).name.clone();
+        let active = tabs.active().cloned()?;
+        let several = tabs.tabs.len() > 1;
+        let chips = tabs.tabs.iter().enumerate().map(|(index, (view, _))| {
+            let is_active = index == tabs.active;
+            let id = view.entity_id();
+            let name = view.read(cx).name.clone();
+            let label = if several {
+                format!("{name} {}", index + 1)
+            } else {
+                name.to_string()
+            };
+            let close_workspace = workspace.clone();
+            h_flex()
+                .id(("terminal-tab", index))
+                .flex_none()
+                .max_w(px(200.))
+                .h(px(24.))
+                .pl(px(8.))
+                .pr(px(2.))
+                .gap(px(6.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .when(is_active, |this| this.bg(colors.ghost_element_selected))
+                .when(!is_active, |this| {
+                    this.hover(|style| style.bg(colors.ghost_element_hover))
+                })
+                .on_click(cx.listener({
+                    let view = view.clone();
+                    let workspace = workspace.clone();
+                    move |this, _, window, cx| {
+                        if let Some(tabs) = this.terminals.get_mut(&workspace) {
+                            tabs.active = index;
+                        }
+                        window.focus(&view.focus_handle(cx));
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    Label::new(label)
+                        .size(LabelSize::Small)
+                        .truncate()
+                        .color(if is_active { Color::Default } else { Color::Muted }),
+                )
+                .child(
+                    IconButton::new(("terminal-close", index), IconName::Close)
+                        .size(ButtonSize::Compact)
+                        .icon_size(IconSize::XSmall)
+                        .tooltip(Tooltip::text("Close terminal"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.close_terminal(&close_workspace, id, window, cx);
+                        })),
+                )
+                .into_any_element()
+        });
+        let header = h_flex()
+            .flex_none()
+            .h(px(TERMINAL_HEADER_HEIGHT))
+            .px(px(8.))
+            .gap(px(4.))
+            .children(chips.collect::<Vec<_>>())
+            .child(
+                IconButton::new("terminal-new", IconName::Plus)
+                    .size(ButtonSize::Compact)
+                    .icon_size(IconSize::Small)
+                    .tooltip(Tooltip::with_optional_keys(
+                        "New terminal",
+                        Some("⌃⇧`".into()),
+                    ))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.new_terminal(&NewTerminal, window, cx)
+                    })),
+            )
+            .child(div().flex_1())
+            .child(
+                IconButton::new("terminal-hide", IconName::ChevronDown)
+                    .size(ButtonSize::Compact)
+                    .icon_size(IconSize::Small)
+                    .tooltip(Tooltip::with_optional_keys(
+                        "Hide terminal",
+                        Some(crate::keys::label("cmd-j").into()),
+                    ))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_terminal(&ToggleTerminal, window, cx)
+                    })),
+            );
         // Leave the chat some room however tall the drawer was dragged.
         let max_height =
             (f32::from(window.viewport_size().height) * TERMINAL_MAX_SHARE).max(TERMINAL_MIN_HEIGHT);
-        let height = self
-            .terminal_height
-            .max(TERMINAL_MIN_HEIGHT)
-            .min(max_height);
+        let height = self.terminal_height.max(TERMINAL_MIN_HEIGHT).min(max_height);
         Some(
             v_flex()
                 .id("terminal-drawer")
@@ -116,32 +258,7 @@ impl HubView {
                 .border_t_1()
                 .border_color(colors.border_variant)
                 .bg(colors.editor_background)
-                .child(
-                    h_flex()
-                        .flex_none()
-                        .h(px(TERMINAL_HEADER_HEIGHT))
-                        .px(px(8.))
-                        .gap(px(4.))
-                        .child(
-                            Label::new(name)
-                                .size(LabelSize::Small)
-                                .truncate()
-                                .color(Color::Muted),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            IconButton::new("terminal-hide", IconName::ChevronDown)
-                                .size(ButtonSize::Compact)
-                                .icon_size(IconSize::Small)
-                                .tooltip(Tooltip::with_optional_keys(
-                                    "Hide terminal",
-                                    Some(crate::keys::label("cmd-j").into()),
-                                ))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_terminal(&ToggleTerminal, window, cx)
-                                })),
-                        ),
-                )
+                .child(header)
                 .child(
                     div()
                         .flex_1()
@@ -149,7 +266,7 @@ impl HubView {
                         .pl(px(12.))
                         .pr(px(4.))
                         .pb(px(6.))
-                        .child(terminal),
+                        .child(active),
                 )
                 .child(
                     div()
