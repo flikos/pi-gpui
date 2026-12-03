@@ -4025,15 +4025,11 @@ impl HubView {
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
-            .flex()
-            // Stretch would make the column as tall as the page, leaving nothing
-            // to scroll: it has to keep its own height to overflow.
-            .items_start()
-            .justify_center()
             .child(
                 v_flex()
                     .w_full()
                     .max_w(px(720.))
+                    .mx_auto()
                     .px(px(32.))
                     .py(px(28.))
                     .child(header)
