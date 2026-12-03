@@ -24,6 +24,7 @@ mod settings;
 #[cfg(not(target_os = "macos"))]
 mod single_instance;
 mod text_input;
+mod terminal;
 mod ui;
 mod updater;
 mod window_frame;
@@ -115,6 +116,7 @@ fn main() {
         text_input::bind_keys(cx);
         chat::bind_keys(cx);
         file_tree::bind_keys(cx);
+        terminal::bind_keys(cx);
         hub::bind_keys(cx);
         cx.bind_keys([KeyBinding::new(&crate::keys::binding("cmd-q"), Quit, None)]);
         #[cfg(target_os = "macos")]

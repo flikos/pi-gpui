@@ -25,6 +25,8 @@ regex = "1"
 libc = "0.2"
 # Already comes with gpui; decodes plugin view frames without the async asset cache.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+# The integrated terminal: VT parsing, grid and PTY, as in Zed.
+alacritty_terminal = { version = "0.26.0", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc = "0.2"

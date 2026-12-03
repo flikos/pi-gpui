@@ -5,7 +5,7 @@
 //! stops work; closing the app closes stdin of each process.
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -32,6 +32,7 @@ use crate::plugins::{
 use crate::sessions::{self, SessionSummary};
 use crate::settings::{self, Settings};
 use crate::text_input::TextInput;
+use crate::terminal::TerminalView;
 use crate::ui::AnimationTicker;
 use crate::ui::prelude::*;
 use crate::updater::{AutoUpdater, UpdateStatus};
@@ -58,11 +59,13 @@ actions!(
         ToggleSearchCase,
         ToggleSearchWord,
         ToggleSearchRegex,
-        CloseBranchMenu
+        CloseBranchMenu,
+        ToggleTerminal
     ]
 );
 
 mod login;
+mod drawer;
 mod search;
 
 /// ⌘1…⌘9: the n-th open session tab (1-based).
@@ -75,6 +78,12 @@ pub struct SelectSession {
 const KEY_CONTEXT: &str = "Hub";
 const RENAME_CONTEXT: &str = "SessionRename";
 const BRANCH_MENU_CONTEXT: &str = "BranchMenu";
+/// The terminal drawer: never shorter than this, never taller than
+/// `TERMINAL_MAX_SHARE` of the window.
+const TERMINAL_MIN_HEIGHT: f32 = 120.;
+const TERMINAL_DEFAULT_HEIGHT: f32 = 280.;
+const TERMINAL_MAX_SHARE: f32 = 0.75;
+const TERMINAL_HEADER_HEIGHT: f32 = 34.;
 const SETTINGS_FIELD_CONTEXT: &str = "SettingsField";
 /// The "Wide" choice of the chat width setting, in pixels.
 const WIDE_CONTENT_WIDTH: f32 = 1200.;
@@ -161,6 +170,11 @@ pub fn bind_keys(cx: &mut App) {
             Some(KEY_CONTEXT),
         )
     }));
+    cx.bind_keys([KeyBinding::new(
+        &crate::keys::binding("cmd-j"),
+        ToggleTerminal,
+        Some(KEY_CONTEXT),
+    )]);
 }
 
 enum InstallationState {
@@ -379,6 +393,13 @@ pub struct HubView {
     _branch_filter_subscription: Option<Subscription>,
     /// A dock edge is being dragged.
     resizing_dock: Option<DockSide>,
+    /// Terminal drawer below the chat: one shell per project, kept while the
+    /// app runs.
+    terminals: HashMap<PathBuf, Entity<TerminalView>>,
+    terminal_open: bool,
+    terminal_height: f32,
+    /// The drawer's top edge is being dragged.
+    resizing_terminal: bool,
     /// The chat the panels last followed; they catch up in the next render.
     panels_follow: Option<gpui::EntityId>,
     /// Tab order set by dragging; open sessions missing here go last.
@@ -455,6 +476,10 @@ impl HubView {
         .detach();
         let state_path = state_file_path();
         let expanded = state_path.as_deref().is_some_and(load_expand_details);
+        let terminal_height = state_path
+            .as_deref()
+            .and_then(load_terminal_height)
+            .unwrap_or(TERMINAL_DEFAULT_HEIGHT);
         cx.set_global(DetailsExpanded { expanded });
         let plugins = cx.new(|cx| PluginRegistry::new(KEY_CONTEXT, cx));
         let plugin_subscriptions = vec![
@@ -550,6 +575,10 @@ impl HubView {
             branch_chip_left: Rc::new(Cell::new(TRAFFIC_LIGHT_PADDING)),
             _branch_filter_subscription: None,
             resizing_dock: None,
+            terminals: HashMap::new(),
+            terminal_open: false,
+            terminal_height,
+            resizing_terminal: false,
             panels_follow: None,
             tab_order: Vec::new(),
 
@@ -1669,6 +1698,7 @@ impl HubView {
             "version": 1,
             "expandDetails": cx.global::<DetailsExpanded>().expanded,
             "docks": self.docks.to_json(),
+            "terminalHeight": self.terminal_height,
             "hiddenSessions": self.hidden_sessions.iter().collect::<Vec<_>>(),
             "workspaces": self.workspaces.iter().map(|entry| json!({
                 "path": entry.path,
@@ -5207,18 +5237,28 @@ impl Render for HubView {
         } else {
             None
         };
+        // The drawer belongs to the chat view: hidden on settings and search.
+        let terminal_drawer = if self.settings_page.is_none() && !self.search_open {
+            self.render_terminal_drawer(window, cx)
+        } else {
+            None
+        };
         let main = if let Some(page) = &self.settings_page {
             self.render_settings_page(page, cx)
         } else if let Some(search_page) = search_page {
             search_page
         } else {
             match &self.active_chat {
-                Some(chat) => div()
+                Some(chat) => v_flex()
                     .flex_1()
                     .min_h(px(0.))
                     .child(
-                        AnyView::from(chat.clone()).cached(StyleRefinement::default().size_full()),
+                        div()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .child(AnyView::from(chat.clone()).cached(StyleRefinement::default().size_full())),
                     )
+                    .children(terminal_drawer)
                     .into_any_element(),
                 None => match &self.installation {
                     InstallationState::Failed(error) => self.render_pi_setup(error, cx),
@@ -5243,7 +5283,19 @@ impl Render for HubView {
             .on_action(cx.listener(Self::toggle_files))
             .on_action(cx.listener(Self::toggle_changes))
             .on_action(cx.listener(Self::reload_sessions))
+            .on_action(cx.listener(Self::toggle_terminal))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                if this.resizing_terminal {
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        this.resizing_terminal = false;
+                        this.save(cx);
+                        return;
+                    }
+                    let height = f32::from(window.viewport_size().height - event.position.y);
+                    this.terminal_height = height.max(TERMINAL_MIN_HEIGHT);
+                    cx.notify();
+                    return;
+                }
                 let Some(side) = this.resizing_dock else {
                     return;
                 };
@@ -5263,6 +5315,10 @@ impl Render for HubView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    if this.resizing_terminal {
+                        this.resizing_terminal = false;
+                        this.save(cx);
+                    }
                     if this.resizing_dock.take().is_some() {
                         this.save(cx);
                     }
@@ -5408,6 +5464,12 @@ fn load_docks(path: &Path) -> Docks {
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .map(|state| Docks::from_json(&state["docks"]))
         .unwrap_or_default()
+}
+
+fn load_terminal_height(path: &Path) -> Option<f32> {
+    let state: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let height = state["terminalHeight"].as_f64()? as f32;
+    Some(height.max(TERMINAL_MIN_HEIGHT))
 }
 
 /// `state.json` in the app data directory. App data lives apart from pi's own
