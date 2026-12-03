@@ -170,8 +170,8 @@ impl ChatView {
                 )
                 .child(
                     div()
-                        .text_size(px(13.))
-                        .line_height(px(19.))
+                        .text_size(crate::settings::Settings::get(cx).scaled(13.))
+                        .line_height(crate::settings::Settings::get(cx).scaled(19.))
                         .text_color(colors.text)
                         .child(truncate_chars(text, 3_000)),
                 )

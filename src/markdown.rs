@@ -343,9 +343,9 @@ pub fn render(
     let renderer = Renderer {
         selection,
         cx,
-        body: settings.agent_font_size,
+        body: settings.agent_text_size(),
         body_line: settings.agent_line_height(),
-        code: settings.buffer_font_size,
+        code: settings.buffer_text_size(),
         code_line: settings.buffer_line_height(),
         code_font: settings.buffer_font_family.clone(),
     };

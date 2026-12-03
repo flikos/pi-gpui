@@ -3583,7 +3583,7 @@ impl Render for ChatView {
             .size_full()
             .bg(colors.editor_background)
             .text_color(colors.text)
-            .text_size(px(crate::settings::Settings::get(cx).agent_font_size))
+            .text_size(px(crate::settings::Settings::get(cx).agent_text_size()))
             .line_height(px(crate::settings::Settings::get(cx).agent_line_height()))
             .children(self.render_connection_banner(cx))
             .child(body)

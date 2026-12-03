@@ -1671,7 +1671,7 @@ impl TextInput {
             AttachmentKind::File => div()
                 .px(px(10.))
                 .py(px(6.))
-                .text_size(px(12.))
+                .text_size(crate::settings::Settings::get(cx).scaled(12.))
                 .text_color(colors.text_muted)
                 .child(
                     std::fs::read_link(&attachment.path)
@@ -1765,8 +1765,10 @@ impl Render for TextInput {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
-            .text_size(px(if self.single_line { 13. } else { 15. }))
-            .line_height(px(LINE_HEIGHT))
+            .text_size(
+                crate::settings::Settings::get(cx).scaled(if self.single_line { 13. } else { 15. }),
+            )
+            .line_height(crate::settings::Settings::get(cx).scaled(LINE_HEIGHT))
             .child(
                 div()
                     .id("text-input-scroll")

@@ -17,22 +17,25 @@ pub enum LabelSize {
 }
 
 impl LabelSize {
-    pub fn pixels(self) -> Pixels {
-        match self {
-            LabelSize::Large => px(16.),
-            LabelSize::Default => px(14.),
-            LabelSize::Small => px(12.),
-            LabelSize::XSmall => px(11.),
-        }
+    /// Scaled by `ui_scale`: the Settings page zooms all text at once.
+    pub fn pixels(self, cx: &App) -> Pixels {
+        let base = match self {
+            LabelSize::Large => 16.,
+            LabelSize::Default => 14.,
+            LabelSize::Small => 12.,
+            LabelSize::XSmall => 11.,
+        };
+        crate::settings::Settings::get(cx).scaled(base)
     }
 
-    pub(crate) fn line_height(self) -> Pixels {
-        match self {
-            LabelSize::Large => px(22.),
-            LabelSize::Default => px(20.),
-            LabelSize::Small => px(17.),
-            LabelSize::XSmall => px(15.),
-        }
+    pub(crate) fn line_height(self, cx: &App) -> Pixels {
+        let base = match self {
+            LabelSize::Large => 22.,
+            LabelSize::Default => 20.,
+            LabelSize::Small => 17.,
+            LabelSize::XSmall => 15.,
+        };
+        crate::settings::Settings::get(cx).scaled(base)
     }
 }
 
@@ -96,8 +99,8 @@ impl Label {
 impl RenderOnce for Label {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         div()
-            .text_size(self.size.pixels())
-            .line_height(self.size.line_height())
+            .text_size(self.size.pixels(cx))
+            .line_height(self.size.line_height(cx))
             .text_color(self.color.text(cx))
             .when_some(self.weight, |this, weight| this.font_weight(weight))
             .when(self.italic, |this| this.italic())

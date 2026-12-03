@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::time::Duration;
 
 use gpui::{
-    App, AssetSource, Pixels, SharedString, Transformation, Window, percentage, prelude::*, px, svg,
+    App, AssetSource, Pixels, SharedString, Transformation, Window, percentage, prelude::*, svg,
 };
 
 use super::animation::phase;
@@ -111,13 +111,15 @@ pub enum IconSize {
 }
 
 impl IconSize {
-    pub fn pixels(self) -> Pixels {
-        match self {
-            IconSize::XSmall => px(12.),
-            IconSize::Small => px(14.),
-            IconSize::Medium => px(16.),
-            IconSize::Large => px(24.),
-        }
+    /// Scaled by `ui_scale`, so icons keep the proportions of the text next to them.
+    pub fn pixels(self, cx: &App) -> Pixels {
+        let base = match self {
+            IconSize::XSmall => 12.,
+            IconSize::Small => 14.,
+            IconSize::Medium => 16.,
+            IconSize::Large => 24.,
+        };
+        crate::settings::Settings::get(cx).scaled(base)
     }
 }
 
@@ -153,7 +155,7 @@ impl RenderOnce for Icon {
         svg()
             .path(self.name.path())
             .flex_none()
-            .size(self.size.pixels())
+            .size(self.size.pixels(cx))
             .text_color(self.color.icon(cx))
     }
 }
@@ -190,7 +192,7 @@ impl RenderOnce for Spinner {
         svg()
             .path(IconName::LoadCircle.path())
             .flex_none()
-            .size(self.size.pixels())
+            .size(self.size.pixels(cx))
             .text_color(self.color.icon(cx))
             .with_transformation(Transformation::rotate(percentage(phase(SPINNER_PERIOD))))
     }

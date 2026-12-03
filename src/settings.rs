@@ -25,6 +25,8 @@ const POLL_INTERVAL: Duration = Duration::from_secs(1);
 pub const DEFAULT_CONTENT_WIDTH: f32 = 820.;
 /// The value of `content_max_width` that removes the limit.
 pub const CONTENT_WIDTH_FULL: &str = "full";
+/// `ui_scale` when it is not set: text as it is in px settings.
+const DEFAULT_UI_SCALE: f32 = 1.;
 
 const DEFAULT_FILE: &str = r#"// Pi GPUI settings.
 //
@@ -39,6 +41,11 @@ const DEFAULT_FILE: &str = r#"// Pi GPUI settings.
 
   // Font of the interface. ".SystemUIFont" is the system font.
   "ui_font_family": ".SystemUIFont",
+
+  // Scales all text of the interface, like zooming a page: 1.0 is the size
+  // below, 1.5 is half again as large. From 0.8 to 1.5: rows keep fixed
+  // heights, so beyond that the text starts to clip.
+  "ui_scale": 1.0,
 
   // Text size of messages and answers, in pixels.
   "agent_font_size": 14,
@@ -59,6 +66,8 @@ const DEFAULT_FILE: &str = r#"// Pi GPUI settings.
 pub struct Settings {
     pub theme: String,
     pub ui_font_family: SharedString,
+    /// Multiplies every text size of the interface; 1.0 is the size settings say.
+    pub ui_scale: f32,
     pub agent_font_size: f32,
     /// Widest the transcript column gets; `None` is the whole window.
     pub content_max_width: Option<f32>,
@@ -74,6 +83,7 @@ impl Default for Settings {
         Self {
             theme: THEME_SYSTEM.to_string(),
             ui_font_family: ".SystemUIFont".into(),
+            ui_scale: DEFAULT_UI_SCALE,
             agent_font_size: 14.,
             content_max_width: Some(DEFAULT_CONTENT_WIDTH),
             buffer_font_family: DEFAULT_BUFFER_FONT.into(),
@@ -115,6 +125,10 @@ impl Settings {
                 .filter(|theme| !theme.is_empty())
                 .map_or(defaults.theme, str::to_string),
             ui_font_family: text("ui_font_family", defaults.ui_font_family),
+            ui_scale: value["ui_scale"]
+                .as_f64()
+                .map(|scale| (scale as f32).clamp(0.8, 1.5))
+                .unwrap_or(defaults.ui_scale),
             agent_font_size: size("agent_font_size", defaults.agent_font_size),
             content_max_width: match &value["content_max_width"] {
                 Value::String(text) if text.trim().eq_ignore_ascii_case(CONTENT_WIDTH_FULL) => None,
@@ -139,11 +153,26 @@ impl Settings {
 
     /// Line height for transcript text.
     pub fn agent_line_height(&self) -> f32 {
-        (self.agent_font_size * 1.5).round()
+        (self.agent_text_size() * 1.5).round()
     }
 
     pub fn buffer_line_height(&self) -> f32 {
-        (self.buffer_font_size * 1.618).round()
+        (self.buffer_text_size() * 1.618).round()
+    }
+
+    /// Message text as it is drawn: `agent_font_size` scaled by `ui_scale`.
+    pub fn agent_text_size(&self) -> f32 {
+        self.agent_font_size * self.ui_scale
+    }
+
+    /// Code and tool output as they are drawn: `buffer_font_size` scaled.
+    pub fn buffer_text_size(&self) -> f32 {
+        self.buffer_font_size * self.ui_scale
+    }
+
+    /// A fixed text size of the interface, scaled by `ui_scale`.
+    pub fn scaled(&self, pixels: f32) -> gpui::Pixels {
+        gpui::px(pixels * self.ui_scale)
     }
 }
 
@@ -624,6 +653,21 @@ mod tests {
             width(r#"{ "content_max_width": "wide" }"#),
             Some(DEFAULT_CONTENT_WIDTH)
         );
+    }
+
+    #[test]
+    fn ui_scale_multiplies_the_text_sizes() {
+        let parse_scale = |text: &str| parse(text).unwrap().ui_scale;
+        assert_eq!(parse_scale("{}"), DEFAULT_UI_SCALE);
+        assert_eq!(parse_scale(r#"{ "ui_scale": 1.5 }"#), 1.5);
+        // Out of range and not a number: the ends are kept, then the default.
+        assert_eq!(parse_scale(r#"{ "ui_scale": 9 }"#), 1.5);
+        assert_eq!(parse_scale(r#"{ "ui_scale": 0.1 }"#), 0.8);
+        assert_eq!(parse_scale(r#"{ "ui_scale": "big" }"#), DEFAULT_UI_SCALE);
+        let settings =
+            parse(r#"{ "agent_font_size": 14, "buffer_font_size": 12, "ui_scale": 1.5 }"#).unwrap();
+        assert_eq!(settings.agent_text_size(), 21.);
+        assert_eq!(settings.buffer_text_size(), 18.);
     }
 
     #[test]

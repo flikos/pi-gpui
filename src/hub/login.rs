@@ -465,7 +465,7 @@ impl HubView {
                 .border_1()
                 .border_color(colors.border_variant)
                 .bg(colors.element_background)
-                .text_size(px(12.))
+                .text_size(crate::settings::Settings::get(cx).scaled(12.))
                 .text_color(colors.text)
                 .when(!busy, |this| {
                     this.cursor_pointer()

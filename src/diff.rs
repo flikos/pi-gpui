@@ -389,8 +389,8 @@ impl DiffPanel {
             .border_1()
             .border_color(colors.border_variant)
             .font_family(font)
-            .text_size(px(11.5))
-            .line_height(px(17.))
+            .text_size(crate::settings::Settings::get(cx).scaled(11.5))
+            .line_height(crate::settings::Settings::get(cx).scaled(17.))
             .children(lines)
             .when(hidden > 0, |this| {
                 this.child(

@@ -3356,7 +3356,7 @@ impl HubView {
                                         .buffer_font_family
                                         .clone(),
                                 )
-                                .text_size(px(12.5))
+                                .text_size(crate::settings::Settings::get(cx).scaled(12.5))
                                 .text_color(colors.text)
                                 .overflow_hidden()
                                 .whitespace_nowrap()
@@ -3492,8 +3492,8 @@ impl HubView {
                             .gap(px(6.))
                             .child(
                                 div()
-                                    .text_size(px(20.))
-                                    .line_height(px(28.))
+                                    .text_size(crate::settings::Settings::get(cx).scaled(20.))
+                                    .line_height(crate::settings::Settings::get(cx).scaled(28.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(title),
                             )
@@ -3902,6 +3902,37 @@ impl HubView {
                 .into_any_element()
         };
 
+        // Whole-interface zoom: every text size is multiplied by this.
+        let scale_stepper = {
+            let value = current.ui_scale;
+            let step = move |delta: f32| {
+                move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                    let next = (((value + delta).clamp(0.8, 1.5)) * 10.).round() / 10.;
+                    settings::set(cx, "ui_scale", json!(next));
+                }
+            };
+            h_flex()
+                .gap(px(4.))
+                .child(
+                    IconButton::new(ElementId::Name("ui_scale-down".into()), IconName::Dash)
+                        .tooltip(Tooltip::text("Smaller"))
+                        .on_click(step(-0.1)),
+                )
+                .child(
+                    div()
+                        .w(px(44.))
+                        .flex()
+                        .justify_center()
+                        .child(Label::new(format!("{}%", (value * 100.).round() as u64))),
+                )
+                .child(
+                    IconButton::new(ElementId::Name("ui_scale-up".into()), IconName::Plus)
+                        .tooltip(Tooltip::text("Larger"))
+                        .on_click(step(0.1)),
+                )
+                .into_any_element()
+        };
+
         let field = |key: &'static str, input: &Entity<TextInput>, cx: &mut Context<Self>| {
             div()
                 .w(px(220.))
@@ -3944,8 +3975,8 @@ impl HubView {
                     .gap(px(2.))
                     .child(
                         div()
-                            .text_size(px(20.))
-                            .line_height(px(28.))
+                            .text_size(crate::settings::Settings::get(cx).scaled(20.))
+                            .line_height(crate::settings::Settings::get(cx).scaled(28.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Settings"),
                     )
@@ -4037,6 +4068,12 @@ impl HubView {
                         "Interface font".into(),
                         "Font family of the whole interface. \".SystemUIFont\" is the system font.".into(),
                         field("ui_font_family", &page.ui_font, cx),
+                    ))
+                    .child(row(
+                        "Interface scale".into(),
+                        "All text of the interface at once, like zooming a page. Also ui_scale in settings.json."
+                            .into(),
+                        scale_stepper,
                     ))
                     .child(row(
                         "Message size".into(),
@@ -5113,8 +5150,8 @@ impl Render for HubView {
             .rounded_bl(corners.bottom_left)
             .rounded_br(corners.bottom_right)
             .text_color(colors.text)
-            .text_size(px(14.))
-            .line_height(px(21.))
+            .text_size(crate::settings::Settings::get(cx).scaled(14.))
+            .line_height(crate::settings::Settings::get(cx).scaled(21.))
             .child(self.render_title_bar(window, cx))
             .child(
                 div()

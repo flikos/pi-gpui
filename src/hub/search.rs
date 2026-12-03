@@ -278,7 +278,7 @@ impl HubView {
                 .rounded(px(4.))
                 .border_1()
                 .cursor_pointer()
-                .text_size(px(12.))
+                .text_size(crate::settings::Settings::get(cx).scaled(12.))
                 .font_weight(FontWeight::MEDIUM)
                 .when(on, |this| {
                     this.bg(colors.element_selected)
@@ -502,8 +502,8 @@ impl HubView {
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
-                                .text_size(px(13.))
-                                .line_height(px(19.))
+                                .text_size(crate::settings::Settings::get(cx).scaled(13.))
+                                .line_height(crate::settings::Settings::get(cx).scaled(19.))
                                 .text_color(colors.text_muted)
                                 .child(StyledText::new(excerpt).with_highlights(ranges)),
                         )
@@ -538,8 +538,8 @@ impl HubView {
             .child(
                 div()
                     .flex_1()
-                    .text_size(px(20.))
-                    .line_height(px(28.))
+                    .text_size(crate::settings::Settings::get(cx).scaled(20.))
+                    .line_height(crate::settings::Settings::get(cx).scaled(28.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Search sessions"),
             )
