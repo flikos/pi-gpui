@@ -191,6 +191,8 @@ impl HubView {
         let active = tabs.active().cloned()?;
         let has_selection = active.read(cx).selection_text().is_some();
         let several = tabs.tabs.len() > 1;
+        // shortcut: chips don't scroll, so a project with a dozen shells clips
+        // them; upgrade when someone keeps that many open.
         let chips = tabs.tabs.iter().enumerate().map(|(index, (view, _))| {
             let is_active = index == tabs.active;
             let id = view.entity_id();
