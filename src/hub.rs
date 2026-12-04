@@ -64,7 +64,8 @@ actions!(
         ToggleTerminal,
         NewTerminal,
         AddTerminalSelection,
-        OpenInFavourite
+        OpenInFavourite,
+        ShowShortcuts
     ]
 );
 
@@ -74,6 +75,7 @@ mod open_in;
 mod overview;
 mod scripts;
 mod search;
+mod shortcuts;
 
 use drawer::TerminalTabs;
 
@@ -200,6 +202,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-~", NewTerminal, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-shift-`", NewTerminal, Some(KEY_CONTEXT)),
     ]);
+    cx.bind_keys([KeyBinding::new(
+        &crate::keys::binding("cmd-/"),
+        ShowShortcuts,
+        Some(KEY_CONTEXT),
+    )]);
     // Add the terminal selection to the message, like copy in a terminal.
     cx.bind_keys([KeyBinding::new(
         &crate::keys::binding("cmd-shift-a"),
@@ -422,6 +429,8 @@ pub struct HubView {
     search: Option<search::SearchPage>,
     /// The search page replaces the main area.
     search_open: bool,
+    /// The ⌘/ overlay lists every shortcut.
+    shortcuts_open: bool,
     /// A session opened from search: scroll to this line once it is shown.
     pending_reveal: Option<(PathBuf, String)>,
     docks: Docks,
@@ -643,6 +652,7 @@ impl HubView {
             pending_login: None,
             search: None,
             search_open: false,
+            shortcuts_open: false,
             pending_reveal: None,
             docks,
             diff_panel,
@@ -5718,6 +5728,10 @@ impl Render for HubView {
             .on_action(cx.listener(Self::reload_sessions))
             .on_action(cx.listener(Self::toggle_terminal))
             .on_action(cx.listener(Self::open_in_favourite))
+            .on_action(cx.listener(|this, _: &ShowShortcuts, window, cx| {
+                this.toggle_shortcuts(window, cx)
+            }))
+            .on_key_down(cx.listener(Self::on_shortcuts_key))
             // Esc in the composer stops the run; an open menu closes first.
             .capture_action(cx.listener(|this, _: &crate::chat::CancelRun, _, cx| {
                 if this.close_menus(cx) {
@@ -5831,7 +5845,8 @@ impl Render for HubView {
             .children(
                 self.open_in_menu
                     .map(|position| self.render_open_in_menu(position, cx)),
-            );
+            )
+            .children(self.render_shortcuts(window, cx));
         crate::window_frame::decorate(content, window, cx)
     }
 }
