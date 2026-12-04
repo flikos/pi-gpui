@@ -1304,6 +1304,19 @@ pub fn checkout(workspace: &Path, branch: &str) -> Result<(), String> {
         .map_err(GitError::message)
 }
 
+/// Creates `branch` in `workspace` and switches to it. The name goes through
+/// git's own rules first, so the error reads the way git writes it.
+pub fn create_branch(workspace: &Path, branch: &str) -> Result<(), String> {
+    let name = branch.trim();
+    if name.is_empty() {
+        return Err("a branch needs a name".into());
+    }
+    git(workspace, &["check-ref-format", "--branch", name]).map_err(GitError::message)?;
+    git(workspace, &["switch", "-c", name])
+        .map(|_| ())
+        .map_err(GitError::message)
+}
+
 pub(crate) fn git(directory: &Path, arguments: &[&str]) -> Result<String, GitError> {
     let output = Command::new("git")
         .arg("-C")
@@ -1644,6 +1657,34 @@ Binary files a/logo.png and b/logo.png differ
         assert!(names.contains(&"feature".to_string()), "{names:?}");
         let current = branch(&directory).unwrap();
         assert!(names.contains(&current), "{current:?} is not listed");
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn creates_a_branch_and_refuses_a_name_git_rejects() {
+        let directory = std::env::temp_dir().join(format!("pi-gpui-create-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let git = |arguments: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&directory)
+                .args(["-c", "user.name=test", "-c", "user.email=test@test"])
+                .args(arguments)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{arguments:?} failed");
+        };
+        git(&["init", "--quiet"]);
+        git(&["commit", "--quiet", "--allow-empty", "-m", "init"]);
+
+        assert!(create_branch(&directory, "  ").is_err(), "an empty name");
+        assert!(
+            create_branch(&directory, "two words").is_err(),
+            "a bad name"
+        );
+        create_branch(&directory, "feature/new").unwrap();
+        assert_eq!(branch(&directory).as_deref(), Some("feature/new"));
+        assert!(branches(&directory).contains(&"feature/new".to_string()));
         std::fs::remove_dir_all(&directory).unwrap();
     }
     #[test]

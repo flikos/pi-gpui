@@ -2423,23 +2423,54 @@ impl HubView {
             .collect()
     }
 
+    /// The branch the filter would create: offered as the menu's first row
+    /// when the filter names no existing branch.
+    fn branch_to_create(&self, cx: &App) -> Option<SharedString> {
+        let (name, branches) = match (&self.active_chat, &self.branch_menu) {
+            (Some(chat), Some(menu)) => (
+                menu.filter.read(cx).text().trim().to_owned(),
+                chat.read(cx).branches().to_vec(),
+            ),
+            _ => return None,
+        };
+        if name.is_empty() || branches.iter().any(|branch| branch.as_ref() == name) {
+            return None;
+        }
+        Some(name.into())
+    }
+
+    /// Rows the menu draws: the create row, then the branches the filter lets
+    /// through.
+    fn branch_row_count(&self, cx: &App) -> usize {
+        self.branch_matches(cx).len() + usize::from(self.branch_to_create(cx).is_some())
+    }
+
     /// The local branches of the project, opened from the title bar; a click
-    /// or Enter checks one out, the arrows move the highlighted row.
+    /// or Enter runs the highlighted row, the arrows move it.
     fn render_branch_menu(&self, menu: &BranchMenu, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors.clone();
         let current = self
             .active_chat
             .as_ref()
             .and_then(|chat| chat.read(cx).branch().cloned());
+        let create = self.branch_to_create(cx);
         let matches = self.branch_matches(cx);
-        if matches.is_empty() && menu.filter.read(cx).text().is_empty() {
+        if matches.is_empty() && create.is_none() {
             return div().into_any_element();
         }
-        let highlighted = menu.selected.min(matches.len().saturating_sub(1));
+        let rows = matches.len() + usize::from(create.is_some());
+        let highlighted = menu.selected.min(rows.saturating_sub(1));
+        let mut labels: Vec<(SharedString, bool)> = create
+            .map(|name| (format!("Create branch “{name}”").into(), false))
+            .into_iter()
+            .collect();
+        labels.extend(
+            matches
+                .into_iter()
+                .map(|branch| (branch.clone(), current.as_ref() == Some(&branch))),
+        );
         let mut items = Vec::new();
-        for (index, branch) in matches.into_iter().enumerate() {
-            let checked = current.as_ref() == Some(&branch);
-            let target = branch.clone();
+        for (index, (label, checked)) in labels.into_iter().enumerate() {
             items.push(
                 h_flex()
                     .id(("branch-menu-item", index))
@@ -2457,7 +2488,7 @@ impl HubView {
                     .child(
                         div()
                             .flex_1()
-                            .child(Label::new(branch).size(LabelSize::Small).color(
+                            .child(Label::new(label).size(LabelSize::Small).color(
                                 if index == highlighted {
                                     Color::Accent
                                 } else {
@@ -2473,7 +2504,7 @@ impl HubView {
                         )
                     })
                     .on_click(
-                        cx.listener(move |this, _, _, cx| this.switch_branch(target.clone(), cx)),
+                        cx.listener(move |this, _, _, cx| this.activate_branch_row(index, cx)),
                     )
                     .into_any_element(),
             );
@@ -2522,7 +2553,14 @@ impl HubView {
                                 )
                             })
                             .children(items),
-                    ),
+                    )
+                    .when_some(menu.error.clone(), |this, error| {
+                        this.child(
+                            div().px(px(8.)).py(px(4.)).child(
+                                Label::new(error).size(LabelSize::Small).color(Color::Error),
+                            ),
+                        )
+                    }),
             ),
         )
         .with_priority(1)
@@ -2537,7 +2575,7 @@ impl HubView {
 
     /// Moves the highlighted row and keeps it in view.
     fn move_branch_selection(&mut self, delta: i32, cx: &mut Context<Self>) {
-        let count = self.branch_matches(cx).len();
+        let count = self.branch_row_count(cx);
         if count == 0 {
             return;
         }
@@ -2550,17 +2588,33 @@ impl HubView {
         cx.notify();
     }
 
-    /// Enter: the highlighted branch, or the first one the filter lets through.
+    /// Enter: the highlighted row, or the first one the filter lets through.
     fn switch_to_selected_branch(&mut self, cx: &mut Context<Self>) {
-        let matches = self.branch_matches(cx);
+        let count = self.branch_row_count(cx);
         let Some(menu) = &self.branch_menu else {
             return;
         };
-        let index = menu.selected.min(matches.len().saturating_sub(1));
-        let Some(branch) = matches.get(index).cloned() else {
-            return;
-        };
-        self.switch_branch(branch, cx);
+        let index = menu.selected.min(count.saturating_sub(1));
+        self.activate_branch_row(index, cx);
+    }
+
+    /// Runs the row at `index`: the create row when the filter offers one,
+    /// otherwise the branch it points at.
+    fn activate_branch_row(&mut self, index: usize, cx: &mut Context<Self>) {
+        let create = self.branch_to_create(cx);
+        let offset = usize::from(create.is_some());
+        match create {
+            Some(name) if index == 0 => self.create_branch(name, cx),
+            _ => {
+                if let Some(branch) = self
+                    .branch_matches(cx)
+                    .get(index.saturating_sub(offset))
+                    .cloned()
+                {
+                    self.switch_branch(branch, cx);
+                }
+            }
+        }
     }
 
     /// Runs `git checkout` off the UI thread; git's own refusal (dirty tree) is
@@ -2589,6 +2643,40 @@ impl HubView {
                             format!("Could not switch to {branch}: {message}"),
                             Color::Warning,
                         ));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Runs `git switch -c` off the UI thread; git's own refusal (an invalid
+    /// name, a branch that already exists) stays in the menu as an error line,
+    /// so the filter can be edited instead of retyped.
+    fn create_branch(&mut self, branch: SharedString, cx: &mut Context<Self>) {
+        let Some(chat) = self.active_chat.clone() else {
+            return;
+        };
+        let workspace = chat.read(cx).workspace().to_path_buf();
+        let name = branch.clone();
+        let run = cx.background_spawn(async move { crate::diff::create_branch(&workspace, &name) });
+        cx.spawn(async move |this, cx| {
+            let result = run.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    // Another branch means other files on disk.
+                    Ok(()) => {
+                        this.close_branch_menu(cx);
+                        chat.update(cx, |chat, cx| chat.refresh_branch(cx));
+                        this.refresh_diff(cx);
+                        this.refresh_files(cx);
+                    }
+                    Err(message) => {
+                        if let Some(menu) = this.branch_menu.as_mut() {
+                            menu.error = Some(message.into());
+                        }
                     }
                 }
                 cx.notify();
@@ -5140,6 +5228,7 @@ impl HubView {
                                                 Some(cx.observe(&filter, |this, _, cx| {
                                                     if let Some(menu) = &mut this.branch_menu {
                                                         menu.selected = 0;
+                                                        menu.error = None;
                                                     }
                                                     cx.notify();
                                                 }));
@@ -5150,6 +5239,7 @@ impl HubView {
                                                     px(TITLE_BAR_HEIGHT),
                                                 ),
                                                 filter,
+                                                error: None,
                                                 selected: 0,
                                                 list_scroll: ScrollHandle::new(),
                                             });
@@ -5806,7 +5896,9 @@ struct BranchMenu {
     position: Point<Pixels>,
     /// Narrows the list as the user types.
     filter: Entity<TextInput>,
-    /// Row the arrows point at, an index into the filtered list.
+    /// git's reason the last create failed, shown under the list.
+    error: Option<SharedString>,
+    /// Row the arrows point at, an index into the rows the menu draws.
     selected: usize,
     /// Keeps the selected row in view while the arrows move it.
     list_scroll: ScrollHandle,
