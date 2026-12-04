@@ -65,7 +65,9 @@ actions!(
         NewTerminal,
         AddTerminalSelection,
         OpenInFavourite,
-        ShowShortcuts
+        ShowShortcuts,
+        OpenPalette,
+        ClosePalette
     ]
 );
 
@@ -73,6 +75,7 @@ mod login;
 mod drawer;
 mod open_in;
 mod overview;
+mod palette;
 mod scripts;
 mod search;
 mod shortcuts;
@@ -196,6 +199,14 @@ pub fn bind_keys(cx: &mut App) {
         ToggleTerminal,
         Some(KEY_CONTEXT),
     )]);
+    cx.bind_keys([
+        KeyBinding::new(
+            &crate::keys::binding("cmd-k"),
+            OpenPalette,
+            Some(KEY_CONTEXT),
+        ),
+        KeyBinding::new("escape", ClosePalette, Some(palette::PALETTE_CONTEXT)),
+    ]);
     // Ctrl+Shift+`: gpui reports the shifted key as `~` on a real keyboard and
     // as shift+` elsewhere; bind both.
     cx.bind_keys([
@@ -427,6 +438,8 @@ pub struct HubView {
     pending_login: Option<Option<String>>,
     /// Session search (⌘⇧F); kept when hidden, so it comes back as it was.
     search: Option<search::SearchPage>,
+    /// The command palette (⌘K); nothing is kept while it is closed.
+    palette: Option<palette::Palette>,
     /// The search page replaces the main area.
     search_open: bool,
     /// The ⌘/ overlay lists every shortcut.
@@ -651,6 +664,7 @@ impl HubView {
             providers: None,
             pending_login: None,
             search: None,
+            palette: None,
             search_open: false,
             shortcuts_open: false,
             pending_reveal: None,
@@ -5709,6 +5723,8 @@ impl Render for HubView {
             }
         };
 
+        let palette = self.render_palette(window, cx);
+
         let content = v_flex()
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus_handle)
@@ -5727,6 +5743,7 @@ impl Render for HubView {
             .on_action(cx.listener(Self::toggle_changes))
             .on_action(cx.listener(Self::reload_sessions))
             .on_action(cx.listener(Self::toggle_terminal))
+            .on_action(cx.listener(Self::toggle_palette))
             .on_action(cx.listener(Self::open_in_favourite))
             .on_action(cx.listener(|this, _: &ShowShortcuts, window, cx| {
                 this.toggle_shortcuts(window, cx)
@@ -5846,7 +5863,8 @@ impl Render for HubView {
                 self.open_in_menu
                     .map(|position| self.render_open_in_menu(position, cx)),
             )
-            .children(self.render_shortcuts(window, cx));
+            .children(self.render_shortcuts(window, cx))
+            .children(palette);
         crate::window_frame::decorate(content, window, cx)
     }
 }

@@ -105,6 +105,20 @@ fn next_mode<'a>(current: &str, modes: &[&'a str]) -> &'a str {
 }
 
 impl ChatView {
+    /// The modes this chat offers, by setting value and label; the command
+    /// palette lists them.
+    pub(crate) fn permission_modes(cx: &App) -> Vec<(&'static str, &'static str)> {
+        available_modes(cx)
+            .iter()
+            .map(|(value, label, ..)| (*value, *label))
+            .collect()
+    }
+
+    /// The mode this chat is in; the command palette marks it.
+    pub(crate) fn permission_mode(&self) -> &str {
+        &self.permission_mode
+    }
+
     pub(super) fn cycle_permission(
         &mut self,
         _: &CyclePermission,
@@ -119,7 +133,7 @@ impl ChatView {
 
     /// This chat only: another chat keeps its own mode, and the setting stays
     /// the default for chats opened later.
-    fn set_permission_mode(&mut self, mode: &str, cx: &mut Context<Self>) {
+    pub(crate) fn set_permission_mode(&mut self, mode: &str, cx: &mut Context<Self>) {
         let current = self.permission_mode.clone();
         if mode == "plan" && current != "plan" {
             self.mode_before_plan = current;
