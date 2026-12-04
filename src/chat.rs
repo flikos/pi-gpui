@@ -489,6 +489,11 @@ pub struct ChatView {
     /// prompt to the draft.
     history: Option<(usize, SharedString)>,
     /// Project files for `@` mentions; `None` until first loaded.
+    /// Runs pi-subagents keeps going after their call returned, read from
+    /// their own `status.json` while they work.
+    external_runs: HashMap<String, Vec<agent::Subagent>>,
+    external_polling: bool,
+    _external_task: Task<()>,
     /// Messages waiting for the running turn to end.
     queued: Vec<String>,
     /// Comments on diff lines, sent with the next message.
@@ -682,6 +687,9 @@ impl ChatView {
             animation: AnimationTicker::default(),
             dialog: None,
             history: None,
+            external_runs: HashMap::new(),
+            external_polling: false,
+            _external_task: Task::ready(()),
             queued: Vec::new(),
             review_comments: Vec::new(),
             permission_mode,
@@ -3551,6 +3559,87 @@ impl ChatView {
     }
 
     /// Messages waiting for the run to end, above the composer.
+    /// Runs of pi-subagents still working: their id and their status folder.
+    fn external_runs_to_watch(&self) -> Vec<(String, PathBuf)> {
+        let mut watched = Vec::new();
+        for row in &self.rows {
+            let Row::Tool { name, details, .. } = row else {
+                continue;
+            };
+            if name != "subagent" {
+                continue;
+            }
+            let Some((id, dir)) = agent::external_run(details) else {
+                continue;
+            };
+            let finished = self
+                .external_runs
+                .get(&id)
+                .is_some_and(|runs| !runs.is_empty() && runs.iter().all(|run| run.status != "running"));
+            if !finished {
+                watched.push((id, dir));
+            }
+        }
+        watched
+    }
+
+    /// Reads those runs' own status once a second until none is running, so
+    /// the card's circle stops (and turns into a check or a cross) when the
+    /// background work is over.
+    fn ensure_external_runs_watched(&mut self, cx: &mut Context<Self>) {
+        if self.external_polling || self.external_runs_to_watch().is_empty() {
+            return;
+        }
+        self.external_polling = true;
+        self._external_task = cx.spawn(async move |this, cx| {
+            loop {
+                let watched = this
+                    .update(cx, |this, _| this.external_runs_to_watch())
+                    .unwrap_or_default();
+                if watched.is_empty() {
+                    break;
+                }
+                let read = cx
+                    .background_spawn(async move {
+                        let mut found = Vec::new();
+                        for (id, dir) in watched {
+                            let Ok(text) = std::fs::read_to_string(dir.join("status.json")) else {
+                                continue;
+                            };
+                            let Ok(status) = serde_json::from_str::<serde_json::Value>(&text) else {
+                                continue;
+                            };
+                            let runs = agent::live_runs(&status);
+                            if !runs.is_empty() {
+                                found.push((id, runs));
+                            }
+                        }
+                        found
+                    })
+                    .await;
+                if this
+                    .update(cx, |this, cx| {
+                        for (id, runs) in read {
+                            this.external_runs.insert(id, runs);
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1))
+                    .await;
+            }
+            this.update(cx, |this, cx| {
+                this.external_polling = false;
+                cx.notify();
+            })
+            .ok();
+        });
+    }
+
     /// Diff comments waiting for the next message, as removable chips.
     fn render_review_comments(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.review_comments.is_empty() {
@@ -3898,6 +3987,7 @@ impl Render for ChatView {
             });
             window.request_animation_frame();
         }
+        self.ensure_external_runs_watched(cx);
         self.focus_pending_dialog(window, cx);
         self.focus_new_prompt(window, cx);
         self.sync_plugin_view_focus(window, cx);

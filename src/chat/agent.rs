@@ -190,6 +190,60 @@ pub(super) fn external_subagents_of(details: &Value) -> Vec<Subagent> {
     }]
 }
 
+/// The run a pi-subagents launch belongs to: its id and the folder with its
+/// live `status.json`.
+pub(super) fn external_run(details: &Value) -> Option<(String, PathBuf)> {
+    let id = details["asyncId"]
+        .as_str()
+        .or(details["runId"].as_str())
+        .filter(|id| !id.is_empty())?;
+    let dir = details["asyncDir"].as_str().filter(|dir| !dir.is_empty())?;
+    Some((id.to_string(), PathBuf::from(dir)))
+}
+
+/// One run as pi-subagents writes it in `status.json`: the truth about a
+/// background run, which its tool result never updates.
+pub(super) fn live_runs(status: &Value) -> Vec<Subagent> {
+    let steps = status["steps"].as_array().cloned().unwrap_or_default();
+    if steps.is_empty() {
+        return Vec::new();
+    }
+    steps
+        .iter()
+        .map(|step| {
+            let status = match step["status"].as_str().unwrap_or("running") {
+                "complete" | "completed" | "done" => "done",
+                "failed" | "stopped" | "paused" | "error" => "failed",
+                _ => "running",
+            };
+            Subagent {
+                name: step["agent"]
+                    .as_str()
+                    .or(step["sessionName"].as_str())
+                    .unwrap_or("Subagent")
+                    .to_string(),
+                brief: step["description"]
+                    .as_str()
+                    .or(step["label"].as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                status: status.to_string(),
+                started_at: step["startedAt"].as_i64(),
+                ended_at: step["endedAt"].as_i64(),
+                tokens: step["tokens"]["total"]
+                    .as_u64()
+                    .or(step["tokens"].as_u64())
+                    .unwrap_or(0),
+                last_tool: step["currentTool"].as_str().unwrap_or_default().to_string(),
+                session_file: step["sessionFile"]
+                    .as_str()
+                    .filter(|file| !file.is_empty())
+                    .map(PathBuf::from),
+            }
+        })
+        .collect()
+}
+
 /// The sessions of a `subagent` run, read like the links of a tool row so
 /// that their cards can open them.
 pub(super) fn session_files(details: &Value) -> Vec<PathBuf> {
@@ -211,7 +265,9 @@ impl ChatView {
                 let runs = if name == "pi_gpui_subagent" {
                     subagents_of(details)
                 } else if name == "subagent" {
-                    external_subagents_of(details)
+                    external_run(details)
+                        .and_then(|(id, _)| self.external_runs.get(&id).cloned())
+                        .unwrap_or_else(|| external_subagents_of(details))
                 } else {
                     return false;
                 };
@@ -266,9 +322,15 @@ impl ChatView {
                 (!runs.is_empty())
                     .then(|| self.render_subagents(index, &runs, *status, false, cx))
             }
-            // The pi-subagents plugin's own tool: its runs get the same cards.
+            // The pi-subagents plugin's own tool: its runs get the same cards,
+            // kept live from the run's own status file while it works.
             "subagent" => {
-                let runs = external_subagents_of(details);
+                let live = external_run(details)
+                    .and_then(|(id, _)| self.external_runs.get(&id).cloned());
+                let runs = match live {
+                    Some(runs) if !runs.is_empty() => runs,
+                    _ => external_subagents_of(details),
+                };
                 (!runs.is_empty())
                     .then(|| self.render_subagents(index, &runs, *status, true, cx))
             }
