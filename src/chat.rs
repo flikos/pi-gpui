@@ -2800,13 +2800,15 @@ impl ChatView {
                     )
                 })
                 .child(
+                    // A filled block with an accent edge: tool rows are outlined
+                    // cards, so a user message never reads as one of them.
                     div()
                         .px(px(12.))
                         .py(px(8.))
                         .rounded(px(8.))
-                        .border_1()
-                        .border_color(colors.border)
-                        .bg(colors.panel_background)
+                        .border_l_2()
+                        .border_color(colors.text_accent.opacity(0.55))
+                        .bg(colors.element_background)
                         .child(SelectableText::new(
                             key("user"),
                             attachments::display_text(text),
