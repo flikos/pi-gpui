@@ -3,3 +3,6 @@
 .wrangler/
 
 .private/
+
+# Plans the agent saves from the chat; the actions file next to it is shared.
+.pi-gpui/plans/

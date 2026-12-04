@@ -1,0 +1,4 @@
+[
+  { "name": "Test + clippy", "command": "cargo test && cargo clippy --all-targets" },
+  { "name": "Release bundle", "command": "cargo build --release && script/bundle.sh" }
+]
