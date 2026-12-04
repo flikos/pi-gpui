@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use gpui::{App, FontWeight, Pixels, SharedString, Window, div, prelude::*, pulsating_between, px};
 
+use super::OneLine as _;
 use super::animation::phase;
 use super::theme::Color;
 
@@ -111,7 +112,7 @@ impl RenderOnce for Label {
                         .clone(),
                 )
             })
-            .when(self.truncate, |this| this.min_w(px(0.)).truncate())
+            .when(self.truncate, |this| this.min_w(px(0.)).one_line())
             .child(self.text)
     }
 }

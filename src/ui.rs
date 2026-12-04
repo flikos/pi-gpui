@@ -23,6 +23,17 @@ pub use theme::{ActiveTheme, Color, SyntaxColors, Theme, ThemeColors};
 
 use gpui::{Div, div, prelude::*};
 
+/// One line ending in "…" when it does not fit. Use instead of gpui's
+/// `truncate()`: that one keeps its first, unbounded measurement and clips
+/// mid-letter, while a one-line clamp measures again at the final width.
+pub trait OneLine: Styled + Sized {
+    fn one_line(self) -> Self {
+        self.whitespace_normal().line_clamp(1).text_ellipsis()
+    }
+}
+
+impl<T: Styled> OneLine for T {}
+
 /// Horizontal stack with centered items, like Zed's `h_flex`.
 pub fn h_flex() -> Div {
     div().flex().flex_row().items_center()
