@@ -235,14 +235,19 @@ const EDITORS: &[(&str, &str, &str, &str)] = &[
     ("zed", "Zed", "Zed.app", "zed"),
     ("sublime", "Sublime Text", "Sublime Text.app", "subl"),
     ("nova", "Nova", "Nova.app", "nova"),
+    // Not an editor: a code viewer and review workbench that serves a browser
+    // UI. It takes a folder or a file, so it rides the same menu.
+    ("px0", "px0", "", "px0"),
 ];
 
 /// The editors installed in `apps`, in the order of `EDITORS`.
 #[cfg(target_os = "macos")]
-fn editors_in(apps: &std::path::Path) -> Vec<(&'static str, &'static str)> {
+pub fn editors_in(apps: &std::path::Path) -> Vec<(&'static str, &'static str)> {
     EDITORS
         .iter()
-        .filter(|editor| apps.join(editor.2).exists())
+        // An empty bundle means "only on PATH": `apps.join("")` is the folder
+        // itself, which always exists.
+        .filter(|editor| !editor.2.is_empty() && apps.join(editor.2).exists())
         .map(|editor| (editor.0, editor.1))
         .collect()
 }
@@ -251,7 +256,15 @@ fn editors_in(apps: &std::path::Path) -> Vec<(&'static str, &'static str)> {
 #[cfg(target_os = "macos")]
 pub fn installed_editors() -> Vec<(&'static str, &'static str)> {
     // Casks and apps dragged into place both land here.
-    editors_in(std::path::Path::new("/Applications"))
+    let mut found = editors_in(std::path::Path::new("/Applications"));
+    // Tools without a bundle (px0) are found on PATH; they are last in EDITORS.
+    found.extend(
+        EDITORS
+            .iter()
+            .filter(|editor| editor.2.is_empty() && on_path(editor.3))
+            .map(|editor| (editor.0, editor.1)),
+    );
+    found
 }
 
 /// The editors installed on this machine, in the order of `EDITORS`.

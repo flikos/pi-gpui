@@ -134,7 +134,7 @@ On Linux `⌘` is `Ctrl` and `⌥` is `Alt`, with one exception: compact is `Ctr
   "permission_mode": "full",      // default for new chats: "full", "auto", "edits", "ask" or "plan" (read only)
   "auto_model": "",               // model that judges tool calls in auto mode, as "provider/model"
   "verbosity": "balanced",        // "everything" (every call open), "balanced" (one line per step) or "essentials" (conversation only)
-  "open_in": "",                  // ⌘E: "zed", "cursor", "vscode", "sublime", "nova", "files" or "terminal"; empty is the first editor found
+  "open_in": "",                  // ⌘E: "zed", "cursor", "vscode", "sublime", "nova", "px0" (a code viewer), "files" or "terminal"; empty is the first editor found
 }
 ```
 
