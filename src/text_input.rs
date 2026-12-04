@@ -534,8 +534,21 @@ impl TextInput {
         self.vertical_passthrough = passthrough;
     }
 
+    /// Where the caret is, in bytes.
+    pub fn cursor(&self) -> usize {
+        self.selected_range.end
+    }
+
     pub fn text(&self) -> SharedString {
         self.content.clone()
+    }
+
+    /// Replaces `range` with `text`, putting the caret after it. Used by the
+    /// `@` mention menu, which swaps the typed query for the file path.
+    pub fn replace_range(&mut self, range: std::ops::Range<usize>, text: &str, cx: &mut Context<Self>) {
+        self.record_undo(EditKind::Other);
+        self.replace(self.clamp_range(range), text);
+        cx.notify();
     }
 
     pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {

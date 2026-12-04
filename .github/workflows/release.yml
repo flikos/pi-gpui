@@ -104,6 +104,9 @@ jobs:
   # fails, the arm64 release is already out and the job can be run again.
   macos-intel:
     needs: macos
+    # Off for now, matching "CI macOS": the Intel build stays unshipped until
+    # someone tests it. Set to `true` to publish it again.
+    if: false
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4

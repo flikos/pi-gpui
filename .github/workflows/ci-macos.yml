@@ -1,6 +1,6 @@
-# Builds and tests both macOS architectures on every change to the code, so a
-# release never finds out about an Intel or Apple silicon break. The zip is
-# kept as an artifact for trying a change before it is released.
+# Builds and tests macOS on Apple silicon on every change to the code, so a
+# release never finds out about an Apple silicon break. The zip is kept as an
+# artifact for trying a change before it is released.
 #
 # Separate from ci.yml so the macOS and Linux CI can evolve independently.
 name: CI macOS
@@ -21,8 +21,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macos-15 is Apple silicon; macos-15-intel is the Intel image.
-        runner: [macos-15, macos-15-intel]
+        # macos-15 is Apple silicon; macos-15-intel is the Intel image, off for
+        # now: it adds about 25 minutes to every push. Add it back to test it.
+        runner: [macos-15]
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4

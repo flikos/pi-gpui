@@ -4,6 +4,7 @@ mod dialog;
 mod find;
 mod history;
 mod log_viewer;
+mod mentions;
 mod overlays;
 mod plugin_form;
 mod plugin_prompt;
@@ -474,6 +475,13 @@ pub struct ChatView {
     /// Prompt history (↑/↓ in the composer): steps back from the newest
     /// prompt to the draft.
     history: Option<(usize, SharedString)>,
+    /// Project files for `@` mentions; `None` until first loaded.
+    mention_files: Option<std::sync::Arc<Vec<String>>>,
+    mention_open: bool,
+    mention_highlight: usize,
+    mention_dismissed: Option<SharedString>,
+    mention_scroll: ScrollHandle,
+    _mention_task: Task<()>,
     find: Option<find::FindBar>,
     stash: Vec<stash::StashEntry>,
     stash_open: bool,
@@ -507,7 +515,13 @@ impl ChatView {
         // The send button's state depends on the composer text.
         let composer_subscription = cx.observe(&composer, |this, composer, cx| {
             this.slash_highlight = 0;
-            let menu_open = !this.slash_matches(cx).is_empty();
+            this.mention_highlight = 0;
+            let mention_open = this.mention_matches(cx).is_some();
+            if mention_open && !this.mention_open {
+                this.load_mention_files(cx);
+            }
+            this.mention_open = mention_open;
+            let menu_open = mention_open || !this.slash_matches(cx).is_empty();
             composer.update(cx, |composer, _| {
                 composer.set_vertical_passthrough(menu_open)
             });
@@ -616,6 +630,12 @@ impl ChatView {
             animation: AnimationTicker::default(),
             dialog: None,
             history: None,
+            mention_files: None,
+            mention_open: false,
+            mention_highlight: 0,
+            mention_dismissed: None,
+            mention_scroll: ScrollHandle::default(),
+            _mention_task: Task::ready(()),
             find: None,
             stash: stash::load(),
             stash_open: false,
@@ -1046,6 +1066,13 @@ impl ChatView {
                 return;
             }
         }
+        if let Some(file) = self
+            .mention_matches(cx)
+            .and_then(|(_, files)| files.get(self.mention_highlight).copied())
+        {
+            self.accept_mention(file, cx);
+            return;
+        }
         if let Some(&index) = self.slash_matches(cx).get(self.slash_highlight) {
             self.accept_slash(index, true, window, cx);
             return;
@@ -1069,35 +1096,42 @@ impl ChatView {
         }
 
         let steering = self.running;
+        if self.send_prompt(message, steering, cx) {
+            self.composer.update(cx, |composer, cx| composer.clear(cx));
+        }
+        cx.notify();
+    }
+
+    /// Hands one message to pi; false when the write failed (the notice says why).
+    fn send_prompt(&mut self, message: &str, steer: bool, cx: &mut Context<Self>) -> bool {
         let mut command = json!({ "type": "prompt", "message": message });
-        if steering {
+        if steer {
             command["streamingBehavior"] = json!("steer");
         }
-
         let previous_len = self.rows.len();
         match self.send(command) {
             Ok(_) => {
                 self.rows.push(Row::User {
                     at: Some(now_ms()),
                     text: SharedString::from(message.to_string()),
-                    steering,
+                    steering: steer,
                     images: attachments::image_paths_in(message)
                         .into_iter()
                         .map(Picture::File)
                         .collect(),
                 });
                 self.pending_prompt = true;
-                self.composer.update(cx, |composer, cx| composer.clear(cx));
                 // Sending is an explicit "show me the latest": re-enter follow mode.
                 self.list_state.reset(self.rows.len());
                 cx.emit(ChatEvent::Changed);
+                true
             }
             Err(error) => {
                 self.push_notice(Tone::Error, error);
                 self.sync_list(previous_len, Vec::new());
+                false
             }
         }
-        cx.notify();
     }
 
     fn cancel_run(&mut self, _: &CancelRun, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1642,11 +1676,32 @@ impl ChatView {
         cx.notify();
     }
 
+    fn move_mention_highlight(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let count = self
+            .mention_matches(cx)
+            .map_or(0, |(_, matches)| matches.len());
+        if count == 0 {
+            return;
+        }
+        self.mention_highlight =
+            (self.mention_highlight as isize + delta).rem_euclid(count as isize) as usize;
+        self.mention_scroll.scroll_to_item(self.mention_highlight);
+        cx.notify();
+    }
+
     fn slash_up(&mut self, _: &SlashUp, _: &mut Window, cx: &mut Context<Self>) {
+        if self.slash_matches(cx).is_empty() {
+            cx.propagate();
+            return;
+        }
         self.move_slash_highlight(-1, cx);
     }
 
     fn slash_down(&mut self, _: &SlashDown, _: &mut Window, cx: &mut Context<Self>) {
+        if self.slash_matches(cx).is_empty() {
+            cx.propagate();
+            return;
+        }
         self.move_slash_highlight(1, cx);
     }
 
@@ -1666,6 +1721,22 @@ impl ChatView {
         self.composer
             .update(cx, |composer, _| composer.set_vertical_passthrough(false));
         cx.notify();
+    }
+
+    fn mention_up(&mut self, _: &text_input::Up, _: &mut Window, cx: &mut Context<Self>) {
+        if self.mention_matches(cx).is_none() {
+            cx.propagate();
+            return;
+        }
+        self.move_mention_highlight(-1, cx);
+    }
+
+    fn mention_down(&mut self, _: &text_input::Down, _: &mut Window, cx: &mut Context<Self>) {
+        if self.mention_matches(cx).is_none() {
+            cx.propagate();
+            return;
+        }
+        self.move_mention_highlight(1, cx);
     }
 
     /// Enter on a menu entry runs app commands whose arguments are optional;
@@ -3314,6 +3385,9 @@ impl ChatView {
         let slash_matches = self.slash_matches(cx);
         let slash_menu =
             (!slash_matches.is_empty()).then(|| self.render_slash_menu(&slash_matches, cx));
+        let mention_menu = self
+            .mention_matches(cx)
+            .map(|(_, matches)| self.render_mention_menu(&matches, cx));
         let has_text = !self.composer.read(cx).text().trim().is_empty();
 
         // Fixed height, so the list does not jump when activity appears.
@@ -3436,6 +3510,7 @@ impl ChatView {
                                 move |style, _, _, _| style.border_color(border)
                             })
                             .children(slash_menu)
+            .children(mention_menu)
                             .w_full()
                             .rounded(px(8.))
                             .border_1()
@@ -3616,16 +3691,27 @@ impl Render for ChatView {
             .on_action(cx.listener(Self::tree_fork))
             .on_action(cx.listener(Self::tree_close))
             .on_action(cx.listener(Self::log_close))
+            .on_action(cx.listener(Self::mention_up))
+            .on_action(cx.listener(Self::mention_down))
             .on_action(cx.listener(Self::slash_up))
             .on_action(cx.listener(Self::slash_down))
             .on_action(cx.listener(Self::slash_complete))
             .on_action(cx.listener(Self::slash_dismiss))
             .on_action(cx.listener(Self::open_find))
             .on_action(cx.listener(Self::stash_draft))
-            // Esc closes the stash menu before it stops the run.
+            // Esc closes the stash and mention menus before it stops the run.
             .capture_action(cx.listener(|this, _: &CancelRun, _, cx| {
                 if this.stash_open {
                     this.stash_open = false;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.mention_open {
+                    this.mention_dismissed = Some(this.composer.read(cx).text());
+                    this.mention_open = false;
+                    this.composer
+                        .update(cx, |composer, _| composer.set_vertical_passthrough(false));
                     cx.notify();
                     cx.stop_propagation();
                 }
