@@ -10,6 +10,7 @@ mod plugin_prompt;
 mod plugin_view;
 mod remote;
 mod slash;
+mod stash;
 mod tree;
 mod usage;
 
@@ -48,6 +49,7 @@ actions!(
         CancelRun,
         FindInChat,
         FindClose,
+        StashDraft,
         ToggleModelPicker,
         DismissModelPicker,
         CopySelection,
@@ -100,6 +102,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", CancelRun, Some(KEY_CONTEXT)),
         KeyBinding::new(&crate::keys::binding("cmd-f"), FindInChat, Some(KEY_CONTEXT)),
         KeyBinding::new("escape", FindClose, Some(find::FIND_CONTEXT)),
+        KeyBinding::new(&crate::keys::binding("cmd-s"), StashDraft, Some(KEY_CONTEXT)),
         KeyBinding::new(
             &crate::keys::binding("cmd-shift-m"),
             ToggleModelPicker,
@@ -472,6 +475,8 @@ pub struct ChatView {
     /// prompt to the draft.
     history: Option<(usize, SharedString)>,
     find: Option<find::FindBar>,
+    stash: Vec<stash::StashEntry>,
+    stash_open: bool,
     /// Move focus to the new dialog on the next render.
     focus_dialog: bool,
     /// Free text typed for a select; answers the input it leads to.
@@ -612,6 +617,8 @@ impl ChatView {
             dialog: None,
             history: None,
             find: None,
+            stash: stash::load(),
+            stash_open: false,
             focus_dialog: false,
             queued_dialog_answer: None,
             view_focus: cx.focus_handle(),
@@ -3456,6 +3463,7 @@ impl ChatView {
                                             .gap(px(2.))
                                             .child(self.render_model_chip(cx))
                                             .children(self.render_usage_ring(cx))
+                                            .when_some(self.render_stash_button(cx), |this, button| this.child(button))
                                             .child(
                                                 IconButton::new("compact", IconName::Compact)
                                                     .icon_size(IconSize::Small)
@@ -3612,6 +3620,15 @@ impl Render for ChatView {
             .on_action(cx.listener(Self::slash_complete))
             .on_action(cx.listener(Self::slash_dismiss))
             .on_action(cx.listener(Self::open_find))
+            .on_action(cx.listener(Self::stash_draft))
+            // Esc closes the stash menu before it stops the run.
+            .capture_action(cx.listener(|this, _: &CancelRun, _, cx| {
+                if this.stash_open {
+                    this.stash_open = false;
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(Self::history_up))
             .on_action(cx.listener(Self::history_down))
             .on_action(cx.listener(Self::submit))

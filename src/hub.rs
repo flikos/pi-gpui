@@ -5586,7 +5586,7 @@ fn load_expand_details(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn write_atomically(path: &Path, value: &Value) -> Result<(), String> {
+pub(crate) fn write_atomically(path: &Path, value: &Value) -> Result<(), String> {
     let directory = path.parent().ok_or("no parent folder")?;
     fs::create_dir_all(directory).map_err(|error| error.to_string())?;
     let temporary = path.with_extension("json.tmp");
