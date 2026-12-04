@@ -2,6 +2,7 @@
 
 mod agent;
 mod checkpoints;
+mod controls;
 mod dialog;
 mod find;
 mod history;
@@ -55,6 +56,7 @@ actions!(
         FindClose,
         StashDraft,
         ToggleModelPicker,
+        CyclePermission,
         DismissModelPicker,
         CopySelection,
         ToggleTree,
@@ -113,6 +115,7 @@ pub fn bind_keys(cx: &mut App) {
             ToggleModelPicker,
             Some(KEY_CONTEXT),
         ),
+        KeyBinding::new("shift-tab", CyclePermission, Some(KEY_CONTEXT)),
         // Text selected in the transcript; the composer has its own cmd-c.
         KeyBinding::new(
             &crate::keys::binding("cmd-c"),
@@ -490,6 +493,18 @@ pub struct ChatView {
     queued: Vec<String>,
     /// Comments on diff lines, sent with the next message.
     review_comments: Vec<crate::diff::ReviewComment>,
+    /// The agent's task list, as the extension last published it.
+    tasks: Vec<controls::Task>,
+    /// The `/goal` text, empty when there is none.
+    goal: String,
+    /// The task list is unfolded under the goal strip.
+    tasks_open: bool,
+    permission_menu: bool,
+    experience_menu: bool,
+    /// When a chip menu was last dismissed by a click outside it.
+    menus_closed_at: Option<Instant>,
+    /// The mode `plan` was turned on from.
+    mode_before_plan: String,
     /// Checkpoint refs saved for this session.
     checkpoints: HashSet<String>,
     /// The row whose files a restore changed, and how to undo it.
@@ -650,6 +665,13 @@ impl ChatView {
             history: None,
             queued: Vec::new(),
             review_comments: Vec::new(),
+            tasks: Vec::new(),
+            goal: String::new(),
+            tasks_open: false,
+            permission_menu: false,
+            experience_menu: false,
+            menus_closed_at: None,
+            mode_before_plan: "full".to_string(),
             checkpoints: HashSet::new(),
             restore_undo: None,
             mention_files: None,
@@ -2534,6 +2556,21 @@ impl ChatView {
                     self.usage_extra = Some(extra);
                 }
             }
+            "setStatus" if record["statusKey"] == controls::TODOS_KEY => {
+                self.tasks = controls::parse_tasks(record["statusText"].as_str().unwrap_or_default());
+                // Open while pi works through it; folds away once all is done.
+                self.tasks_open = self.running
+                    && !self.tasks.iter().all(|task| task.status == "completed");
+                cx.notify();
+            }
+            "setStatus" if record["statusKey"] == controls::GOAL_KEY => {
+                self.goal = record["statusText"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                cx.notify();
+            }
             // Other statuses, setWidget, setTitle: no UI for them yet.
             _ => {}
         }
@@ -3728,6 +3765,7 @@ impl ChatView {
                     )
                     .gap(px(6.))
                     .child(activity_line)
+                    .children(self.render_pinned(cx))
                     .children(self.render_queue(cx))
                     .children(self.render_subagents_pill(cx))
                     .children(self.render_review_comments(cx))
@@ -3776,7 +3814,10 @@ impl ChatView {
                                             .flex_1()
                                             .min_w(px(0.))
                                             .gap(px(2.))
+                                            .children(self.render_mode_switch(cx))
+                                            .child(self.render_experience_chip(cx))
                                             .child(self.render_model_chip(cx))
+                                            .child(self.render_permission_chip(cx))
                                             .children(self.render_usage_ring(cx))
                                             .when_some(self.render_stash_button(cx), |this, button| this.child(button))
                                             .child(
@@ -3954,6 +3995,11 @@ impl Render for ChatView {
                         .update(cx, |composer, _| composer.set_vertical_passthrough(false));
                     cx.notify();
                     cx.stop_propagation();
+                    return;
+                }
+                if this.permission_menu || this.experience_menu {
+                    this.close_chip_menus(cx);
+                    cx.stop_propagation();
                 }
             }))
             .on_action(cx.listener(Self::history_up))
@@ -3964,6 +4010,7 @@ impl Render for ChatView {
             )
             .on_action(cx.listener(Self::cancel_run))
             .on_action(cx.listener(Self::toggle_model_picker))
+            .on_action(cx.listener(Self::cycle_permission))
             .on_action(cx.listener(Self::copy_selection))
             .size_full()
             .bg(colors.editor_background)
