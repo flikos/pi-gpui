@@ -214,7 +214,20 @@ mod tests {
         fs::write(root.join("bun.lock"), "").unwrap();
         fs::write(root.join("Makefile"), "lint:\n").unwrap();
         let commands: Vec<String> = detect(&root).into_iter().map(|s| s.command).collect();
+        // Cargo tasks, with your own actions first.
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        fs::create_dir_all(root.join(".pi-gpui")).unwrap();
+        fs::write(
+            root.join(".pi-gpui/actions.json"),
+            r#"[{"name":"Deploy","command":"./deploy.sh"}]"#,
+        )
+        .unwrap();
+        let with_cargo: Vec<String> = detect(&root).into_iter().map(|s| s.command).collect();
         fs::remove_dir_all(&root).ok();
         assert_eq!(commands, ["bun run dev", "make lint"]);
+        assert_eq!(
+            with_cargo,
+            ["./deploy.sh", "bun run dev", "cargo run", "cargo test", "make lint"]
+        );
     }
 }
