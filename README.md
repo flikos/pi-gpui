@@ -110,6 +110,10 @@ On Linux `⌘` is `Ctrl` and `⌥` is `Alt`, with one exception: compact is `Ctr
   "content_max_width": 820,       // widest the chat column gets, in pixels, or "full"
   "buffer_font_family": "JetBrains Mono NL",  // code; bundled with the app
   "buffer_font_size": 12,
+  "pi_experience": "classic",     // "classic", "everyday" (plan mode, /goal, task list) or "agentic" (+ subagents)
+  "autopilot": false,             // agentic pi with a goal set keeps going until the goal is met
+  "permission_mode": "full",      // "full", "auto", "edits", "ask" or "plan" (read only)
+  "auto_model": "",               // model that judges tool calls in auto mode, as "provider/model"
   "open_in": "",                  // ⌘E: "zed", "cursor", "vscode", "sublime", "nova", "files" or "terminal"; empty is the first editor found
 }
 ```

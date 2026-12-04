@@ -60,6 +60,18 @@ const DEFAULT_FILE: &str = r#"// Pi GPUI settings.
   "buffer_font_family": "JetBrains Mono NL",
   "buffer_font_size": 12,
 
+  // What Pi GPUI adds to pi: "classic" (pi as it ships), "everyday" (plan
+  // mode, /goal and a pinned task list) or "agentic" (everyday plus subagents).
+  "pi_experience": "classic",
+  // Agentic pi with a goal set: keep going on its own until the goal is met.
+  "autopilot": false,
+
+  // When pi asks before a tool runs: "full" (never), "auto" (a model decides),
+  // "edits" (edits run, commands ask), "ask" (all changes ask) or "plan" (read only).
+  "permission_mode": "full",
+  // Model for auto mode as "provider/model"; empty uses the session's model.
+  "auto_model": "",
+
   // "Open in" (⌘E): an editor installed on this machine ("cursor", "vscode",
   // "zed", "sublime", "nova"), "files" for the file manager, or "terminal"
   // for the terminal drawer. Empty picks the first editor found.
@@ -78,6 +90,14 @@ pub struct Settings {
     pub content_max_width: Option<f32>,
     pub buffer_font_family: SharedString,
     pub buffer_font_size: f32,
+    /// "classic", "everyday" or "agentic": what the agent extension adds to pi.
+    pub pi_experience: String,
+    /// Agentic pi keeps going until the goal is met.
+    pub autopilot: bool,
+    /// "full", "auto", "edits", "ask" or "plan": when pi asks before a tool runs.
+    pub permission_mode: String,
+    /// "provider/model" that judges tool calls in auto mode; empty: the session's model.
+    pub auto_model: String,
     /// What ⌘E opens the project in: an editor id, `files` or `terminal`;
     /// empty is the first editor found.
     pub open_in: String,
@@ -96,6 +116,10 @@ impl Default for Settings {
             content_max_width: Some(DEFAULT_CONTENT_WIDTH),
             buffer_font_family: DEFAULT_BUFFER_FONT.into(),
             buffer_font_size: 12.,
+            pi_experience: "classic".into(),
+            autopilot: false,
+            permission_mode: "full".into(),
+            auto_model: String::new(),
             open_in: String::new(),
             plugin_values: serde_json::Map::new(),
         }
@@ -150,6 +174,24 @@ impl Settings {
             },
             buffer_font_family: text("buffer_font_family", defaults.buffer_font_family),
             buffer_font_size: size("buffer_font_size", defaults.buffer_font_size),
+            pi_experience: choice(
+                value,
+                "pi_experience",
+                &["classic", "everyday", "agentic"],
+                defaults.pi_experience,
+            ),
+            autopilot: value["autopilot"].as_bool().unwrap_or(defaults.autopilot),
+            permission_mode: choice(
+                value,
+                "permission_mode",
+                &["full", "auto", "edits", "ask", "plan"],
+                defaults.permission_mode,
+            ),
+            auto_model: value["auto_model"]
+                .as_str()
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
             open_in: value["open_in"]
                 .as_str()
                 .map(str::trim)
@@ -188,6 +230,15 @@ impl Settings {
     pub fn scaled(&self, pixels: f32) -> gpui::Pixels {
         gpui::px(pixels * self.ui_scale)
     }
+}
+
+/// One of `allowed`, else `fallback`: an unknown value is a typo, not a choice.
+fn choice(value: &Value, key: &str, allowed: &[&str], fallback: String) -> String {
+    value[key]
+        .as_str()
+        .map(str::trim)
+        .filter(|text| allowed.contains(text))
+        .map_or(fallback, str::to_string)
 }
 
 /// The settings file and its watcher.
@@ -685,6 +736,30 @@ mod tests {
             parse(r#"{ "agent_font_size": 14, "buffer_font_size": 12, "ui_scale": 1.5 }"#).unwrap();
         assert_eq!(settings.agent_text_size(), 21.);
         assert_eq!(settings.buffer_text_size(), 18.);
+    }
+
+    #[test]
+    fn agent_settings_round_trip() {
+        let written = set_top_level_value(DEFAULT_FILE, "permission_mode", &json!("plan"));
+        assert!(written.contains("// When pi asks before a tool runs"));
+        assert_eq!(parse(&written).unwrap().permission_mode, "plan");
+        let written = set_top_level_value(&written, "autopilot", &json!(true));
+        assert!(parse(&written).unwrap().autopilot);
+        let written = set_top_level_value(&written, "pi_experience", &json!("agentic"));
+        assert_eq!(parse(&written).unwrap().pi_experience, "agentic");
+        let written = set_top_level_value(&written, "auto_model", &json!("anthropic/claude"));
+        assert_eq!(parse(&written).unwrap().auto_model, "anthropic/claude");
+    }
+
+    #[test]
+    fn unknown_agent_settings_fall_back_one_by_one() {
+        let settings = parse(
+            r#"{ "pi_experience": "expert", "permission_mode": "yolo", "auto_model": "  " }"#,
+        )
+        .unwrap();
+        assert_eq!(settings.pi_experience, "classic");
+        assert_eq!(settings.permission_mode, "full");
+        assert_eq!(settings.auto_model, "");
     }
 
     #[test]
