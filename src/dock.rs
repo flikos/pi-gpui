@@ -10,14 +10,16 @@ use crate::ui::IconName;
 pub enum PanelKind {
     Sessions,
     Files,
+    File,
     Diff,
     Overview,
 }
 
 impl PanelKind {
-    pub const ALL: [PanelKind; 4] = [
+    pub const ALL: [PanelKind; 5] = [
         PanelKind::Sessions,
         PanelKind::Files,
+        PanelKind::File,
         PanelKind::Diff,
         PanelKind::Overview,
     ];
@@ -26,6 +28,7 @@ impl PanelKind {
         match self {
             PanelKind::Sessions => "sessions",
             PanelKind::Files => "files",
+            PanelKind::File => "file",
             PanelKind::Diff => "diff",
             PanelKind::Overview => "overview",
         }
@@ -39,6 +42,7 @@ impl PanelKind {
         match self {
             PanelKind::Sessions => "Projects",
             PanelKind::Files => "Files",
+            PanelKind::File => "File",
             PanelKind::Diff => "Changes",
             PanelKind::Overview => "Overview",
         }
@@ -48,6 +52,7 @@ impl PanelKind {
         match self {
             PanelKind::Sessions => IconName::Message,
             PanelKind::Files => IconName::Folder,
+            PanelKind::File => IconName::File,
             PanelKind::Diff => IconName::Diff,
             PanelKind::Overview => IconName::Info,
         }
@@ -127,7 +132,12 @@ impl Default for Docks {
                 width: 272.,
             },
             right: Dock {
-                panels: vec![PanelKind::Files, PanelKind::Diff, PanelKind::Overview],
+                panels: vec![
+                    PanelKind::Files,
+                    PanelKind::File,
+                    PanelKind::Diff,
+                    PanelKind::Overview,
+                ],
                 active: Some(PanelKind::Files),
                 open: false,
                 width: 360.,
@@ -251,6 +261,7 @@ mod tests {
             restored.right.panels,
             vec![
                 PanelKind::Files,
+                PanelKind::File,
                 PanelKind::Diff,
                 PanelKind::Overview,
                 PanelKind::Sessions
@@ -274,16 +285,22 @@ mod tests {
         assert_eq!(docks.left.active, Some(PanelKind::Files));
         assert_eq!(
             docks.right.panels,
-            vec![PanelKind::Diff, PanelKind::Overview]
+            vec![PanelKind::File, PanelKind::Diff, PanelKind::Overview]
         );
-        assert_eq!(docks.right.active, Some(PanelKind::Diff));
+        // The saved dock had no active panel, so it takes the first one.
+        assert_eq!(docks.right.active, Some(PanelKind::File));
     }
 
     #[test]
     fn the_right_dock_shows_the_overview_after_changes() {
         assert_eq!(
             Docks::default().right.panels,
-            vec![PanelKind::Files, PanelKind::Diff, PanelKind::Overview]
+            vec![
+                PanelKind::Files,
+                PanelKind::File,
+                PanelKind::Diff,
+                PanelKind::Overview
+            ]
         );
     }
 

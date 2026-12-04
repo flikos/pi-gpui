@@ -73,6 +73,7 @@ actions!(
 
 mod login;
 mod drawer;
+mod file_view;
 mod open_in;
 mod overview;
 mod palette;
@@ -450,6 +451,8 @@ pub struct HubView {
     docks: Docks,
     diff_panel: Entity<DiffPanel>,
     files_panel: Entity<FilesPanel>,
+    /// The File tab: one file of the project, highlighted.
+    file_view: Entity<file_view::FileView>,
     /// Right-click menu of a side panel.
     panel_menu: Option<PanelMenu>,
     /// Branch menu of the title bar.
@@ -611,10 +614,17 @@ impl HubView {
         )
         .detach();
         let files_panel = cx.new(FilesPanel::new);
+        let file_view = cx.new(file_view::FileView::new);
         cx.subscribe(
             &files_panel,
             |this: &mut Self, _, event: &FilesEvent, cx| {
-                let FilesEvent::InsertPath(path) = event;
+                if let FilesEvent::Open(path) = event {
+                    this.open_file_view(path.clone(), cx);
+                    return;
+                }
+                let FilesEvent::InsertPath(path) = event else {
+                    return;
+                };
                 if let Some(chat) = &this.active_chat {
                     let edit = PluginEvent::ComposerInsert {
                         text: format!("{path} "),
@@ -674,6 +684,7 @@ impl HubView {
             docks,
             diff_panel,
             files_panel,
+            file_view,
             panel_menu: None,
             branch_menu: None,
             branch_chip_left: Rc::new(Cell::new(TRAFFIC_LIGHT_PADDING)),
@@ -2005,6 +2016,9 @@ impl HubView {
             PanelKind::Files => AnyView::from(self.files_panel.clone())
                 .cached(StyleRefinement::default().size_full())
                 .into_any_element(),
+            PanelKind::File => AnyView::from(self.file_view.clone())
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element(),
             PanelKind::Diff => AnyView::from(self.diff_panel.clone())
                 .cached(StyleRefinement::default().size_full())
                 .into_any_element(),
@@ -2847,6 +2861,7 @@ impl HubView {
         self.save(cx);
         match kind {
             PanelKind::Files => self.refresh_files(cx),
+            PanelKind::File => {}
             PanelKind::Diff => self.refresh_diff(cx),
             // The Overview lists the same changes, and the scripts.
             PanelKind::Overview => {
@@ -2859,6 +2874,17 @@ impl HubView {
     }
 
     /// Follows the active session's project; reads the disk only while visible.
+    /// Shows `path` in the File tab, switching the dock to it.
+    fn open_file_view(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        let Some(chat) = self.active_chat.clone() else {
+            return;
+        };
+        let workspace = chat.read(cx).workspace().to_path_buf();
+        self.file_view
+            .update(cx, |view, cx| view.open(&workspace, path, cx));
+        self.show_panel(PanelKind::File, cx);
+    }
+
     fn refresh_files(&mut self, cx: &mut Context<Self>) {
         let workspace = self
             .active_chat
@@ -3716,13 +3742,16 @@ impl HubView {
                     Ok(true) => {
                         this.remove_workspace(&workspace, cx);
                         this.notice = Some((
-                            "Removed the worktree: it had no changes. Its branch stays.".to_string(),
+                            "Removed the worktree: it had no changes. Its branch stays."
+                                .to_string(),
                             Color::Default,
                         ));
                     }
                     Ok(false) => {
                         this.notice = Some((
-                            format!("Kept the worktree \"{name}\": it has changes. Its branch stays."),
+                            format!(
+                                "Kept the worktree \"{name}\": it has changes. Its branch stays."
+                            ),
                             Color::Warning,
                         ));
                     }
@@ -5796,12 +5825,9 @@ impl Render for HubView {
                 Some(chat) => v_flex()
                     .flex_1()
                     .min_h(px(0.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h(px(0.))
-                            .child(AnyView::from(chat.clone()).cached(StyleRefinement::default().size_full())),
-                    )
+                    .child(div().flex_1().min_h(px(0.)).child(
+                        AnyView::from(chat.clone()).cached(StyleRefinement::default().size_full()),
+                    ))
                     .children(terminal_drawer)
                     .into_any_element(),
                 None => match &self.installation {
@@ -5833,9 +5859,11 @@ impl Render for HubView {
             .on_action(cx.listener(Self::toggle_terminal))
             .on_action(cx.listener(Self::toggle_palette))
             .on_action(cx.listener(Self::open_in_favourite))
-            .on_action(cx.listener(|this, _: &ShowShortcuts, window, cx| {
-                this.toggle_shortcuts(window, cx)
-            }))
+            .on_action(
+                cx.listener(|this, _: &ShowShortcuts, window, cx| {
+                    this.toggle_shortcuts(window, cx)
+                }),
+            )
             .on_key_down(cx.listener(Self::on_shortcuts_key))
             // Esc in the composer stops the run; an open menu closes first.
             .capture_action(cx.listener(|this, _: &crate::chat::CancelRun, _, cx| {
