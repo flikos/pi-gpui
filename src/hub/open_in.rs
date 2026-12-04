@@ -112,9 +112,12 @@ impl HubView {
         self.active_chat.as_ref()?;
         let current = *favourite(&Settings::get(cx).open_in, choices());
         Some(
-            Button::new("open-in", format!("Open in {}", current.name()))
-                .icon(current.icon())
-                .tooltip(Tooltip::with_keys("Open the project in…", "⌘E"))
+            Button::new("open-in", "Open project")
+                .icon(IconName::FolderOpen)
+                .tooltip(Tooltip::with_keys(
+                    format!("Open this project's folder in {} (⌘E)", current.name()),
+                    "⌘E",
+                ))
                 .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
                     // Right under the title bar, at the click.
                     this.open_in_menu = Some(point(event.position().x, px(TITLE_BAR_HEIGHT)));
@@ -178,7 +181,27 @@ impl HubView {
                         this.open_in_menu = None;
                         cx.notify();
                     }))
-                    .children(items),
+                    .child(
+                        div().px(px(8.)).pt(px(4.)).pb(px(4.)).child(
+                            Label::new("Open this project's folder in")
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted),
+                        ),
+                    )
+                    .children(items)
+                    .child(
+                        div()
+                            .px(px(8.))
+                            .pt(px(6.))
+                            .pb(px(4.))
+                            .border_t_1()
+                            .border_color(colors.border_variant)
+                            .child(
+                                Label::new("The pick is remembered; ⌘E opens it again")
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Placeholder),
+                            ),
+                    ),
             ),
         )
         .with_priority(1)
