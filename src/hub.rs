@@ -5198,12 +5198,12 @@ impl HubView {
                     .pr(px(10.))
                     .gap(px(12.))
                     .children(self.render_dock_toggle(DockSide::Left, cx))
-                    .children(self.render_open_in_button(cx))
                     .child(div().flex_1().min_w(px(0.)).flex().child(breadcrumb))
                     .child(
                         h_flex()
                             .flex_none()
                             .gap(px(12.))
+                            .children(self.render_open_in_button(cx))
                             .children(plugin_statuses)
                             .children(status)
                             .children(self.render_update_chip(cx))
