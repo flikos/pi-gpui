@@ -1762,6 +1762,10 @@ impl HubView {
         match event {
             ChatEvent::Changed => {
                 self.report_session_state(&chat, cx);
+                // A prompt was sent: the Changes panel can now diff the last turn.
+                if self.active_chat.as_ref() == Some(&chat) {
+                    self.refresh_diff(cx);
+                }
                 cx.notify();
             }
             ChatEvent::Login { provider } => {
@@ -2725,8 +2729,13 @@ impl HubView {
             .map(|chat| chat.read(cx).workspace().to_path_buf());
         let visible =
             self.docks.is_visible(PanelKind::Diff) || self.docks.is_visible(PanelKind::Overview);
+        let checkpoint = self
+            .active_chat
+            .as_ref()
+            .and_then(|chat| chat.read(cx).latest_checkpoint());
         self.diff_panel.update(cx, |panel, cx| {
             panel.set_workspace(workspace, cx);
+            panel.set_last_turn(checkpoint, cx);
             if visible {
                 panel.refresh(cx);
             }

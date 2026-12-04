@@ -24,6 +24,15 @@ impl ChatView {
         self.checkpoint_ref(row).filter(|refname| self.checkpoints.contains(refname))
     }
 
+    /// The checkpoint taken before the latest prompt, for the Changes panel.
+    pub fn latest_checkpoint(&self) -> Option<String> {
+        let last = self
+            .rows
+            .iter()
+            .rposition(|row| matches!(row, Row::User { .. }))?;
+        self.saved_checkpoint(last)
+    }
+
     pub(super) fn load_checkpoints(&mut self, cx: &mut Context<Self>) {
         let Some(file) = self.session_file.clone() else {
             return;

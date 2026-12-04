@@ -312,6 +312,10 @@ pub struct DiffPanel {
     _git_task: Task<()>,
     /// The commit button's menu is open.
     actions_open: bool,
+    /// The checkpoint taken before the latest prompt: what "Last turn" diffs against.
+    last_turn: Option<String>,
+    /// Show only what changed since that checkpoint.
+    since_last_turn: bool,
     /// The line being commented on: file path and index in its lines.
     review_at: Option<(String, usize)>,
     review_input: Entity<TextInput>,
@@ -385,6 +389,8 @@ impl DiffPanel {
             git_result: None,
             _git_task: Task::ready(()),
             actions_open: false,
+            last_turn: None,
+            since_last_turn: false,
             review_at: None,
             review_input: cx.new(|cx| TextInput::single_line("Comment on this line…", cx)),
             refreshing: false,
@@ -424,7 +430,8 @@ impl DiffPanel {
             return;
         }
         self.refreshing = true;
-        let load = cx.background_spawn(async move { load_changes(&workspace) });
+        let since = self.since_last_turn.then(|| self.last_turn.clone()).flatten();
+        let load = cx.background_spawn(async move { load_changes(&workspace, since.as_deref()) });
         self._task = cx.spawn(async move |this, cx| {
             let result = load.await;
             this.update(cx, |this, cx| {
@@ -443,6 +450,18 @@ impl DiffPanel {
             .ok();
         });
         cx.notify();
+    }
+
+    /// The checkpoint before the active chat's latest prompt, from the chat.
+    pub fn set_last_turn(&mut self, checkpoint: Option<String>, cx: &mut Context<Self>) {
+        if self.last_turn == checkpoint {
+            return;
+        }
+        self.last_turn = checkpoint;
+        if self.last_turn.is_none() {
+            self.since_last_turn = false;
+        }
+        self.refresh(cx);
     }
 
     /// "3 files  +12 −4" for the panel header.
@@ -1133,6 +1152,22 @@ impl Render for DiffPanel {
                         .truncate(),
                     ),
                 )
+                .when_some(self.last_turn.clone(), |this, _| {
+                    let on = self.since_last_turn;
+                    this.child(
+                        Button::new("last-turn", "Last turn")
+                            .icon(IconName::Diff)
+                            .when(on, |this| this.style(ButtonStyle::Tinted(TintColor::Accent)))
+                            .size(ButtonSize::Compact)
+                            .tooltip(Tooltip::text(
+                                "Show only what changed since your last message",
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.since_last_turn = !this.since_last_turn;
+                                this.refresh(cx);
+                            })),
+                    )
+                })
                 .child(
                     IconButton::new("refresh-diff", IconName::Refresh)
                         .size(ButtonSize::Compact)
@@ -1155,12 +1190,25 @@ impl Render for DiffPanel {
 }
 
 /// `Ok(None)` when the folder is not inside a git work tree.
-fn load_changes(workspace: &Path) -> Result<Option<Changes>, String> {
+fn load_changes(workspace: &Path, since: Option<&str>) -> Result<Option<Changes>, String> {
     let root = match git(workspace, &["rev-parse", "--show-toplevel"]) {
         Ok(output) => PathBuf::from(output.trim_end_matches(['\n', '\r'])),
         Err(GitError::Failed(_)) => return Ok(None),
         Err(GitError::Spawn(error)) => return Err(error),
     };
+    // A checkpoint names the project as it was before a prompt: everything
+    // after it, untracked files included, is what that turn changed.
+    if let Some(since) = since {
+        let mut files = parse_diff(&crate::checkpoint::diff_since(&root, since)?);
+        files.sort_by(|left, right| left.path.cmp(&right.path));
+        let status =
+            git(&root, &["status", "--porcelain=v2", "--branch"]).map_err(GitError::message)?;
+        return Ok(Some(Changes {
+            root,
+            files,
+            branch: parse_branch(&status),
+        }));
+    }
     // A fresh repository has no HEAD yet: compare with the empty tree.
     let base = match git(&root, &["rev-parse", "--verify", "--quiet", "HEAD"]) {
         Ok(_) => "HEAD".to_string(),
