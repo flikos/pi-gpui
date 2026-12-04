@@ -130,7 +130,7 @@ fn main() {
         cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
         cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
         cx.on_action(|_: &About, cx| {
-            cx.open_url("https://github.com/bytesbay/pi-gpui");
+            cx.open_url("https://github.com/flikos/pi-gpui");
         });
         cx.on_action(|_: &Quit, cx| cx.quit());
         updater::AutoUpdater::init(cx);

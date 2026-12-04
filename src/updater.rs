@@ -21,7 +21,9 @@ use serde_json::Value;
 
 use crate::pi::Version;
 
-pub const REPOSITORY: &str = "bytesbay/pi-gpui";
+/// Releases this build updates from: this fork, not upstream. Upstream's
+/// releases do not carry the terminal, the agent layer or checkpoints.
+pub const REPOSITORY: &str = "flikos/pi-gpui";
 const BUNDLE_ID: &str = "dev.pi-gpui.app";
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(15);
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);

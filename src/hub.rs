@@ -2745,7 +2745,7 @@ impl HubView {
         let about = item("app-menu-about", "About Pi GPUI", None).on_click(cx.listener(
             |this, _, _, cx| {
                 this.app_menu = None;
-                cx.open_url("https://github.com/bytesbay/pi-gpui");
+                cx.open_url("https://github.com/flikos/pi-gpui");
                 cx.notify();
             },
         ));
