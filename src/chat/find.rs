@@ -90,7 +90,7 @@ impl ChatView {
     pub(super) fn close_find(&mut self, _: &FindClose, window: &mut Window, cx: &mut Context<Self>) {
         self.find = None;
         self.selection.update(cx, |selection, cx| selection.set_find(None, cx));
-        window.focus(&self.composer.read(cx).focus_handle(cx));
+        window.focus(&self.composer.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -138,7 +138,7 @@ impl ChatView {
         let count = self.find_rows(cx).len();
         let find = self.find.as_mut()?;
         if std::mem::take(&mut find.focus) {
-            window.focus(&find.input.read(cx).focus_handle(cx));
+            window.focus(&find.input.read(cx).focus_handle(cx), cx);
         }
         let colors = cx.theme().colors.clone();
         let has_query = !find.input.read(cx).text().is_empty();

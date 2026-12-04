@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use gpui::{
-    AnyElement, Context, Corner, ElementId, Entity, EventEmitter, Focusable as _, FontWeight,
+    AnyElement, Context, Anchor, ElementId, Entity, EventEmitter, Focusable as _, FontWeight,
     HighlightStyle, Hsla, StyledText, Task, Window, anchored, deferred, div, px,
 };
 
@@ -344,7 +344,7 @@ impl DiffPanel {
     fn start_review(&mut self, path: String, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.review_at = Some((path, index));
         self.review_input.update(cx, |input, cx| input.clear(cx));
-        window.focus(&self.review_input.read(cx).focus_handle(cx));
+        window.focus(&self.review_input.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -1069,7 +1069,7 @@ impl DiffPanel {
                                                     div().absolute().top_0().right_0().child(
                                                         deferred(
                                                             anchored()
-                                                                .anchor(Corner::BottomRight)
+                                                                .anchor(Anchor::BottomRight)
                                                                 .snap_to_window_with_margin(px(8.))
                                                                 .child(div().pb(px(6.)).child(menu)),
                                                         )

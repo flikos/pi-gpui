@@ -29,7 +29,7 @@ use futures::channel::mpsc::{UnboundedSender, unbounded};
 use gpui::{
     App, BorderStyle, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable,
     FontStyle, FontWeight, Hsla, KeyBinding, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Pixels, Point, Rgba, ScrollWheelEvent, SharedString, Size, StrikethroughStyle,
+    MouseMoveEvent, Pixels, Point, Rgba, ScrollEvent, SharedString, Size, StrikethroughStyle,
     Task, TextRun, UnderlineStyle, Window, actions, canvas, div, fill, outline, point, px, size,
 };
 
@@ -46,7 +46,7 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-shift-c", Copy, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-shift-v", Paste, Some(KEY_CONTEXT)),
-        KeyBinding::new(&crate::keys::binding("cmd-v"), Paste, Some(KEY_CONTEXT)),
+        KeyBinding::new(crate::keys::binding("cmd-v"), Paste, Some(KEY_CONTEXT)),
     ]);
     #[cfg(target_os = "macos")]
     cx.bind_keys([KeyBinding::new("cmd-c", Copy, Some(KEY_CONTEXT))]);
@@ -169,7 +169,7 @@ impl TerminalView {
             _events: cx.spawn(async move |this, cx| {
                 while let Some(event) = receiver.next().await {
                     let mut batch = vec![event];
-                    while let Ok(Some(event)) = receiver.try_next() {
+                    while let Ok(event) = receiver.try_recv() {
                         batch.push(event);
                     }
                     let alive = this
@@ -286,7 +286,7 @@ impl TerminalView {
         }
     }
 
-    fn on_scroll(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let Some(layout) = self.layout.get() else { return };
         let line_height = f32::from(layout.cell.height);
         self.scroll_remainder += f32::from(event.delta.pixel_delta(layout.cell.height).y);
@@ -327,7 +327,7 @@ impl TerminalView {
     }
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         let Some((point, side)) = self.grid_point(event.position) else { return };
         let kind = match event.click_count {
             2 => SelectionType::Semantic,
@@ -438,7 +438,7 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
             .on_key_down(cx.listener(Self::on_key_down))
-            .on_scroll_wheel(cx.listener(Self::on_scroll))
+            .on_scroll(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.on_mouse_up(cx)))
@@ -599,7 +599,7 @@ fn paint_grid(
             let line = window
                 .text_system()
                 .shape_line(segment.text.into(), font_size, &segment.runs, Some(cell.width));
-            line.paint(cell_origin(row, segment.column), cell.height, window, cx).ok();
+            line.paint(cell_origin(row, segment.column), cell.height, gpui::TextAlign::Left, None, window, cx).ok();
         }
     }
 }
@@ -782,7 +782,7 @@ mod tests {
     use super::*;
 
     fn bytes(keys: &str) -> Option<Vec<u8>> {
-        key_bytes(&Keystroke::parse(keys).unwrap(), false)
+        key_bytes(&Keystroke::parse_with_os(keys, gpui::OperatingSystem::Mac).unwrap(), false)
     }
 
     #[test]

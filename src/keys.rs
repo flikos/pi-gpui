@@ -9,12 +9,14 @@ const LINUX_OVERRIDES: &[(&str, &str, &str, &str)] = &[
 ];
 
 /// A key binding: `cmd-shift-t` on macOS, `ctrl-shift-t` elsewhere.
-pub fn binding(keys: &str) -> String {
-    if cfg!(target_os = "macos") {
+pub fn binding(keys: &str) -> &'static str {
+    // Key bindings live for the whole app; gpui wants a static string.
+    let owned = if cfg!(target_os = "macos") {
         keys.to_string()
     } else {
         linux_binding(keys)
-    }
+    };
+    Box::leak(owned.into_boxed_str())
 }
 
 /// A shortcut label: `⌘⇧T` on macOS, `Ctrl+Shift+T` elsewhere.

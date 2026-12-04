@@ -168,7 +168,7 @@ impl HubView {
         {
             self.load_sessions(&path, cx);
         }
-        window.focus(&focus);
+        window.focus(&focus, cx);
         cx.notify();
     }
 
@@ -236,7 +236,7 @@ impl HubView {
         }
         // The row may move focus itself (a session, Settings, search); the hub
         // keeps the shortcuts alive until it does.
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         match target {
             Target::NewChat => self.new_chat(&NewChat, window, cx),
             Target::NewWorktreeChat => self.new_worktree_chat(&NewWorktreeChat, window, cx),

@@ -118,7 +118,7 @@ impl ChatView {
             self.stash_open = false;
             self.composer
                 .update(cx, |composer, cx| composer.set_text(entry.text, cx));
-            window.focus(&self.composer.read(cx).focus_handle(cx));
+            window.focus(&self.composer.read(cx).focus_handle(cx), cx);
         }
     }
 

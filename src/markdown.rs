@@ -640,7 +640,7 @@ impl Renderer<'_> {
 
         let table = v_flex()
             .w(table_width)
-            .flex_shrink()
+            .flex_shrink(1.)
             .min_w(narrowest_table)
             .border_1()
             .border_color(border)
@@ -668,7 +668,7 @@ impl Renderer<'_> {
                         // the columns line up without measuring the table.
                         div()
                             .flex_basis(natural)
-                            .flex_shrink()
+                            .flex_shrink(1.)
                             .min_w(narrowest)
                             .px(px(CELL_PADDING))
                             .py(px(2.))
@@ -714,14 +714,6 @@ impl HorizontalScroll {
             content: Some(content.into_any_element()),
             thumb,
         }
-    }
-}
-
-impl IntoElement for HorizontalScroll {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 
@@ -787,7 +779,7 @@ impl Element for HorizontalScroll {
         cx: &mut App,
     ) {
         scroller.paint(window, cx);
-        let hidden = handle.max_offset().width;
+        let hidden = handle.max_offset().x;
         if hidden < px(1.) {
             return;
         }

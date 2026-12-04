@@ -299,7 +299,7 @@ impl PluginRegistry {
             for command in &parsed.commands {
                 if let Some(keys) = &command.keybinding {
                     bindings.push(KeyBinding::new(
-                        &crate::keys::binding(keys),
+                        crate::keys::binding(keys),
                         RunPluginCommand {
                             command: command.id.clone(),
                         },
@@ -843,7 +843,7 @@ impl PluginRegistry {
         };
         let mut pixels = decoded.into_rgba8();
         // GPUI textures are BGRA.
-        for pixel in pixels.chunks_exact_mut(4) {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
         }
         let frame = Arc::new(gpui::RenderImage::new(vec![image::Frame::new(pixels)]));
@@ -1165,8 +1165,8 @@ async fn pump_plugin(
     while let Some(first) = receiver.next().await {
         let mut batch = vec![first];
         while batch.len() < MAX_MESSAGES_PER_UPDATE {
-            match receiver.try_next() {
-                Ok(Some(message)) => batch.push(message),
+            match receiver.try_recv() {
+                Ok(message) => batch.push(message),
                 _ => break,
             }
         }
@@ -1285,7 +1285,7 @@ fn parse_manifest(directory: &Path) -> Result<ParsedManifest, String> {
         let keybinding = match command["keybinding"].as_str() {
             Some(keys) => {
                 for keystroke in keys.split_whitespace() {
-                    Keystroke::parse(keystroke)
+                    Keystroke::parse_with_os(keystroke, gpui::OperatingSystem::Mac)
                         .map_err(|_| format!("invalid keybinding \"{keys}\""))?;
                 }
                 Some(SharedString::from(keys.to_string()))

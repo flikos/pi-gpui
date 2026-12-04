@@ -498,7 +498,7 @@ impl ChatView {
             *dismissed = true;
         }
         self.list_state.splice(index..index + 1, 1);
-        window.focus(&self.composer.read(cx).focus_handle(cx));
+        window.focus(&self.composer.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
 

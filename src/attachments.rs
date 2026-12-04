@@ -67,6 +67,7 @@ pub fn save_clipboard_image(image: &gpui::Image) -> std::io::Result<PathBuf> {
         ImageFormat::Webp => "webp",
         ImageFormat::Gif => "gif",
         ImageFormat::Svg => "svg",
+        _ => "png",
     };
     let path = std::env::temp_dir().join(format!("pi-clipboard-{}.{extension}", unique_id()));
     match image.format {

@@ -97,7 +97,7 @@ impl HubView {
         if let Some(page) = &self.search {
             let input = page.input.clone();
             input.update(cx, |input, cx| input.select_all_text(cx));
-            window.focus(&input.read(cx).focus_handle(cx));
+            window.focus(&input.read(cx).focus_handle(cx), cx);
         }
         cx.notify();
     }

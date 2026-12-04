@@ -50,7 +50,7 @@ impl HubView {
     pub(super) fn toggle_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.shortcuts_open = !self.shortcuts_open;
         if self.shortcuts_open {
-            window.focus(&self.focus_handle);
+            window.focus(&self.focus_handle, cx);
         } else {
             self.focus_active_chat = true;
         }

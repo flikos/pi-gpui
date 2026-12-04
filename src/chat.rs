@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use gpui::{
-    AnyElement, App, AsyncApp, Context, Corner, ElementId, Entity, EventEmitter, FocusHandle,
+    AnyElement, App, AsyncApp, Context, Anchor, ElementId, Entity, EventEmitter, FocusHandle,
     Focusable, FontWeight, Global, KeyBinding, ListAlignment, ListState, MouseButton, ScrollHandle,
     SharedString, Subscription, Task, WeakEntity, Window, actions, anchored, deferred, div, list,
     px,
@@ -105,31 +105,31 @@ const TOOL_OUTPUT_PREVIEW_CHARS: usize = 2_000;
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("enter", Submit, Some(text_input::KEY_CONTEXT)),
-        KeyBinding::new(&crate::keys::binding("cmd-enter"), SubmitSteer, Some(KEY_CONTEXT)),
+        KeyBinding::new(crate::keys::binding("cmd-enter"), SubmitSteer, Some(KEY_CONTEXT)),
         KeyBinding::new("escape", CancelRun, Some(KEY_CONTEXT)),
-        KeyBinding::new(&crate::keys::binding("cmd-f"), FindInChat, Some(KEY_CONTEXT)),
+        KeyBinding::new(crate::keys::binding("cmd-f"), FindInChat, Some(KEY_CONTEXT)),
         KeyBinding::new("escape", FindClose, Some(find::FIND_CONTEXT)),
-        KeyBinding::new(&crate::keys::binding("cmd-s"), StashDraft, Some(KEY_CONTEXT)),
+        KeyBinding::new(crate::keys::binding("cmd-s"), StashDraft, Some(KEY_CONTEXT)),
         KeyBinding::new(
-            &crate::keys::binding("cmd-shift-m"),
+            crate::keys::binding("cmd-shift-m"),
             ToggleModelPicker,
             Some(KEY_CONTEXT),
         ),
         KeyBinding::new("shift-tab", CyclePermission, Some(KEY_CONTEXT)),
         // Text selected in the transcript; the composer has its own cmd-c.
         KeyBinding::new(
-            &crate::keys::binding("cmd-c"),
+            crate::keys::binding("cmd-c"),
             CopySelection,
             Some(KEY_CONTEXT),
         ),
         KeyBinding::new("escape", DismissModelPicker, Some(MODEL_PICKER_CONTEXT)),
         KeyBinding::new(
-            &crate::keys::binding("cmd-shift-t"),
+            crate::keys::binding("cmd-shift-t"),
             ToggleTree,
             Some(KEY_CONTEXT),
         ),
         KeyBinding::new(
-            &crate::keys::binding("cmd-shift-c"),
+            crate::keys::binding("cmd-shift-c"),
             Compact,
             Some(KEY_CONTEXT),
         ),
@@ -138,13 +138,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", TreeDown, Some(TREE_CONTEXT)),
         KeyBinding::new("j", TreeDown, Some(TREE_CONTEXT)),
         KeyBinding::new(
-            &crate::keys::binding("cmd-up"),
+            crate::keys::binding("cmd-up"),
             TreeFirst,
             Some(TREE_CONTEXT),
         ),
         KeyBinding::new("home", TreeFirst, Some(TREE_CONTEXT)),
         KeyBinding::new(
-            &crate::keys::binding("cmd-down"),
+            crate::keys::binding("cmd-down"),
             TreeLast,
             Some(TREE_CONTEXT),
         ),
@@ -154,7 +154,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", TreeGo, Some(TREE_CONTEXT)),
         KeyBinding::new("alt-enter", TreeGoWithSummary, Some(TREE_CONTEXT)),
         KeyBinding::new(
-            &crate::keys::binding("cmd-enter"),
+            crate::keys::binding("cmd-enter"),
             TreeFork,
             Some(TREE_CONTEXT),
         ),
@@ -2104,7 +2104,7 @@ impl ChatView {
             return;
         }
         let focus = cx.focus_handle();
-        window.focus(&focus);
+        window.focus(&focus, cx);
         self.tree = Some(TreeView {
             lines: None,
             selected: 0,
@@ -2118,7 +2118,7 @@ impl ChatView {
 
     fn close_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.tree.take().is_some() {
-            window.focus(&self.composer.read(cx).focus_handle(cx));
+            window.focus(&self.composer.read(cx).focus_handle(cx), cx);
             cx.notify();
         }
     }
@@ -2534,7 +2534,7 @@ impl ChatView {
             }
             cx.notify();
         });
-        window.focus(&filter.read(cx).focus_handle(cx));
+        window.focus(&filter.read(cx).focus_handle(cx), cx);
         self.model_picker = Some(ModelPicker {
             filter,
             highlighted: self.current_model_index(cx).unwrap_or(0),
@@ -2562,7 +2562,7 @@ impl ChatView {
     fn close_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.model_picker.take().is_some() {
             self.picker_closed_at = Some(Instant::now());
-            window.focus(&self.composer_focus_handle(cx));
+            window.focus(&self.composer_focus_handle(cx), cx);
             cx.notify();
         }
     }
@@ -3709,7 +3709,7 @@ impl ChatView {
                     div().absolute().top_0().left_0().child(
                         deferred(
                             anchored()
-                                .anchor(Corner::BottomLeft)
+                                .anchor(Anchor::BottomLeft)
                                 .snap_to_window_with_margin(px(8.))
                                 .child(picker),
                         )
@@ -3890,7 +3890,7 @@ impl ChatView {
                                     format!("{text}\n\n{draft}")
                                 };
                                 this.composer.update(cx, |composer, cx| composer.set_text(text, cx));
-                                window.focus(&this.composer.read(cx).focus_handle(cx));
+                                window.focus(&this.composer.read(cx).focus_handle(cx), cx);
                                 cx.notify();
                             }
                         })),
@@ -4064,7 +4064,7 @@ impl ChatView {
                                     this.composer.update(cx, |composer, cx| {
                                         composer.attach_paths(&paths, cx)
                                     });
-                                    window.focus(&this.composer.read(cx).focus_handle(cx));
+                                    window.focus(&this.composer.read(cx).focus_handle(cx), cx);
                                 },
                             ))
                             .drag_over::<gpui::ExternalPaths>({
@@ -4084,7 +4084,7 @@ impl ChatView {
                             .bg(colors.panel_background)
                             .when(!ready, |this| this.opacity(0.6))
                             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                window.focus(&composer_focus);
+                                window.focus(&composer_focus, cx);
                                 cx.stop_propagation();
                             })
                             .child(self.composer.clone())
@@ -4322,8 +4322,8 @@ async fn pump_events(
     while let Some(first) = receiver.next().await {
         let mut batch = vec![first];
         while batch.len() < MAX_RECORDS_PER_UPDATE {
-            match receiver.try_next() {
-                Ok(Some(message)) => batch.push(message),
+            match receiver.try_recv() {
+                Ok(message) => batch.push(message),
                 _ => break,
             }
         }

@@ -62,7 +62,7 @@ impl HubView {
         self.terminal_open = true;
         match self.active_terminal(cx) {
             Some(terminal) => {
-                window.focus(&terminal.focus_handle(cx));
+                window.focus(&terminal.focus_handle(cx), cx);
                 self.focus_active_chat = false;
             }
             None => self.add_terminal(&workspace, window, cx),
@@ -103,7 +103,7 @@ impl HubView {
                 let tabs = self.terminals.entry(workspace.to_path_buf()).or_default();
                 tabs.tabs.push((view.clone(), subscription));
                 tabs.active = tabs.tabs.len() - 1;
-                window.focus(&view.focus_handle(cx));
+                window.focus(&view.focus_handle(cx), cx);
                 self.focus_active_chat = false;
             }
             Err(error) => {
@@ -135,7 +135,7 @@ impl HubView {
         }
         if self.terminal_open && self.terminal_workspace(cx).as_deref() == Some(workspace) {
             match next {
-                Some(terminal) => window.focus(&terminal.focus_handle(cx)),
+                Some(terminal) => window.focus(&terminal.focus_handle(cx), cx),
                 None => {
                     self.terminal_open = false;
                     self.focus_active_chat = true;
@@ -228,7 +228,7 @@ impl HubView {
                         if let Some(tabs) = this.terminals.get_mut(&workspace) {
                             tabs.active = index;
                         }
-                        window.focus(&view.focus_handle(cx));
+                        window.focus(&view.focus_handle(cx), cx);
                         cx.notify();
                     }
                 }))

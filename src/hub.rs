@@ -116,67 +116,67 @@ const TRAFFIC_LIGHT_PADDING: f32 = 84.;
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(
-            &crate::keys::binding("cmd-o"),
+            crate::keys::binding("cmd-o"),
             AddWorkspace,
             Some(KEY_CONTEXT),
         ),
-        KeyBinding::new(&crate::keys::binding("cmd-n"), NewChat, Some(KEY_CONTEXT)),
+        KeyBinding::new(crate::keys::binding("cmd-n"), NewChat, Some(KEY_CONTEXT)),
         KeyBinding::new(
-            &crate::keys::binding("cmd-shift-n"),
+            crate::keys::binding("cmd-shift-n"),
             NewWorktreeChat,
             Some(KEY_CONTEXT),
         ),
-        KeyBinding::new(&crate::keys::binding("cmd-w"), CloseChat, Some(KEY_CONTEXT)),
+        KeyBinding::new(crate::keys::binding("cmd-w"), CloseChat, Some(KEY_CONTEXT)),
         KeyBinding::new(
-            &crate::keys::binding("cmd-shift-e"),
+            crate::keys::binding("cmd-shift-e"),
             ToggleDetails,
             Some(KEY_CONTEXT),
         ),
         KeyBinding::new("escape", CancelRename, Some(RENAME_CONTEXT)),
         KeyBinding::new("escape", CloseBranchMenu, Some(BRANCH_MENU_CONTEXT)),
         KeyBinding::new(
-            &crate::keys::binding("cmd-,"),
+            crate::keys::binding("cmd-,"),
             OpenSettings,
             Some(KEY_CONTEXT),
         ),
         KeyBinding::new(
-            &crate::keys::binding("cmd-b"),
+            crate::keys::binding("cmd-b"),
             ToggleLeftDock,
             Some(KEY_CONTEXT),
         ),
         KeyBinding::new(
-            &crate::keys::binding("cmd-r"),
+            crate::keys::binding("cmd-r"),
             ToggleRightDock,
             Some(KEY_CONTEXT),
         ),
         KeyBinding::new(
-            &crate::keys::binding("cmd-shift-r"),
+            crate::keys::binding("cmd-shift-r"),
             ReloadSessions,
             Some(KEY_CONTEXT),
         ),
         KeyBinding::new(
-            &crate::keys::binding("cmd-e"),
+            crate::keys::binding("cmd-e"),
             OpenInFavourite,
             Some(KEY_CONTEXT),
         ),
         KeyBinding::new(
-            &crate::keys::binding("cmd-shift-f"),
+            crate::keys::binding("cmd-shift-f"),
             SearchSessions,
             Some(KEY_CONTEXT),
         ),
         KeyBinding::new("escape", CloseSessionSearch, Some(search::SEARCH_CONTEXT)),
         KeyBinding::new(
-            &crate::keys::binding("alt-cmd-c"),
+            crate::keys::binding("alt-cmd-c"),
             ToggleSearchCase,
             Some(search::SEARCH_CONTEXT),
         ),
         KeyBinding::new(
-            &crate::keys::binding("alt-cmd-w"),
+            crate::keys::binding("alt-cmd-w"),
             ToggleSearchWord,
             Some(search::SEARCH_CONTEXT),
         ),
         KeyBinding::new(
-            &crate::keys::binding("alt-cmd-x"),
+            crate::keys::binding("alt-cmd-x"),
             ToggleSearchRegex,
             Some(search::SEARCH_CONTEXT),
         ),
@@ -190,19 +190,19 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("f11", ToggleFullScreen, Some(KEY_CONTEXT))]);
     cx.bind_keys((1..=9).map(|index| {
         KeyBinding::new(
-            &crate::keys::binding(&format!("cmd-{index}")),
+            crate::keys::binding(&format!("cmd-{index}")),
             SelectSession { index },
             Some(KEY_CONTEXT),
         )
     }));
     cx.bind_keys([KeyBinding::new(
-        &crate::keys::binding("cmd-j"),
+        crate::keys::binding("cmd-j"),
         ToggleTerminal,
         Some(KEY_CONTEXT),
     )]);
     cx.bind_keys([
         KeyBinding::new(
-            &crate::keys::binding("cmd-k"),
+            crate::keys::binding("cmd-k"),
             OpenPalette,
             Some(KEY_CONTEXT),
         ),
@@ -215,13 +215,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-`", NewTerminal, Some(KEY_CONTEXT)),
     ]);
     cx.bind_keys([KeyBinding::new(
-        &crate::keys::binding("cmd-/"),
+        crate::keys::binding("cmd-/"),
         ShowShortcuts,
         Some(KEY_CONTEXT),
     )]);
     // Add the terminal selection to the message, like copy in a terminal.
     cx.bind_keys([KeyBinding::new(
-        &crate::keys::binding("cmd-shift-a"),
+        crate::keys::binding("cmd-shift-a"),
         AddTerminalSelection,
         Some(terminal::KEY_CONTEXT),
     )]);
@@ -787,9 +787,7 @@ impl HubView {
         );
         cx.spawn(async move |_, cx| {
             if answer.await.ok() == Some(0) {
-                updater
-                    .update(cx, |updater, cx| updater.restart_to_update(cx))
-                    .ok();
+                updater.update(cx, |updater, cx| updater.restart_to_update(cx));
             }
         })
         .detach();
@@ -1640,7 +1638,7 @@ impl HubView {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(800))
                 .await;
-            updater.update(cx, |updater, cx| updater.restart(cx)).ok();
+            updater.update(cx, |updater, cx| updater.restart(cx));
         })
         .detach();
     }
@@ -2778,7 +2776,7 @@ impl HubView {
         deferred(
             anchored()
                 .position(position)
-                .anchor(gpui::Corner::TopRight)
+                .anchor(gpui::Anchor::TopRight)
                 .child(
                     v_flex()
                         .id("app-menu")
@@ -3517,7 +3515,7 @@ impl HubView {
             input.set_text(row.title.clone(), cx);
             input
         });
-        window.focus(&input.read(cx).focus_handle(cx));
+        window.focus(&input.read(cx).focus_handle(cx), cx);
         input.update(cx, |input, cx| input.select_all_text(cx));
         self.renaming = Some(Renaming { row, input });
         cx.notify();
@@ -4136,7 +4134,7 @@ impl HubView {
             self.ensure_plugin_fields(cx);
         }
         self.ensure_providers(cx);
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -5074,7 +5072,7 @@ impl HubView {
                     div().absolute().top_0().left_0().child(
                         deferred(
                             anchored()
-                                .anchor(gpui::Corner::BottomLeft)
+                                .anchor(gpui::Anchor::BottomLeft)
                                 .snap_to_window_with_margin(px(8.))
                                 .child(div().pb(px(6.)).child(content)),
                         )
@@ -5371,7 +5369,7 @@ impl HubView {
                                                 selected: 0,
                                                 list_scroll: ScrollHandle::new(),
                                             });
-                                            window.focus(&focus);
+                                            window.focus(&focus, cx);
                                             cx.notify();
                                         })),
                                 ),
@@ -5757,9 +5755,9 @@ impl Render for HubView {
         }
         if std::mem::take(&mut self.focus_active_chat) {
             match &self.active_chat {
-                Some(chat) => window.focus(&chat.read(cx).composer_focus_handle(cx)),
+                Some(chat) => window.focus(&chat.read(cx).composer_focus_handle(cx), cx),
                 // Keep hub shortcuts (⌘N, ⌘1…) working without a chat.
-                None => window.focus(&self.focus_handle),
+                None => window.focus(&self.focus_handle, cx),
             }
         }
 
@@ -5922,7 +5920,7 @@ impl Render for HubView {
                 } else {
                     modifiers.platform
                 };
-                let held = modifiers.secondary() && !modifiers.shift && !modifiers.alt && !other;
+                let held = modifiers.secondary(cx) && !modifiers.shift && !modifiers.alt && !other;
                 if held != this.command_held {
                     this.command_held = held;
                     cx.notify();
