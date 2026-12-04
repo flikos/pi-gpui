@@ -1,5 +1,6 @@
-//! The File tab: one file of the project in a code editor with line numbers,
-//! folding and scrollbars, and a button that hands it to an external editor.
+//! The File tab: files of the project in a code editor with line numbers,
+//! folding and scrollbars. Open files stack as folder tabs; a button hands
+//! the active one to an external editor.
 
 use std::path::{Path, PathBuf};
 
@@ -7,26 +8,32 @@ use gpui::{
     AnyElement, Context, Entity, IntoElement, Render, SharedString, Window, div, px,
 };
 use gpui_kit::component::input::{Editor, EditorState, TabSize};
+use gpui_kit::component::tab::{Tab, TabBar};
 
 use crate::ui::prelude::*;
 
-/// One file, as the File tab shows it.
+/// One open file: its editor and the path shown on the tab.
+struct OpenFile {
+    path: PathBuf,
+    /// The file name, shown on the tab.
+    name: SharedString,
+    editor: Entity<EditorState>,
+}
+
+/// The files open in the File tab, as folder tabs.
 pub struct FileView {
-    path: Option<PathBuf>,
-    /// The path inside the project, shown in the header.
-    relative: SharedString,
-    /// Shown as-is when the file cannot be read.
+    files: Vec<OpenFile>,
+    active: usize,
+    /// Shown as-is when the last file could not be read.
     error: Option<SharedString>,
-    editor: Option<Entity<EditorState>>,
 }
 
 impl FileView {
     pub fn new(_cx: &mut Context<Self>) -> Self {
         Self {
-            path: None,
-            relative: SharedString::default(),
+            files: Vec::new(),
+            active: 0,
             error: None,
-            editor: None,
         }
     }
 
@@ -37,42 +44,61 @@ impl FileView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.relative = path
+        self.error = None;
+        // Already open: just switch to its tab.
+        if let Some(index) = self.files.iter().position(|file| file.path == path) {
+            self.active = index;
+            cx.notify();
+            return;
+        }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(_) => {
+                self.error = Some("Cannot read this file as text".into());
+                cx.notify();
+                return;
+            }
+        };
+        let language = language_for(&path);
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language(language)
+                .line_number(true)
+                .folding(true)
+                .tab_size(TabSize {
+                    tab_size: 4,
+                    hard_tabs: false,
+                })
+                .default_value(text)
+        });
+        editor.update(cx, |editor, cx| editor.set_readonly(true, cx));
+        let name = path
             .strip_prefix(workspace)
             .unwrap_or(path.as_path())
             .to_string_lossy()
             .to_string()
             .into();
-        self.path = Some(path.clone());
-        self.error = None;
-        self.editor = None;
-        match std::fs::read_to_string(&path) {
-            Ok(text) => {
-                let language = language_for(&path);
-                let editor = cx.new(|cx| {
-                    EditorState::new(window, cx)
-                        .language(language)
-                        .line_number(true)
-                        .folding(true)
-                        .tab_size(TabSize {
-                            tab_size: 4,
-                            hard_tabs: false,
-                        })
-                        .default_value(text)
-                });
-                editor.update(cx, |editor, cx| editor.set_readonly(true, cx));
-                self.editor = Some(editor);
-            }
-            Err(_) => self.error = Some("Cannot read this file as text".into()),
-        }
+        self.files.push(OpenFile {
+            path,
+            name,
+            editor,
+        });
+        self.active = self.files.len() - 1;
         cx.notify();
     }
 
-    fn close(&mut self, cx: &mut Context<Self>) {
-        self.path = None;
-        self.relative = SharedString::default();
-        self.editor = None;
-        self.error = None;
+    fn close(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.files.len() {
+            return;
+        }
+        self.files.remove(index);
+        if self.files.is_empty() {
+            self.active = 0;
+        } else if self.active >= self.files.len() {
+            self.active = self.files.len() - 1;
+        } else if index < self.active {
+            self.active -= 1;
+        }
         cx.notify();
     }
 }
@@ -110,29 +136,48 @@ fn language_for(path: &Path) -> &'static str {
 
 impl Render for FileView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = cx.theme().colors.clone();
-
-        let Some(path) = self.path.clone() else {
+        if self.files.is_empty() {
             return v_flex()
                 .size_full()
                 .items_center()
                 .justify_center()
                 .child(
-                    Label::new("Pick a file in Files")
+                    Label::new(self.error.clone().unwrap_or_else(|| "Pick a file in Files".into()))
                         .size(LabelSize::XSmall)
                         .color(Color::Placeholder),
                 )
                 .into_any_element();
-        };
+        }
 
+        let active = self.active.min(self.files.len() - 1);
+        let tabs = TabBar::new("file-tabs")
+            .folder()
+            .selected_index(active)
+            .on_click(cx.listener(|this, index: &usize, _, cx| {
+                this.active = *index;
+                cx.notify();
+            }))
+            .children(self.files.iter().enumerate().map(|(index, file)| {
+                Tab::new()
+                    .label(file.name.clone())
+                    .suffix(
+                        IconButton::new(("file-tab-close", index), IconName::Close)
+                            .icon_size(IconSize::XSmall)
+                            .tooltip(Tooltip::text("Close"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.close(index, cx);
+                            })),
+                    )
+            }));
+
+        let path = self.files[active].path.clone();
         let header = h_flex()
-            .h(px(34.))
+            .h(px(30.))
             .px(px(10.))
             .gap(px(8.))
-            .border_b_1()
-            .border_color(colors.border_variant)
             .child(
-                Label::new(self.relative.clone())
+                Label::new(self.files[active].name.clone())
                     .size(LabelSize::XSmall)
                     .color(Color::Muted),
             )
@@ -144,36 +189,23 @@ impl Render for FileView {
                     .icon(IconName::Pencil)
                     .tooltip(Tooltip::text("Open in the editor"))
                     .on_click(move |_, _, _| crate::hub::open_in_editor(&path)),
-            )
-            .child(
-                IconButton::new("file-close", IconName::Close)
-                    .icon_size(IconSize::Small)
-                    .tooltip(Tooltip::text("Close"))
-                    .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
             );
 
-        let body: AnyElement = if let Some(error) = self.error.clone() {
-            div()
-                .p(px(12.))
-                .child(
-                    Label::new(error)
-                        .size(LabelSize::XSmall)
-                        .color(Color::Placeholder),
-                )
-                .into_any_element()
-        } else if let Some(editor) = &self.editor {
-            div()
-                .flex_1()
-                .min_h(px(0.))
-                .child(Editor::new(editor).appearance(false).bordered(false).h_full())
-                .into_any_element()
-        } else {
-            div().into_any_element()
-        };
+        let body: AnyElement = div()
+            .flex_1()
+            .min_h(px(0.))
+            .child(
+                Editor::new(&self.files[active].editor)
+                    .appearance(false)
+                    .bordered(false)
+                    .h_full(),
+            )
+            .into_any_element();
 
         v_flex()
             .size_full()
             .min_w(px(0.))
+            .child(tabs)
             .child(header)
             .child(body)
             .into_any_element()

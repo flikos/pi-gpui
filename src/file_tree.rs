@@ -362,7 +362,7 @@ impl FilesPanel {
     fn click_row(
         &mut self,
         entry: &Entry,
-        event: &ClickEvent,
+        _event: &ClickEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -371,7 +371,9 @@ impl FilesPanel {
         if entry.is_dir {
             let expanded = self.expanded.contains(&entry.path);
             self.set_expanded(entry.path.clone(), !expanded, cx);
-        } else if event.click_count() >= 2 {
+        } else {
+            // One click shows the file in the File tab; the menu opens it in
+            // the editor for editing.
             cx.emit(FilesEvent::Open(entry.path.clone()));
         }
         cx.notify();
