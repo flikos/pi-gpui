@@ -615,11 +615,12 @@ impl HubView {
         .detach();
         let files_panel = cx.new(FilesPanel::new);
         let file_view = cx.new(file_view::FileView::new);
-        cx.subscribe(
+        cx.subscribe_in(
             &files_panel,
-            |this: &mut Self, _, event: &FilesEvent, cx| {
+            window,
+            |this: &mut Self, _, event: &FilesEvent, window, cx| {
                 if let FilesEvent::Open(path) = event {
-                    this.open_file_view(path.clone(), cx);
+                    this.open_file_view(path.clone(), window, cx);
                     return;
                 }
                 let FilesEvent::InsertPath(path) = event else {
@@ -2873,13 +2874,18 @@ impl HubView {
 
     /// Follows the active session's project; reads the disk only while visible.
     /// Shows `path` in the File tab, switching the dock to it.
-    fn open_file_view(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+    fn open_file_view(
+        &mut self,
+        path: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(chat) = self.active_chat.clone() else {
             return;
         };
         let workspace = chat.read(cx).workspace().to_path_buf();
         self.file_view
-            .update(cx, |view, cx| view.open(&workspace, path, cx));
+            .update(cx, |view, cx| view.open(&workspace, path, window, cx));
         self.show_panel(PanelKind::File, cx);
     }
 

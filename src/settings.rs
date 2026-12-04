@@ -502,6 +502,16 @@ pub fn apply_theme_for(appearance: gpui::WindowAppearance, cx: &mut App) {
     };
     cx.global_mut::<UserThemes>().theme_error = theme_error;
     platform::set_app_appearance(theme.is_dark());
+    // The File tab's editor follows the app theme's light/dark side.
+    gpui_kit::component::theme::Theme::change(
+        if theme.is_dark() {
+            gpui_kit::component::theme::ThemeMode::Dark
+        } else {
+            gpui_kit::component::theme::ThemeMode::Light
+        },
+        None,
+        cx,
+    );
     cx.set_global(theme);
     cx.refresh_windows();
 }

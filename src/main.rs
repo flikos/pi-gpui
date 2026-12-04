@@ -114,6 +114,7 @@ fn main() {
         url_sender.unbounded_send(urls).ok();
     });
     app.run(move |cx: &mut App| {
+        gpui_kit::component::init(cx);
         settings::init(cx);
         text_input::bind_keys(cx);
         chat::bind_keys(cx);
