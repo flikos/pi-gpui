@@ -54,6 +54,12 @@ pub(super) fn builtin() -> Vec<SlashCommand> {
     };
     vec![
         command(
+            "btw",
+            "Ask a side question in a copy of this session, in a new tab",
+            Some("<question>"),
+            None,
+        ),
+        command(
             "compact",
             "Summarize earlier history to free up context",
             Some("[instructions]"),

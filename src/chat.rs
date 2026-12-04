@@ -267,6 +267,8 @@ pub enum ChatEvent {
     Finished,
     /// Files changed outside a run (a checkpoint restore): panels refresh.
     FilesChanged,
+    /// `/btw <question>`: ask it in a copy of this session, in its own tab.
+    SideChat(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -514,6 +516,8 @@ pub struct ChatView {
     /// lives in its own file so the extension can follow a change without a
     /// restart (it reads the file on every tool call).
     permission_mode: String,
+    /// The question of a `/btw` side chat, sent once its copy of the session is ready.
+    side_question: Option<String>,
     /// classic / everyday / agentic, per chat like the permission mode.
     experience: String,
     autopilot: bool,
@@ -706,6 +710,7 @@ impl ChatView {
             queued: Vec::new(),
             review_comments: Vec::new(),
             permission_mode,
+            side_question: None,
             experience,
             autopilot,
             permission_file,
@@ -1929,6 +1934,15 @@ impl ChatView {
         match name {
             "compact" => self.start_compaction(arguments),
             "tree" | "fork" => self.open_tree(window, cx),
+            "btw" if arguments.trim().is_empty() => {
+                self.push_notice(Tone::Info, "Usage: /btw <question>".to_string())
+            }
+            "btw" if self.session_file.is_none() => self.push_notice(
+                Tone::Info,
+                "Send a message first: /btw copies this session, and a new one has nothing to copy yet."
+                    .to_string(),
+            ),
+            "btw" => cx.emit(ChatEvent::SideChat(arguments.to_string())),
             "clone" => {
                 if self.can_fork() {
                     self.forking = Some(Forking::Switching { edit: false });
@@ -2440,7 +2454,31 @@ impl ChatView {
                 composer.clear(cx);
             }
         });
+        let side_question = self.side_question.take();
+        if let Some(question) = &side_question {
+            // Named before the reload, so its get_state already reports the name.
+            let name = format!("btw: {}", sessions::one_line(question, 40));
+            self.rename(&name);
+            self.session_name = Some(name);
+        }
         self.reload_transcript(cx);
+        if let Some(question) = side_question {
+            self.send_prompt(&question, false, cx);
+        }
+    }
+
+    /// Turns this freshly opened copy of a session into a side chat: pi clones
+    /// the session (the original file is left alone), then `question` is asked
+    /// in the clone.
+    pub fn start_side_chat(&mut self, question: String, cx: &mut Context<Self>) {
+        self.forking = Some(Forking::Switching { edit: false });
+        self.side_question = Some(question);
+        if let Err(error) = self.send(json!({ "type": "clone" })) {
+            self.forking = None;
+            self.side_question = None;
+            self.push_notice(Tone::Error, error);
+        }
+        cx.notify();
     }
 
     fn toggle_thought(&mut self, row: usize, thought: usize, cx: &mut Context<Self>) {

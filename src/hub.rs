@@ -1801,6 +1801,16 @@ impl HubView {
 
     fn on_chat_event(&mut self, chat: Entity<ChatView>, event: &ChatEvent, cx: &mut Context<Self>) {
         match event {
+            ChatEvent::SideChat(question) => {
+                // pi clones the session file itself: the original chat stays
+                // exactly as it is, and the copy is asked the question.
+                let workspace = chat.read(cx).workspace().to_path_buf();
+                let file = chat.read(cx).session_file().map(Path::to_path_buf);
+                if let Some(view) = self.start_chat_with(&workspace, file, true, cx) {
+                    let question = question.clone();
+                    view.update(cx, |side, cx| side.start_side_chat(question, cx));
+                }
+            }
             ChatEvent::Changed => {
                 self.report_session_state(&chat, cx);
                 // A dialog was answered: pi works again, so the accent dot goes.
