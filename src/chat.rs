@@ -3947,6 +3947,7 @@ impl Render for ChatView {
         };
 
         // Spinners and loading labels only move while pi is busy.
+        // A subagent keeps working after pi settles: its spinner needs the tick too.
         let animating = self.running
             || self.pending_prompt
             || self.loading_history
@@ -3954,6 +3955,7 @@ impl Render for ChatView {
             || self.compacting
             || self.navigating.is_some()
             || self.forking.is_some()
+            || self.subagents_running()
             || self.tree.as_ref().is_some_and(|view| view.lines.is_none());
         self.animation.set_active(animating, cx);
         // The picker scrolled to its highlight during this render's layout.

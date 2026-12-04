@@ -204,6 +204,23 @@ pub(super) fn session_files(details: &Value) -> Vec<PathBuf> {
 }
 
 impl ChatView {
+    /// Whether any subagent card on screen still says it is running.
+    pub(super) fn subagents_running(&self) -> bool {
+        self.rows.iter().any(|row| match row {
+            Row::Tool { name, details, .. } => {
+                let runs = if name == "pi_gpui_subagent" {
+                    subagents_of(details)
+                } else if name == "subagent" {
+                    external_subagents_of(details)
+                } else {
+                    return false;
+                };
+                runs.iter().any(|run| run.status == "running")
+            }
+            _ => false,
+        })
+    }
+
     /// The card a tool call is drawn as, in place of its row, when it is one
     /// of the agent's own tools.
     pub(super) fn render_agent_card(
@@ -246,12 +263,14 @@ impl ChatView {
             }
             "pi_gpui_subagent" => {
                 let runs = subagents_of(details);
-                (!runs.is_empty()).then(|| self.render_subagents(index, &runs, *status, cx))
+                (!runs.is_empty())
+                    .then(|| self.render_subagents(index, &runs, *status, false, cx))
             }
             // The pi-subagents plugin's own tool: its runs get the same cards.
             "subagent" => {
                 let runs = external_subagents_of(details);
-                (!runs.is_empty()).then(|| self.render_subagents(index, &runs, *status, cx))
+                (!runs.is_empty())
+                    .then(|| self.render_subagents(index, &runs, *status, true, cx))
             }
             _ => None,
         }
@@ -439,9 +458,14 @@ impl ChatView {
         index: usize,
         runs: &[Subagent],
         status: ToolStatus,
+        authoritative: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let call_running = status == ToolStatus::Running;
+        // Our own tool keeps the call open while its runs work, so a run still
+        // marked running after the call ended was cut off. pi-subagents
+        // returns at once and finishes the runs in the background: there the
+        // run's own status is the truth.
+        let call_running = status == ToolStatus::Running || authoritative;
         let done = runs.iter().filter(|run| run.status != "running").count();
         let mut grid = v_flex().gap(px(6.));
         for (pair, chunk) in runs.chunks(2).enumerate() {
