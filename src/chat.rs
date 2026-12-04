@@ -1,6 +1,7 @@
 //! One pi session: transcript, composer and its own `pi --mode rpc` process.
 
 mod dialog;
+mod history;
 mod log_viewer;
 mod overlays;
 mod plugin_form;
@@ -462,6 +463,9 @@ pub struct ChatView {
     animation: AnimationTicker,
     /// The extension dialog pi is waiting on.
     dialog: Option<dialog::PendingDialog>,
+    /// Prompt history (↑/↓ in the composer): steps back from the newest
+    /// prompt to the draft.
+    history: Option<(usize, SharedString)>,
     /// Move focus to the new dialog on the next render.
     focus_dialog: bool,
     /// Free text typed for a select; answers the input it leads to.
@@ -600,6 +604,7 @@ impl ChatView {
             _selection_subscription: selection_subscription,
             animation: AnimationTicker::default(),
             dialog: None,
+            history: None,
             focus_dialog: false,
             queued_dialog_answer: None,
             view_focus: cx.focus_handle(),
@@ -3598,6 +3603,8 @@ impl Render for ChatView {
             .on_action(cx.listener(Self::slash_down))
             .on_action(cx.listener(Self::slash_complete))
             .on_action(cx.listener(Self::slash_dismiss))
+            .on_action(cx.listener(Self::history_up))
+            .on_action(cx.listener(Self::history_down))
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::cancel_run))
             .on_action(cx.listener(Self::toggle_model_picker))
