@@ -119,13 +119,22 @@ impl TerminalView {
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_else(|| program.clone());
+        let mut env: HashMap<String, String> = HashMap::from([
+            ("TERM".into(), "xterm-256color".into()),
+            ("COLORTERM".into(), "truecolor".into()),
+        ]);
+        // An app opened from Finder inherits no locale, and a C locale makes
+        // `ls` and friends print `?` instead of Cyrillic (or any non-ASCII).
+        let has_locale = ["LANG", "LC_ALL", "LC_CTYPE"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+        if !has_locale {
+            env.insert("LANG".into(), "en_US.UTF-8".into());
+        }
         let options = tty::Options {
             shell: Some(tty::Shell::new(program, args)),
             working_directory: Some(directory.to_path_buf()),
-            env: HashMap::from([
-                ("TERM".into(), "xterm-256color".into()),
-                ("COLORTERM".into(), "truecolor".into()),
-            ]),
+            env,
             ..Default::default()
         };
         let window_size = WindowSize { num_lines: 24, num_cols: 80, cell_width: 8, cell_height: 16 };
