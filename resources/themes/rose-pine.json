@@ -1,0 +1,10 @@
+{
+  "name": "Rosé Pine",
+  "appearance": "dark",
+  "background": "#191724",
+  "text": "#e0def4",
+  "accent": "#c4a7e7",
+  "added": "#9ccfd8",
+  "removed": "#eb6f92",
+  "warning": "#f6c177"
+}

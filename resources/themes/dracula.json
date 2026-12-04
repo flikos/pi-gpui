@@ -1,0 +1,10 @@
+{
+  "name": "Dracula",
+  "appearance": "dark",
+  "background": "#282a36",
+  "text": "#f8f8f2",
+  "accent": "#bd93f9",
+  "added": "#50fa7b",
+  "removed": "#ff5858",
+  "warning": "#f1fa8c"
+}

@@ -1,0 +1,10 @@
+{
+  "name": "Gruvbox Light",
+  "appearance": "light",
+  "background": "#fbf1c7",
+  "text": "#3c3836",
+  "accent": "#076678",
+  "added": "#726d0d",
+  "removed": "#9d0006",
+  "warning": "#956110"
+}

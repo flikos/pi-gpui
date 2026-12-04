@@ -1,0 +1,10 @@
+{
+  "name": "Catppuccin Macchiato",
+  "appearance": "dark",
+  "background": "#24273a",
+  "text": "#cad3f5",
+  "accent": "#c6a0f6",
+  "added": "#a6da95",
+  "removed": "#ed8796",
+  "warning": "#eed49f"
+}

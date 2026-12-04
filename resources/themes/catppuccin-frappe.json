@@ -1,0 +1,10 @@
+{
+  "name": "Catppuccin Frappé",
+  "appearance": "dark",
+  "background": "#303446",
+  "text": "#c6d0f5",
+  "accent": "#ca9ee6",
+  "added": "#a6d189",
+  "removed": "#e78284",
+  "warning": "#e5c890"
+}

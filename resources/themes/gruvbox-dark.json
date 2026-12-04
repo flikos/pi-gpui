@@ -1,0 +1,10 @@
+{
+  "name": "Gruvbox Dark",
+  "appearance": "dark",
+  "background": "#282828",
+  "text": "#ebdbb2",
+  "accent": "#83a598",
+  "added": "#b8bb26",
+  "removed": "#fb5946",
+  "warning": "#fabd2f"
+}

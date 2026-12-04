@@ -225,6 +225,7 @@ impl UserThemes {
         }
         self.stamp = stamp;
         (self.themes, self.errors) = user_theme::load_dir(&self.directory);
+        self.themes.extend(user_theme::bundled());
         for error in &self.errors {
             eprintln!("pi-gpui: theme not loaded: {error}");
         }

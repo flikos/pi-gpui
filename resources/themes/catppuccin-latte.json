@@ -1,0 +1,10 @@
+{
+  "name": "Catppuccin Latte",
+  "appearance": "light",
+  "background": "#eff1f5",
+  "text": "#4c4f69",
+  "accent": "#8839ef",
+  "added": "#317a21",
+  "removed": "#d20f39",
+  "warning": "#976014"
+}

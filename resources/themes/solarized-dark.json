@@ -1,0 +1,10 @@
+{
+  "name": "Solarized Dark",
+  "appearance": "dark",
+  "background": "#002b36",
+  "text": "#93a1a1",
+  "accent": "#3295da",
+  "added": "#859900",
+  "removed": "#e56866",
+  "warning": "#b58900"
+}

@@ -95,9 +95,41 @@ pub fn load_dir(directory: &Path) -> (Vec<UserTheme>, Vec<String>) {
     (themes, errors)
 }
 
+/// Themes that ship with the app, in the same short format as a user's.
+const BUNDLED: [(&str, &str); 13] = [
+    ("catppuccin-latte", include_str!("../../resources/themes/catppuccin-latte.json")),
+    ("catppuccin-frappe", include_str!("../../resources/themes/catppuccin-frappe.json")),
+    ("catppuccin-macchiato", include_str!("../../resources/themes/catppuccin-macchiato.json")),
+    ("catppuccin-mocha", include_str!("../../resources/themes/catppuccin-mocha.json")),
+    ("nord", include_str!("../../resources/themes/nord.json")),
+    ("gruvbox-dark", include_str!("../../resources/themes/gruvbox-dark.json")),
+    ("gruvbox-light", include_str!("../../resources/themes/gruvbox-light.json")),
+    ("tokyo-night", include_str!("../../resources/themes/tokyo-night.json")),
+    ("rose-pine", include_str!("../../resources/themes/rose-pine.json")),
+    ("rose-pine-dawn", include_str!("../../resources/themes/rose-pine-dawn.json")),
+    ("solarized-light", include_str!("../../resources/themes/solarized-light.json")),
+    ("solarized-dark", include_str!("../../resources/themes/solarized-dark.json")),
+    ("dracula", include_str!("../../resources/themes/dracula.json")),
+];
+
+/// The bundled themes. Their `path` is not a real file.
+pub fn bundled() -> Vec<UserTheme> {
+    BUNDLED
+        .iter()
+        .filter_map(|(slug, text)| {
+            parse(text, &Path::new("<built-in>").join(format!("{slug}.json"))).ok()
+        })
+        .flatten()
+        .collect()
+}
+
 fn load_file(path: &Path) -> Result<Vec<UserTheme>, String> {
     let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-    let value: Value = serde_json::from_str(&crate::settings::strip_jsonc(&text))
+    parse(&text, path)
+}
+
+fn parse(text: &str, path: &Path) -> Result<Vec<UserTheme>, String> {
+    let value: Value = serde_json::from_str(&crate::settings::strip_jsonc(text))
         .map_err(|error| error.to_string())?;
     let stem = path
         .file_stem()
@@ -320,6 +352,13 @@ mod tests {
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(directory.join(name), text).unwrap();
         directory
+    }
+
+    #[test]
+    fn bundled_themes_all_parse() {
+        let themes = bundled();
+        assert_eq!(themes.len(), BUNDLED.len());
+        assert!(themes.iter().all(|theme| !theme.name.trim().is_empty()));
     }
 
     #[test]

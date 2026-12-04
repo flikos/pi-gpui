@@ -1,0 +1,10 @@
+{
+  "name": "Catppuccin Mocha",
+  "appearance": "dark",
+  "background": "#1e1e2e",
+  "text": "#cdd6f4",
+  "accent": "#cba6f7",
+  "added": "#a6e3a1",
+  "removed": "#f38ba8",
+  "warning": "#f9e2af"
+}
