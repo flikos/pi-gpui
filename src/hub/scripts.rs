@@ -1,6 +1,6 @@
-//! Scripts found in the project (`package.json`, `Makefile`), run in a new
-//! terminal tab of that project. Ported from pyoid/crust's `src/hub/scripts.rs`
-//! without its `.crust/actions.json` and Cargo.toml sources.
+//! Scripts found in the project (`package.json`, `Cargo.toml`, `Makefile` and
+//! your own in `.pi-gpui/actions.json`), run in a new terminal tab of that
+//! project. Ported from pyoid/crust's `src/hub/scripts.rs`.
 
 use std::fs;
 use std::path::Path;
@@ -25,10 +25,11 @@ fn script(name: impl Into<String>, command: impl Into<String>) -> Script {
     }
 }
 
-/// Every script of the project. Reads a few small files: call on demand.
+/// Every script of the project, yours first. Reads a few small files: call it
+/// on demand.
 pub(super) fn detect(root: &Path) -> Vec<Script> {
     let read = |name: &str| fs::read_to_string(root.join(name)).ok();
-    let mut scripts = Vec::new();
+    let mut scripts = read(".pi-gpui/actions.json").map(|text| custom(&text)).unwrap_or_default();
     if let Some(text) = read("package.json") {
         let manager = if root.join("bun.lockb").exists() || root.join("bun.lock").exists() {
             "bun"
@@ -41,6 +42,12 @@ pub(super) fn detect(root: &Path) -> Vec<Script> {
         };
         scripts.extend(package_scripts(&text, manager));
     }
+    if root.join("Cargo.toml").exists() {
+        scripts.extend([
+            script("cargo run", "cargo run"),
+            script("cargo test", "cargo test"),
+        ]);
+    }
     if let Some(text) = read("Makefile").or_else(|| read("makefile")) {
         scripts.extend(
             make_targets(&text)
@@ -49,6 +56,23 @@ pub(super) fn detect(root: &Path) -> Vec<Script> {
         );
     }
     scripts
+}
+
+/// `[{"name": "Deploy", "command": "./deploy.sh"}]`; bad entries are skipped.
+/// The file lives in the project, so whoever can edit it can already run the
+/// command by hand: it is trusted the same way a Makefile is.
+fn custom(text: &str) -> Vec<Script> {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|value| value.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|item| {
+            let name = item["name"].as_str()?.trim();
+            let command = item["command"].as_str()?.trim();
+            (!name.is_empty() && !command.is_empty()).then(|| script(name, command))
+        })
+        .collect()
 }
 
 fn package_scripts(text: &str, manager: &str) -> Vec<Script> {
@@ -156,6 +180,24 @@ mod tests {
                 .is_empty()
         );
         assert!(package_scripts(r#"{"name":"x"}"#, "npm").is_empty());
+    }
+
+    #[test]
+    fn own_actions_come_first_and_bad_entries_are_skipped() {
+        let actions = custom(
+            r#"[{"name":"Deploy","command":"./deploy.sh"},
+                {"name":"","command":"x"},
+                {"name":"No command"},
+                {"name":" Seed DB ","command":" psql -f seed.sql "}]"#,
+        );
+        assert_eq!(
+            actions,
+            [
+                script("Deploy", "./deploy.sh"),
+                script("Seed DB", "psql -f seed.sql")
+            ]
+        );
+        assert!(custom("not json").is_empty());
     }
 
     #[test]
