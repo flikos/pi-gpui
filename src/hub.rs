@@ -35,7 +35,7 @@ use crate::text_input::TextInput;
 use crate::terminal;
 use crate::ui::AnimationTicker;
 use crate::ui::prelude::*;
-use crate::updater::{AutoUpdater, UpdateStatus};
+use crate::updater::{AutoUpdater, UPSTREAM_BASE, UPSTREAM_REPOSITORY, UpdateStatus};
 
 actions!(
     hub,
@@ -273,6 +273,7 @@ impl Renaming {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UpdatePopover {
+    Upstream,
     Pi,
     Extensions,
 }
@@ -567,10 +568,12 @@ impl HubView {
             cx.observe(&AutoUpdater::global(cx), |this, updater, cx| {
                 let result = updater.update(cx, |updater, _| updater.take_manual_result());
                 if let Some(result) = result {
-                    let current = updater.read(cx).current_version();
                     this.notice = match result {
-                        UpdateStatus::UpToDate | UpdateStatus::Idle => Some((
-                            format!("Pi GPUI {current} is up to date."),
+                        UpdateStatus::UpToDate | UpdateStatus::Idle => {
+                            Some(("Nothing new upstream.".to_string(), Color::Default))
+                        }
+                        UpdateStatus::Upstream { version, .. } => Some((
+                            format!("Upstream {version} is out."),
                             Color::Default,
                         )),
                         UpdateStatus::Ready(version) => Some((
@@ -578,7 +581,7 @@ impl HubView {
                             Color::Default,
                         )),
                         UpdateStatus::Failed(error) => {
-                            Some((format!("Update failed: {error}"), Color::Warning))
+                            Some((format!("Update check failed: {error}"), Color::Warning))
                         }
                         UpdateStatus::Checking | UpdateStatus::Downloading(_) => None,
                     };
@@ -837,9 +840,6 @@ impl HubView {
                             "pi-gpui: reloading open sessions with pi {}",
                             installation.version
                         );
-                        let version = installation.version;
-                        AutoUpdater::global(cx)
-                            .update(cx, |updater, _| updater.set_pi_version(version));
                         this.installation = InstallationState::Ready(installation.clone());
                         let chats = this.open_chats();
                         for chat in &chats {
@@ -941,9 +941,6 @@ impl HubView {
                             installation.version,
                             installation.executable.display()
                         );
-                        let version = installation.version;
-                        AutoUpdater::global(cx)
-                            .update(cx, |updater, _| updater.set_pi_version(version));
                         this.installation = InstallationState::Ready(installation);
                         this.check_pi_updates(cx);
                         match this.pending_open.take() {
@@ -1520,8 +1517,6 @@ impl HubView {
                         return;
                     }
                 };
-                let version = installation.version;
-                AutoUpdater::global(cx).update(cx, |updater, _| updater.set_pi_version(version));
                 this.installation = InstallationState::Ready(installation.clone());
                 chat.update(cx, |chat, cx| chat.restart(installation, cx));
                 let info = this.session_info(&chat, cx);
@@ -1533,8 +1528,9 @@ impl HubView {
         .detach();
     }
 
-    /// `app.checkUpdates`: checks the app (and stages a newer release) and
-    /// pi with its packages, then answers with both.
+    /// `app.checkUpdates`: checks upstream for a newer release and pi with
+    /// its packages, then answers with both. This build downloads nothing: a
+    /// newer upstream release comes back as `upstream`.
     fn check_updates_for_plugin(&mut self, reply: PluginReply, cx: &mut Context<Self>) {
         let installation = match &self.installation {
             InstallationState::Ready(installation) => Some(installation.clone()),
@@ -1555,6 +1551,11 @@ impl HubView {
             this.update(cx, |this, cx| {
                 let mut app = json!({ "version": current.to_string() });
                 match status {
+                    UpdateStatus::Upstream { version, url } => {
+                        app["status"] = json!("upstream");
+                        app["available"] = json!(version.to_string());
+                        app["url"] = json!(url);
+                    }
                     UpdateStatus::Ready(version) => {
                         app["status"] = json!("ready");
                         app["available"] = json!(version.to_string());
@@ -4926,47 +4927,10 @@ impl HubView {
             );
             return buttons;
         }
-        let colors = cx.theme().colors.clone();
-        let chip = |id: &'static str,
-                    text: String,
-                    accent: bool,
-                    popover: UpdatePopover,
-                    cx: &mut Context<Self>| {
-            let open = self.update_popover == Some(popover);
-            h_flex()
-                .id(id)
-                .h(px(20.))
-                .px(px(6.))
-                .gap(px(3.))
-                .rounded(px(5.))
-                .border_1()
-                .border_color(if accent {
-                    colors.text_accent.opacity(0.35)
-                } else {
-                    colors.border_variant
-                })
-                .when(open, |this| this.bg(colors.ghost_element_selected))
-                .hover(|style| style.bg(colors.ghost_element_hover))
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                .on_click(
-                    cx.listener(move |this, _, _, cx| this.toggle_update_popover(popover, cx)),
-                )
-                .child(
-                    Icon::new(IconName::ArrowUp)
-                        .size(IconSize::XSmall)
-                        .color(if accent { Color::Accent } else { Color::Muted }),
-                )
-                .child(Label::new(text).size(LabelSize::XSmall).color(if accent {
-                    Color::Accent
-                } else {
-                    Color::Muted
-                }))
-        };
         if let Some(version) = self.pi_updates.pi {
             let accent =
                 pi_updates::compatibility(version) != pi_updates::PiCompatibility::NeedsAppUpdate;
-            let element = chip(
+            let element = self.update_chip(
                 "pi-update",
                 format!("pi {version}"),
                 accent,
@@ -4982,7 +4946,7 @@ impl HubView {
             } else {
                 format!("{count} extensions")
             };
-            let element = chip(
+            let element = self.update_chip(
                 "extension-updates",
                 text,
                 true,
@@ -4994,6 +4958,46 @@ impl HubView {
         buttons
     }
 
+    /// A quiet pill in the title bar that opens `popover`.
+    fn update_chip(
+        &self,
+        id: &'static str,
+        text: String,
+        accent: bool,
+        popover: UpdatePopover,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let colors = cx.theme().colors.clone();
+        let open = self.update_popover == Some(popover);
+        h_flex()
+            .id(id)
+            .h(px(20.))
+            .px(px(6.))
+            .gap(px(3.))
+            .rounded(px(5.))
+            .border_1()
+            .border_color(if accent {
+                colors.text_accent.opacity(0.35)
+            } else {
+                colors.border_variant
+            })
+            .when(open, |this| this.bg(colors.ghost_element_selected))
+            .hover(|style| style.bg(colors.ghost_element_hover))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_update_popover(popover, cx)))
+            .child(
+                Icon::new(IconName::ArrowUp)
+                    .size(IconSize::XSmall)
+                    .color(if accent { Color::Accent } else { Color::Muted }),
+            )
+            .child(Label::new(text).size(LabelSize::XSmall).color(if accent {
+                Color::Accent
+            } else {
+                Color::Muted
+            }))
+    }
+
     fn with_update_popover(
         &self,
         button: gpui::Stateful<gpui::Div>,
@@ -5001,6 +5005,7 @@ impl HubView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let content = (self.update_popover == Some(popover)).then(|| match popover {
+            UpdatePopover::Upstream => self.render_upstream_popover(cx),
             UpdatePopover::Pi => self.render_pi_update_popover(cx),
             UpdatePopover::Extensions => self.render_extension_popover(cx),
         });
@@ -5038,6 +5043,49 @@ impl HubView {
             .shadow_lg()
             .occlude()
             .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_update_popover(cx)))
+    }
+
+    /// The upstream marker's popover: what came out, and the two ways to deal
+    /// with it. Nothing is downloaded.
+    fn render_upstream_popover(&self, cx: &mut Context<Self>) -> AnyElement {
+        let UpdateStatus::Upstream { version, .. } =
+            AutoUpdater::global(cx).read(cx).status().clone()
+        else {
+            return div().into_any_element();
+        };
+        let compare = format!(
+            "https://github.com/{UPSTREAM_REPOSITORY}/compare/v{UPSTREAM_BASE}...v{version}"
+        );
+        self.update_popover_frame(cx)
+            .child(
+                Label::new("upstream release")
+                    .size(LabelSize::Small)
+                    .color(Color::Placeholder),
+            )
+            .child(Label::new(format!("Upstream released v{version}")).weight(FontWeight::MEDIUM))
+            .child(
+                Label::new("This build is a fork with its own features; nothing is downloaded.")
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("compare-upstream", "Compare on GitHub")
+                            .on_click(move |_, _, cx| cx.open_url(&compare)),
+                    )
+                    .child(
+                        Button::new("review-upstream", "Mark as reviewed")
+                            .style(ButtonStyle::Tinted(TintColor::Accent))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.update_popover = None;
+                                AutoUpdater::global(cx)
+                                    .update(cx, |updater, cx| updater.mark_reviewed(cx));
+                            })),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_pi_update_popover(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -5549,7 +5597,8 @@ impl HubView {
         )
     }
 
-    /// Zed-style: quiet while downloading, a button once the update is ready.
+    /// Zed-style: quiet while downloading, a button once the update is ready;
+    /// while this build only watches upstream, a quiet marker.
     fn render_update_chip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         match AutoUpdater::global(cx).read(cx).status().clone() {
             UpdateStatus::Downloading(version) => Some(
@@ -5572,6 +5621,18 @@ impl HubView {
                     .on_click(cx.listener(|this, _, window, cx| this.restart_to_update(window, cx)))
                     .into_any_element(),
             ),
+            UpdateStatus::Upstream { version, url } => {
+                let chip = self
+                    .update_chip(
+                        "upstream-release",
+                        format!("upstream {version}"),
+                        false,
+                        UpdatePopover::Upstream,
+                        cx,
+                    )
+                    .tooltip(Tooltip::text(format!("Upstream {version}: {url}")));
+                Some(self.with_update_popover(chip, UpdatePopover::Upstream, cx))
+            }
             _ => None,
         }
     }

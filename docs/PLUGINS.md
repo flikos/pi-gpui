@@ -250,7 +250,7 @@ With `"permissions": ["app"]`:
 
 | Method | Params | Result |
 |---|---|---|
-| `app.checkUpdates` | | `app`: `{version, status, available?, error?}` (`status` is `upToDate`, `ready` or `failed`; `ready` means `available` is downloaded); `pi`: `{version, available?}` and `packages`: `[{source, name, current, available}]` when pi is installed. Shows the result in the window like "Check for Updates…". A found release downloads before the answer |
+| `app.checkUpdates` | | `app`: `{version, status, available?, url?, error?}` (`status` is `upToDate`, `upstream`, `ready` or `failed`; `upstream` means a newer upstream release exists, with its `available` version and release page `url` — nothing is downloaded); `pi`: `{version, available?}` and `packages`: `[{source, name, current, available}]` when pi is installed. Shows the result in the window like "Check for Updates…" |
 | `app.restart` | `force?` | `{restarting, update}`. Answers, then quits and starts the app again, installing a downloaded update (`update` is its version or `null`). Fails while pi works unless `force`. Plugins and session ids start over |
 
 ### JavaScript example

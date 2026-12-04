@@ -76,6 +76,11 @@ const DEFAULT_FILE: &str = r#"// Pi GPUI settings.
   // "zed", "sublime", "nova"), "files" for the file manager, or "terminal"
   // for the terminal drawer. Empty picks the first editor found.
   "open_in": "",
+
+  // The newest upstream release (bytesbay/pi-gpui) you looked at. This build
+  // is a fork and only watches upstream: a newer release shows in the title
+  // bar until it is marked as reviewed here.
+  "upstream_reviewed": "",
 }
 "#;
 
@@ -101,6 +106,9 @@ pub struct Settings {
     /// What ⌘E opens the project in: an editor id, `files` or `terminal`;
     /// empty is the first editor found.
     pub open_in: String,
+    /// The newest upstream release the user reviewed; newer ones show a
+    /// marker in the title bar until they are reviewed too.
+    pub upstream_reviewed: String,
     /// Plugin settings: top-level `"<plugin id>.<key>"` values, checked
     /// against each plugin's declarations where they are used.
     pub plugin_values: serde_json::Map<String, Value>,
@@ -121,6 +129,7 @@ impl Default for Settings {
             permission_mode: "full".into(),
             auto_model: String::new(),
             open_in: String::new(),
+            upstream_reviewed: String::new(),
             plugin_values: serde_json::Map::new(),
         }
     }
@@ -193,6 +202,11 @@ impl Settings {
                 .trim()
                 .to_string(),
             open_in: value["open_in"]
+                .as_str()
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string(),
+            upstream_reviewed: value["upstream_reviewed"]
                 .as_str()
                 .map(str::trim)
                 .unwrap_or_default()
@@ -698,6 +712,11 @@ mod tests {
     #[test]
     fn default_file_parses_to_defaults() {
         assert_eq!(parse(DEFAULT_FILE), Ok(Settings::default()));
+    }
+
+    #[test]
+    fn nothing_is_reviewed_upstream_by_default() {
+        assert_eq!(parse("{}").unwrap().upstream_reviewed, "");
     }
 
     #[test]

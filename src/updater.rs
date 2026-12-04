@@ -1,15 +1,16 @@
-//! Updates, as in Zed: check GitHub Releases in the background, download and
-//! stage the new app, then offer "Restart to update" in the title bar.
+//! Updates: this build watches upstream releases and installs nothing.
 //!
-//! Each release carries `pi-compat.json` (from `pi-gpui --pi-compat`) with
-//! the pi versions it supports. The updater offers the newest release that
-//! supports the installed pi; pi itself is never updated by the app.
+//! This build is a fork of `bytesbay/pi-gpui` with its own features, so it
+//! never installs an upstream release: a check compares versions, and a newer
+//! upstream release shows a quiet marker in the title bar until it is marked
+//! as reviewed. Nothing is downloaded, staged or swapped.
+//!
+//! The download-and-stage path is kept for the day this fork publishes its own
+//! releases; `RELEASES` picks which of the two a check does.
 //!
 //! Network and file work runs in background threads through tools that are
 //! always present (`curl`, plus `ditto` and `plutil` on macOS, `tar` on
-//! Linux), so no HTTP stack is linked. Updates only run from an installed app
-//! (`Pi GPUI.app` on macOS, `pi-gpui.app/` from the tarball on Linux);
-//! development builds never check.
+//! Linux), so no HTTP stack is linked.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -20,10 +21,33 @@ use gpui::{App, AppContext as _, Context, Entity, Global, Task};
 use serde_json::Value;
 
 use crate::pi::Version;
+use crate::settings::Settings;
 
-/// Releases this build updates from: this fork, not upstream. Upstream's
-/// releases do not carry the terminal, the agent layer or checkpoints.
-pub const REPOSITORY: &str = "flikos/pi-gpui";
+/// Where releases come from. This fork watches upstream and installs nothing;
+/// switching to `Own` takes releases from this fork's own GitHub repository,
+/// which needs releases published here (tag and `script/release.sh`) and, for
+/// other people to run them, a Developer ID certificate and notarization.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Releases {
+    WatchUpstream,
+    // Not constructed until `RELEASES` flips; the match on it keeps this path
+    // and the download code live.
+    #[allow(dead_code)]
+    Own,
+}
+const RELEASES: Releases = Releases::WatchUpstream;
+
+/// Upstream, whose code this build is a fork of.
+pub const UPSTREAM_REPOSITORY: &str = "bytesbay/pi-gpui";
+const OWN_REPOSITORY: &str = "flikos/pi-gpui";
+/// The repository this build checks, from `RELEASES`.
+const REPOSITORY: &str = match RELEASES {
+    Releases::WatchUpstream => UPSTREAM_REPOSITORY,
+    Releases::Own => OWN_REPOSITORY,
+};
+/// The upstream release this build includes. A later one is news only once it
+/// is newer than this and than `upstream_reviewed`.
+pub const UPSTREAM_BASE: &str = "0.2.16";
 const BUNDLE_ID: &str = "dev.pi-gpui.app";
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(15);
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -32,6 +56,8 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 pub enum UpdateStatus {
     Idle,
     Checking,
+    /// A newer upstream release, until the user marks it as reviewed.
+    Upstream { version: Version, url: String },
     Downloading(Version),
     /// Staged next to the running app; a restart swaps them.
     Ready(Version),
@@ -42,14 +68,12 @@ pub enum UpdateStatus {
 pub struct AutoUpdater {
     status: UpdateStatus,
     current: Version,
-    /// The installed pi's version: releases that do not support it are skipped.
-    pi: Option<Version>,
     /// The running `.app`, `None` for development builds.
     bundle: Option<PathBuf>,
     /// The result of a check the user asked for, shown once by the hub.
     manual_result: Option<UpdateStatus>,
     manual: bool,
-    /// Version before this launch, when the app was just updated.
+    /// Version before this launch, when the app was just replaced.
     updated_from: Option<String>,
     /// Plugins waiting for the result of a check (`app.checkUpdates`).
     waiters: Vec<oneshot::Sender<UpdateStatus>>,
@@ -64,12 +88,10 @@ impl Global for GlobalUpdater {}
 impl AutoUpdater {
     pub fn init(cx: &mut App) {
         let updater = cx.new(|cx| {
-            let bundle = running_bundle();
             let mut this = Self {
                 status: UpdateStatus::Idle,
-                current: pretend_version().unwrap_or_else(Version::app),
-                pi: None,
-                bundle,
+                current: Version::app(),
+                bundle: running_bundle(),
                 manual_result: None,
                 manual: false,
                 updated_from: remember_version(),
@@ -77,7 +99,9 @@ impl AutoUpdater {
                 _poll: Task::ready(()),
                 _check: Task::ready(()),
             };
-            if this.bundle.is_some() {
+            // Watching upstream works anywhere; replacing the app needs the
+            // installed bundle.
+            if this.bundle.is_some() || matches!(RELEASES, Releases::WatchUpstream) {
                 this._poll = cx.spawn(async move |this: gpui::WeakEntity<Self>, cx| {
                     let mut delay = FIRST_CHECK_DELAY;
                     loop {
@@ -118,10 +142,6 @@ impl AutoUpdater {
         self.updated_from.take()
     }
 
-    pub fn set_pi_version(&mut self, version: Version) {
-        self.pi = Some(version);
-    }
-
     /// A check whose result comes back through the receiver (and shows in
     /// the window like "Check for Updates…").
     pub fn check_and_wait(&mut self, cx: &mut Context<Self>) -> oneshot::Receiver<UpdateStatus> {
@@ -156,27 +176,50 @@ impl AutoUpdater {
             }
             return;
         }
-        let Some(bundle) = self.bundle.clone() else {
-            if manual {
-                self.report(
-                    UpdateStatus::Failed(
-                        "updates work in the installed app, not in a development build".to_string(),
-                    ),
-                    cx,
-                );
-            }
-            return;
-        };
         self.manual = manual;
         self.status = UpdateStatus::Checking;
         cx.notify();
 
+        match RELEASES {
+            Releases::WatchUpstream => self.check_upstream(cx),
+            Releases::Own => self.check_own(cx),
+        }
+    }
+
+    /// The newest upstream release, as news only: nothing is downloaded.
+    fn check_upstream(&mut self, cx: &mut Context<Self>) {
         let current = self.current;
-        let pi = self.pi;
-        let lookup = cx.background_spawn(async move { latest_release(current, pi) });
+        let reviewed = reviewed_upstream(Settings::get(cx));
+        let lookup = cx.background_spawn(async move { latest_upstream(current, reviewed) });
         self._check = cx.spawn(async move |this, cx| {
-            let found = lookup.await;
-            let release = match found {
+            let status = match lookup.await {
+                Ok(Some(release)) => UpdateStatus::Upstream {
+                    version: release.version,
+                    url: release.url,
+                },
+                Ok(None) => UpdateStatus::UpToDate,
+                Err(error) => UpdateStatus::Failed(error),
+            };
+            this.update(cx, |this, cx| this.finish(status, cx)).ok();
+        });
+    }
+
+    /// Downloads the newest release and stages it next to the running app; a
+    /// restart swaps it in.
+    fn check_own(&mut self, cx: &mut Context<Self>) {
+        let Some(bundle) = self.bundle.clone() else {
+            self.finish(
+                UpdateStatus::Failed(
+                    "updates work in the installed app, not in a development build".to_string(),
+                ),
+                cx,
+            );
+            return;
+        };
+        let current = self.current;
+        let lookup = cx.background_spawn(async move { latest_own_release(current) });
+        self._check = cx.spawn(async move |this, cx| {
+            let release = match lookup.await {
                 Ok(Some(release)) => release,
                 Ok(None) => {
                     this.update(cx, |this, cx| this.finish(UpdateStatus::UpToDate, cx))
@@ -221,6 +264,17 @@ impl AutoUpdater {
             UpdateStatus::Failed(_) | UpdateStatus::UpToDate => UpdateStatus::Idle,
             status => status,
         };
+        cx.notify();
+    }
+
+    /// The user looked at the upstream release: remember it, drop the marker.
+    pub fn mark_reviewed(&mut self, cx: &mut Context<Self>) {
+        let version = match &self.status {
+            UpdateStatus::Upstream { version, .. } => *version,
+            _ => return,
+        };
+        crate::settings::set(cx, "upstream_reviewed", Value::String(version.to_string()));
+        self.status = UpdateStatus::Idle;
         cx.notify();
     }
 
@@ -294,43 +348,46 @@ impl AutoUpdater {
     }
 }
 
-struct Release {
-    version: Version,
-    url: String,
-    /// `pi-compat.json`, when the release has one.
-    compat_url: Option<String>,
+/// The newest upstream version this build has seen: the release it includes,
+/// or a later one the user marked as reviewed.
+fn reviewed_upstream(settings: &Settings) -> Option<Version> {
+    Version::find_in(&settings.upstream_reviewed).max(Version::find_in(UPSTREAM_BASE))
 }
 
-/// How many newer releases are tried, newest first, to find one that
-/// supports the installed pi.
-const RELEASES_TRIED: usize = 5;
+struct UpstreamRelease {
+    version: Version,
+    /// The release's page on GitHub.
+    url: String,
+}
 
-/// The newest release that is newer than `current` and supports `pi`.
-fn latest_release(current: Version, pi: Option<Version>) -> Result<Option<Release>, String> {
-    let url = format!("https://api.github.com/repos/{REPOSITORY}/releases?per_page=30");
-    let releases: Value = serde_json::from_slice(&fetch(&url, current)?)
-        .map_err(|error| format!("unexpected answer from GitHub: {error}"))?;
-    for release in newer_releases(&releases, current, &asset_suffix(std::env::consts::ARCH))
+struct OwnRelease {
+    version: Version,
+    /// The archive for this platform.
+    url: String,
+}
+
+/// The newest upstream release newer than `reviewed`.
+fn latest_upstream(
+    current: Version,
+    reviewed: Option<Version>,
+) -> Result<Option<UpstreamRelease>, String> {
+    let releases = releases(current)?;
+    Ok(newer_upstream(&releases, reviewed).into_iter().next())
+}
+
+/// The newest published release newer than `current` with this platform's
+/// asset.
+fn latest_own_release(current: Version) -> Result<Option<OwnRelease>, String> {
+    let releases = releases(current)?;
+    Ok(newer_own_releases(&releases, current, &asset_suffix(std::env::consts::ARCH))
         .into_iter()
-        .take(RELEASES_TRIED)
-    {
-        let (Some(pi), Some(compat_url)) = (pi, &release.compat_url) else {
-            return Ok(Some(release));
-        };
-        let compat: Value = match fetch(compat_url, current)
-            .and_then(|body| serde_json::from_slice(&body).map_err(|error| error.to_string()))
-        {
-            Ok(compat) => compat,
-            Err(error) => {
-                eprintln!("pi-gpui: skipping {} ({error})", release.version);
-                continue;
-            }
-        };
-        if release_supports(&compat, pi) {
-            return Ok(Some(release));
-        }
-    }
-    Ok(None)
+        .next())
+}
+
+fn releases(current: Version) -> Result<Value, String> {
+    let url = format!("https://api.github.com/repos/{REPOSITORY}/releases?per_page=30");
+    serde_json::from_slice(&fetch(&url, current)?)
+        .map_err(|error| format!("unexpected answer from GitHub: {error}"))
 }
 
 fn fetch(url: &str, current: Version) -> Result<Vec<u8>, String> {
@@ -361,10 +418,57 @@ fn asset_suffix(arch: &str) -> String {
     }
 }
 
+/// Published releases newer than `reviewed`, newest first. `None` means no
+/// version is known yet, so every published release counts.
+fn newer_upstream(releases: &Value, reviewed: Option<Version>) -> Vec<UpstreamRelease> {
+    let mut found: Vec<UpstreamRelease> = published(releases)
+        .filter_map(|release| {
+            let version = Version::find_in(release["tag_name"].as_str()?)?;
+            if reviewed.is_some_and(|reviewed| version <= reviewed) {
+                return None;
+            }
+            Some(UpstreamRelease {
+                version,
+                url: release["html_url"].as_str()?.to_string(),
+            })
+        })
+        .collect();
+    found.sort_by_key(|release| std::cmp::Reverse(release.version));
+    found
+}
+
 /// Published releases newer than `current` with an asset ending in `suffix`,
 /// newest first.
-fn newer_releases(releases: &Value, current: Version, suffix: &str) -> Vec<Release> {
-    let mut found: Vec<Release> = releases
+fn newer_own_releases(releases: &Value, current: Version, suffix: &str) -> Vec<OwnRelease> {
+    let mut found: Vec<OwnRelease> = published(releases)
+        .filter_map(|release| {
+            let version = Version::find_in(release["tag_name"].as_str()?)?;
+            if version <= current {
+                return None;
+            }
+            let url = release["assets"]
+                .as_array()?
+                .iter()
+                .find(|asset| {
+                    asset["name"]
+                        .as_str()
+                        .is_some_and(|name| name.ends_with(suffix))
+                })?
+                .get("browser_download_url")?
+                .as_str()?;
+            Some(OwnRelease {
+                version,
+                url: url.to_string(),
+            })
+        })
+        .collect();
+    found.sort_by_key(|release| std::cmp::Reverse(release.version));
+    found
+}
+
+/// Releases that are neither drafts nor prereleases.
+fn published(releases: &Value) -> impl Iterator<Item = &Value> {
+    releases
         .as_array()
         .into_iter()
         .flatten()
@@ -372,44 +476,11 @@ fn newer_releases(releases: &Value, current: Version, suffix: &str) -> Vec<Relea
             release["draft"].as_bool() != Some(true)
                 && release["prerelease"].as_bool() != Some(true)
         })
-        .filter_map(|release| {
-            let version = Version::find_in(release["tag_name"].as_str()?)?;
-            if version <= current {
-                return None;
-            }
-            let assets = release["assets"].as_array()?;
-            let asset_url = |wanted: &dyn Fn(&str) -> bool| {
-                assets
-                    .iter()
-                    .find(|asset| asset["name"].as_str().is_some_and(wanted))
-                    .and_then(|asset| asset["browser_download_url"].as_str())
-                    .map(str::to_string)
-            };
-            Some(Release {
-                version,
-                url: asset_url(&|name| name.ends_with(suffix))?,
-                compat_url: asset_url(&|name| name == "pi-compat.json"),
-            })
-        })
-        .collect();
-    found.sort_by(|left, right| right.version.cmp(&left.version));
-    found
-}
-
-/// Whether a release's `pi-compat.json` covers `pi`: at least `min`, same major.
-fn release_supports(compat: &Value, pi: Version) -> bool {
-    let min = compat["pi"]["min"].as_str().and_then(Version::find_in);
-    let major = compat["pi"]["major"].as_u64();
-    match (min, major) {
-        (Some(min), Some(major)) => pi >= min && pi.major == major,
-        // An unreadable file does not block updates.
-        _ => true,
-    }
 }
 
 /// Downloads and unpacks the release, checks it, and copies it next to the
 /// running app (same volume, so the restart is two renames).
-fn stage(release: &Release, bundle: &Path) -> Result<(), String> {
+fn stage(release: &OwnRelease, bundle: &Path) -> Result<(), String> {
     let cache = crate::sessions::app_cache_directory()
         .ok_or("no home directory")?
         .join("updates")
@@ -462,7 +533,7 @@ fn stage(release: &Release, bundle: &Path) -> Result<(), String> {
 /// Linux: the tarball holds `pi-gpui.app/` (`bin/`, `share/`). The new
 /// binary must report the expected version before it is staged.
 fn stage_linux(
-    release: &Release,
+    release: &OwnRelease,
     bundle: &Path,
     archive: &Path,
     unpacked: &Path,
@@ -571,12 +642,6 @@ fn running_bundle() -> Option<PathBuf> {
         .then(|| bundle.to_path_buf())
 }
 
-/// Testing aid: `PI_GPUI_PRETEND_VERSION=1.4.0` makes the app believe it is
-/// that version, so the update flow can be tried against a real release.
-fn pretend_version() -> Option<Version> {
-    Version::find_in(&std::env::var("PI_GPUI_PRETEND_VERSION").ok()?)
-}
-
 /// Stores this launch's version; returns the previous one if it differs.
 fn remember_version() -> Option<String> {
     let path = crate::sessions::app_data_directory()?.join("last-version");
@@ -612,51 +677,61 @@ mod tests {
                 "tag_name": tag,
                 "draft": false,
                 "prerelease": prerelease,
+                "html_url": format!("https://github.com/bytesbay/pi-gpui/releases/tag/{tag}"),
                 "assets": [
                     {
                         "name": format!("Pi-GPUI-{}-aarch64.zip", &tag[1..]),
                         "browser_download_url": format!("https://example.com/{tag}.zip"),
-                    },
-                    {
-                        "name": "pi-compat.json",
-                        "browser_download_url": format!("https://example.com/{tag}.json"),
                     },
                 ],
             })
         };
         json!([
             release("v0.3.0", true),
-            release("v0.2.1", false),
-            release("v0.1.0", false),
-            release("v0.2.0", false),
+            release("v0.2.17", false),
+            release("v0.2.16", false),
+            release("v0.2.15", false),
         ])
     }
 
-    #[test]
-    fn newer_published_releases_newest_first() {
-        let found = newer_releases(&releases(), version("0.1.0"), "-aarch64.zip");
-        let versions: Vec<String> = found
+    fn versions(found: &[UpstreamRelease]) -> Vec<String> {
+        found
             .iter()
             .map(|release| release.version.to_string())
-            .collect();
-        // 0.3.0 is a prerelease.
-        assert_eq!(versions, ["0.2.1", "0.2.0"]);
-        assert_eq!(
-            found[0].compat_url.as_deref(),
-            Some("https://example.com/v0.2.1.json")
-        );
-        assert!(newer_releases(&releases(), version("0.1.0"), "-x86_64.zip").is_empty());
-        assert!(newer_releases(&releases(), version("0.2.1"), "-aarch64.zip").is_empty());
+            .collect()
     }
 
     #[test]
-    fn compat_file_decides_whether_a_release_fits_pi() {
-        let compat =
-            json!({ "app": "0.2.1", "pi": { "min": "1.5.0", "major": 1, "tested": "1.5" } });
-        assert!(release_supports(&compat, version("1.5.2")));
-        assert!(release_supports(&compat, version("1.7.0")));
-        assert!(!release_supports(&compat, version("1.4.9")));
-        assert!(!release_supports(&compat, version("2.0.0")));
-        assert!(release_supports(&json!({}), version("1.4.0")));
+    fn only_releases_past_the_reviewed_one_are_news() {
+        // Newer than the base (0.2.16) is news; the prerelease is not.
+        let found = newer_upstream(&releases(), Some(version(UPSTREAM_BASE)));
+        assert_eq!(versions(&found), ["0.2.17"]);
+        assert_eq!(
+            found[0].url,
+            "https://github.com/bytesbay/pi-gpui/releases/tag/v0.2.17"
+        );
+        // Older than the reviewed version is not news either.
+        assert_eq!(
+            versions(&newer_upstream(&releases(), Some(version("0.2.14")))),
+            ["0.2.17", "0.2.16", "0.2.15"]
+        );
+        // Equal to the reviewed version is not news.
+        assert!(newer_upstream(&releases(), Some(version("0.2.17"))).is_empty());
+        // Nothing reviewed yet: every published release counts.
+        assert_eq!(versions(&newer_upstream(&releases(), None)).len(), 3);
+    }
+
+    #[test]
+    fn own_releases_need_this_platforms_asset() {
+        let found = newer_own_releases(&releases(), version("0.2.16"), "-aarch64.zip");
+        assert_eq!(
+            found
+                .iter()
+                .map(|release| release.version.to_string())
+                .collect::<Vec<_>>(),
+            ["0.2.17"]
+        );
+        assert_eq!(found[0].url, "https://example.com/v0.2.17.zip");
+        assert!(newer_own_releases(&releases(), version("0.2.16"), "-x86_64.zip").is_empty());
     }
 }

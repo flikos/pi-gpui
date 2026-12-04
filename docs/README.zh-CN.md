@@ -30,7 +30,7 @@ curl -fsSL https://pi-gpui.dev/install.sh | sh
 
 脚本把应用装到 `~/.local/pi-gpui.app`，不需要 root。支持 X11 和 Wayland，需要 glibc 2.35 或更高版本（Ubuntu 22.04、Debian 12、Fedora 36）和 Vulkan 驱动。Linux 上快捷键用 `Ctrl` 代替 `⌘`，设置在 `~/.config/pi-gpui`。目前只在 arm64 虚拟机里的 Ubuntu 24.04 上测试过，遇到问题请在 [#5](https://github.com/bytesbay/pi-gpui/issues/5) 反馈。
 
-两个系统上应用都会自动更新：新版本下载完成后，标题栏会出现 "Restart to update"。暂不支持 Windows。
+两个系统上应用都会关注上游（[bytesbay/pi-gpui](https://github.com/bytesbay/pi-gpui)）的新版本：有新版本时标题栏会出现一个安静的 `upstream x.y.z` 标记，并且不会下载任何东西。在 GitHub 上比较改动，然后标记为已审核，标记就会清除。暂不支持 Windows。
 
 需要 pi 1.4 或更高的 1.x 版本。应用会在 `PI_EXECUTABLE`、`PATH` 或登录 shell 中查找 pi（所以 nvm 安装的 pi 也能找到）。
 
@@ -63,7 +63,7 @@ pi install npm:pi-gpui
 - 压缩会显示在对话中，带 token 数和摘要。
 - Ayu Dark 和 Ayu Light 主题，默认跟随系统的浅色或深色模式。
 - 会话可以重命名、隐藏、关闭（⌘W 停止它的 pi，会话保留）或删除（移到废纸篓）。
-- pi 和扩展的更新显示在 pi 版本旁边，并说明应用是否支持新的 pi。只有你点击时才会用 pi 自己的 `pi update` 更新。
+- pi 和扩展的更新显示在 pi 版本旁边，只有你点击时才会用 pi 自己的 `pi update` 更新。应用本身只关注上游：上游新版本会在标题栏留下一个标记和比较链接，点"标记为已审核"即可清除；不会下载任何东西，因为这是带自己功能的分支，上游改动是拿来比较和决定的，不是装上来的。
 
 ## 快捷键
 
