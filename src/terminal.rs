@@ -123,6 +123,11 @@ impl TerminalView {
             ("TERM".into(), "xterm-256color".into()),
             ("COLORTERM".into(), "truecolor".into()),
         ]);
+        // A Finder-launched app has launchd's bare PATH, so a shell started
+        // from it could not find brew, bun or cargo before its rc files ran.
+        if let Some(path) = crate::pi::standard_path().to_str() {
+            env.insert("PATH".into(), path.to_string());
+        }
         // An app opened from Finder inherits no locale, and a C locale makes
         // `ls` and friends print `?` instead of Cyrillic (or any non-ASCII).
         let has_locale = ["LANG", "LC_ALL", "LC_CTYPE"]

@@ -300,11 +300,44 @@ pub fn path_with_executable_dir(executable: &Path) -> OsString {
         .read()
         .ok()
         .and_then(|remembered| remembered.clone());
-    child_path(
-        executable,
-        std::env::var_os("PATH").as_deref(),
-        node_directory.as_ref(),
-    )
+    child_path(executable, Some(&standard_path()), node_directory.as_ref())
+}
+
+/// The PATH our children inherit: the app's own, plus the folders tools are
+/// installed in. An app opened from Finder gets launchd's bare PATH, so pi's
+/// children could not find `bun` (extension updates) or `brew` tools.
+pub(crate) fn standard_path() -> OsString {
+    static PATH: std::sync::OnceLock<OsString> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        add_standard_dirs(&inherited, home.as_deref())
+    })
+    .clone()
+}
+
+/// `inherited` plus the usual install folders that exist and are missing.
+fn add_standard_dirs(inherited: &OsStr, home: Option<&Path>) -> OsString {
+    let mut directories: Vec<PathBuf> = std::env::split_paths(inherited).collect();
+    let mut extra = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/opt/homebrew/sbin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    if let Some(home) = home {
+        extra.extend([
+            home.join(".local/bin"),
+            home.join(".bun/bin"),
+            home.join(".cargo/bin"),
+            home.join(".pi/agent/bin"),
+        ]);
+    }
+    for directory in extra {
+        if !directories.contains(&directory) && directory.is_dir() {
+            directories.push(directory);
+        }
+    }
+    std::env::join_paths(directories).unwrap_or_default()
 }
 
 /// The node directory moves as little as it can, so the other tools on the
@@ -549,6 +582,20 @@ pub const NAVIGATE_COMMAND: &str = "pi-gpui-navigate";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adds_missing_standard_dirs_after_the_inherited_path() {
+        let home = std::env::temp_dir().join("pi-gpui-home");
+        std::fs::create_dir_all(home.join(".bun/bin")).unwrap();
+        let path = add_standard_dirs(OsStr::new("/usr/bin:/bin"), Some(&home));
+        let entries: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        // The inherited order is kept, and only folders that exist are added.
+        assert_eq!(entries[0], PathBuf::from("/usr/bin"));
+        assert_eq!(entries[1], PathBuf::from("/bin"));
+        assert!(entries.contains(&home.join(".bun/bin")));
+        assert!(!entries.contains(&home.join(".cargo/bin")));
+        std::fs::remove_dir_all(&home).ok();
+    }
 
     #[test]
     fn supports_the_minimum_and_newer_minors_of_the_same_major() {
