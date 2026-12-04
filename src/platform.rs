@@ -227,7 +227,15 @@ fn on_path(program: &str) -> bool {
 }
 
 fn on_path_in(path: &std::ffi::OsStr, program: &str) -> bool {
-    std::env::split_paths(path).any(|directory| directory.join(program).is_file())
+    program_path(path, program).is_some()
+}
+
+/// The absolute path of `program`, so a tool found on the augmented PATH can
+/// be started even though the app's own PATH does not hold it.
+fn program_path(path: &std::ffi::OsStr, program: &str) -> Option<std::path::PathBuf> {
+    std::env::split_paths(path)
+        .map(|directory| directory.join(program))
+        .find(|candidate| candidate.is_file())
 }
 
 /// The entries without a macOS bundle, found in `path`, in `EDITORS` order.
@@ -297,8 +305,11 @@ pub fn open_folder_in_editor(id: &str, folder: &std::path::Path) -> Result<(), S
     let result = if cfg!(target_os = "macos") && app.exists() {
         Command::new("open").arg("-a").arg(app).arg(folder).spawn()
     } else {
-        // An editor only on PATH (macOS CLIs, Linux packages).
-        Command::new(program).arg(folder).spawn()
+        // An editor only on PATH (px0, macOS CLIs, Linux packages): its own
+        // name would search the app's bare PATH, so use the resolved file.
+        let executable = program_path(&crate::pi::standard_path(), program)
+            .unwrap_or_else(|| std::path::PathBuf::from(program));
+        Command::new(executable).arg(folder).spawn()
     };
     result
         .map(drop)
