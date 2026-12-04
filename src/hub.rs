@@ -536,7 +536,19 @@ impl HubView {
             }),
         ];
         let docks = state_path.as_deref().map(load_docks).unwrap_or_default();
-        let diff_panel = cx.new(|cx| DiffPanel::new(cx));
+        let diff_panel = cx.new(DiffPanel::new);
+        // A comment on a diff line goes into the chat's next message.
+        cx.subscribe(
+            &diff_panel,
+            |this: &mut Self, _, comment: &crate::diff::ReviewComment, cx| {
+                if let Some(chat) = &this.active_chat {
+                    chat.update(cx, |chat, cx| chat.add_review_comment(comment.clone(), cx));
+                    this.focus_active_chat = true;
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
         let files_panel = cx.new(FilesPanel::new);
         cx.subscribe(
             &files_panel,

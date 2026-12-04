@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use gpui::{
-    AnyElement, Context, Corner, ElementId, Entity, FontWeight, HighlightStyle, Hsla, StyledText,
-    Task, Window, anchored, deferred, div, px,
+    AnyElement, Context, Corner, ElementId, Entity, EventEmitter, Focusable as _, FontWeight,
+    HighlightStyle, Hsla, StyledText, Task, Window, anchored, deferred, div, px,
 };
 
 use crate::sessions;
@@ -87,6 +87,78 @@ pub struct FileDiff {
     pub additions: usize,
     pub deletions: usize,
     pub lines: Vec<DiffLine>,
+}
+
+/// A comment on one diff line, sent with the chat's next message.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReviewComment {
+    pub path: String,
+    /// The new file's line, or the old file's for a removed line.
+    pub line: usize,
+    pub removed: bool,
+    pub quote: String,
+    pub comment: String,
+}
+
+impl ReviewComment {
+    pub fn location(&self) -> String {
+        let removed = if self.removed { " (removed)" } else { "" };
+        format!("{}:{}{removed}", self.path, self.line)
+    }
+}
+
+/// The comments as a block ahead of the typed message.
+pub fn with_review(comments: &[ReviewComment], message: &str) -> String {
+    if comments.is_empty() {
+        return message.to_string();
+    }
+    let mut text = String::from("Review comments on the diff:\n");
+    for comment in comments {
+        text.push_str(&format!(
+            "\n{}\n> {}\n{}\n",
+            comment.location(),
+            comment.quote.trim_end(),
+            comment.comment.trim()
+        ));
+    }
+    if !message.is_empty() {
+        text.push('\n');
+        text.push_str(message);
+    }
+    text
+}
+
+/// Each line's number: the new file's, the old file's for removed lines,
+/// none for hunk headers.
+fn line_numbers(lines: &[DiffLine]) -> Vec<Option<usize>> {
+    let (mut old, mut new) = (1, 1);
+    lines
+        .iter()
+        .map(|line| {
+            let (number, counter) = match line.kind {
+                LineKind::Hunk => {
+                    // "@@ -12,3 +14,5 @@ fn main"
+                    let start = |sign: char| {
+                        line.text
+                            .split_whitespace()
+                            .find_map(|part| part.strip_prefix(sign))
+                            .and_then(|range| range.split(',').next()?.parse().ok())
+                            .unwrap_or(1)
+                    };
+                    (old, new) = (start('-'), start('+'));
+                    return None;
+                }
+                LineKind::Removed => (old, &mut old),
+                LineKind::Added => (new, &mut new),
+                LineKind::Context => {
+                    old += 1;
+                    (new, &mut new)
+                }
+            };
+            *counter += 1;
+            Some(number)
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -240,6 +312,9 @@ pub struct DiffPanel {
     _git_task: Task<()>,
     /// The commit button's menu is open.
     actions_open: bool,
+    /// The line being commented on: file path and index in its lines.
+    review_at: Option<(String, usize)>,
+    review_input: Entity<TextInput>,
     /// A refresh is in flight while the previous result stays on screen.
     refreshing: bool,
     expanded: HashSet<String>,
@@ -247,7 +322,53 @@ pub struct DiffPanel {
     animation: AnimationTicker,
 }
 
+impl EventEmitter<ReviewComment> for DiffPanel {}
+
 impl DiffPanel {
+    fn files(&self) -> Option<&[FileDiff]> {
+        match &self.state {
+            State::Loaded(changes) => Some(&changes.files),
+            _ => None,
+        }
+    }
+
+    fn start_review(&mut self, path: String, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.review_at = Some((path, index));
+        self.review_input.update(cx, |input, cx| input.clear(cx));
+        window.focus(&self.review_input.read(cx).focus_handle(cx));
+        cx.notify();
+    }
+
+    /// Hands the comment to the chat, which sends it with the next message.
+    fn submit_review(&mut self, cx: &mut Context<Self>) {
+        let comment = self.review_input.read(cx).text().trim().to_string();
+        let Some((path, index)) = self.review_at.take() else {
+            return;
+        };
+        cx.notify();
+        let Some(file) = self
+            .files()
+            .and_then(|files| files.iter().find(|file| file.path == path))
+        else {
+            return;
+        };
+        let (Some(line), Some(Some(number))) = (
+            file.lines.get(index),
+            line_numbers(&file.lines).get(index).copied(),
+        ) else {
+            return;
+        };
+        if !comment.is_empty() {
+            cx.emit(ReviewComment {
+                path,
+                line: number,
+                removed: line.kind == LineKind::Removed,
+                quote: line.text.clone(),
+                comment,
+            });
+        }
+    }
+
     pub fn new(cx: &mut Context<Self>) -> Self {
         let commit_message = cx.new(|cx| TextInput::new("Commit message", cx));
         cx.observe(&commit_message, |_, _, cx| cx.notify()).detach();
@@ -259,6 +380,8 @@ impl DiffPanel {
             git_result: None,
             _git_task: Task::ready(()),
             actions_open: false,
+            review_at: None,
+            review_input: cx.new(|cx| TextInput::single_line("Comment on this line…", cx)),
             refreshing: false,
             expanded: HashSet::new(),
             _task: Task::ready(()),
@@ -472,11 +595,18 @@ impl DiffPanel {
             .map(|line| line.text.replace('\t', "    "))
             .collect();
         let highlights = line_highlights(&file.path, shown, &texts, &colors.syntax);
+        let numbers = line_numbers(shown);
+        let reviewing = self
+            .review_at
+            .as_ref()
+            .filter(|(path, _)| *path == file.path)
+            .map(|(_, index)| *index);
         let lines = shown
             .iter()
             .zip(texts)
             .zip(highlights)
-            .map(|((line, text), spans)| {
+            .enumerate()
+            .map(|(index, ((line, text), spans))| {
                 let (sign, background, text_color) = match line.kind {
                     LineKind::Hunk => (
                         "",
@@ -487,16 +617,47 @@ impl DiffPanel {
                     LineKind::Added => ("+", Some(colors.success.opacity(0.14)), colors.text),
                     LineKind::Removed => ("−", Some(colors.error.opacity(0.14)), colors.text),
                 };
-                h_flex()
+                let path = file.path.clone();
+                let add_comment = numbers[index].is_some().then(|| {
+                    div()
+                        .id(("diff-comment", index))
+                        .absolute()
+                        .top(px(1.))
+                        .left(px(1.))
+                        .size(px(15.))
+                        .rounded(px(4.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .bg(colors.text_accent)
+                        .text_color(colors.editor_background)
+                        .opacity(0.)
+                        .group_hover("diff-line", |style| style.opacity(1.))
+                        .tooltip(Tooltip::text("Comment on this line"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.start_review(path.clone(), index, window, cx)
+                        }))
+                        .child(
+                            gpui::svg()
+                                .path(IconName::Plus.path())
+                                .size(px(11.))
+                                .text_color(colors.editor_background),
+                        )
+                });
+                let row = h_flex()
+                    .group("diff-line")
                     .items_start()
                     .when_some(background, |this, background| this.bg(background))
                     .child(
                         div()
+                            .relative()
                             .flex_none()
                             .w(px(16.))
                             .text_center()
                             .text_color(colors.text_placeholder)
-                            .child(sign),
+                            .child(sign)
+                            .children(add_comment),
                     )
                     .child(
                         div()
@@ -518,7 +679,41 @@ impl DiffPanel {
                                     },
                                 ))
                             }),
-                    )
+                    );
+                let input = (reviewing == Some(index)).then(|| {
+                    h_flex()
+                        .key_context("DiffReview")
+                        .m(px(4.))
+                        .h(px(30.))
+                        .px(px(8.))
+                        .gap(px(8.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(colors.text_accent.opacity(0.6))
+                        .bg(colors.elevated_surface_background)
+                        .on_action(cx.listener(|this, _: &crate::chat::Submit, _, cx| {
+                            this.submit_review(cx)
+                        }))
+                        .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                            if event.keystroke.key == "escape" {
+                                this.review_at = None;
+                                cx.notify();
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(self.review_input.clone()),
+                        )
+                        .child(
+                            Label::new("Enter to add")
+                                .size(LabelSize::XSmall)
+                                .color(Color::Placeholder),
+                        )
+                });
+                v_flex().child(row).children(input)
             });
         v_flex()
             .mx(px(4.))
@@ -1397,4 +1592,41 @@ Binary files a/logo.png and b/logo.png differ
         assert!(names.contains(&current), "{current:?} is not listed");
         std::fs::remove_dir_all(&directory).unwrap();
     }
+    #[test]
+    fn numbers_lines_from_hunks_and_formats_review() {
+        let line = |kind, text: &str| DiffLine {
+            kind,
+            text: text.into(),
+        };
+        let lines = [
+            line(LineKind::Hunk, "@@ -10,3 +20,3 @@ fn main() {"),
+            line(LineKind::Context, "a"),
+            line(LineKind::Removed, "b"),
+            line(LineKind::Added, "c"),
+            line(LineKind::Context, "d"),
+        ];
+        assert_eq!(
+            line_numbers(&lines),
+            [None, Some(20), Some(11), Some(21), Some(22)]
+        );
+        // Untracked files have no hunk header.
+        assert_eq!(
+            line_numbers(&[line(LineKind::Added, "x"), line(LineKind::Added, "y")]),
+            [Some(1), Some(2)]
+        );
+
+        let comment = ReviewComment {
+            path: "src/a.rs".into(),
+            line: 11,
+            removed: true,
+            quote: "let b = 1;  ".into(),
+            comment: " Why remove this? ".into(),
+        };
+        assert_eq!(with_review(&[], "hi"), "hi");
+        assert_eq!(
+            with_review(&[comment], "Fix it"),
+            "Review comments on the diff:\n\nsrc/a.rs:11 (removed)\n> let b = 1;\nWhy remove this?\n\nFix it"
+        );
+    }
+
 }

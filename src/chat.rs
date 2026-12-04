@@ -480,6 +480,8 @@ pub struct ChatView {
     /// Project files for `@` mentions; `None` until first loaded.
     /// Messages waiting for the running turn to end.
     queued: Vec<String>,
+    /// Comments on diff lines, sent with the next message.
+    review_comments: Vec<crate::diff::ReviewComment>,
     mention_files: Option<std::sync::Arc<Vec<String>>>,
     mention_open: bool,
     mention_highlight: usize,
@@ -635,6 +637,7 @@ impl ChatView {
             dialog: None,
             history: None,
             queued: Vec::new(),
+            review_comments: Vec::new(),
             mention_files: None,
             mention_open: false,
             mention_highlight: 0,
@@ -655,6 +658,11 @@ impl ChatView {
         this.start_process(cx);
         this.refresh_branch(cx);
         this
+    }
+
+    pub fn add_review_comment(&mut self, comment: crate::diff::ReviewComment, cx: &mut Context<Self>) {
+        self.review_comments.push(comment);
+        cx.notify();
     }
 
     pub fn composer_text(&self, cx: &App) -> SharedString {
@@ -1091,13 +1099,15 @@ impl ChatView {
         // Chips for pasted files and images become their paths here.
         let text = self.composer.read(cx).submit_text();
         let message = text.trim();
-        if message.is_empty() || !matches!(self.connection, Connection::Ready(_)) {
+        if (message.is_empty() && self.review_comments.is_empty())
+            || !matches!(self.connection, Connection::Ready(_))
+        {
             return;
         }
         if self.compacting || self.navigating.is_some() {
             return;
         }
-        if let Some((name, arguments)) = slash::parse(message) {
+        if let Some((name, arguments)) = slash::parse(message).filter(|_| self.review_comments.is_empty()) {
             let (name, arguments) = (name.to_string(), arguments.to_string());
             if self.run_builtin(&name, &arguments, window, cx) {
                 self.composer.update(cx, |composer, cx| composer.clear(cx));
@@ -1106,13 +1116,16 @@ impl ChatView {
             }
         }
 
+        let message = crate::diff::with_review(&self.review_comments, message);
         if self.is_running() && !steer {
-            self.queued.push(message.to_string());
+            self.queued.push(message);
+            self.review_comments.clear();
             self.composer.update(cx, |composer, cx| composer.clear(cx));
             cx.notify();
             return;
         }
-        if self.send_prompt(message, steer, cx) {
+        if self.send_prompt(&message, steer, cx) {
+            self.review_comments.clear();
             self.composer.update(cx, |composer, cx| composer.clear(cx));
         }
         cx.notify();
@@ -3402,6 +3415,47 @@ impl ChatView {
     }
 
     /// Messages waiting for the run to end, above the composer.
+    /// Diff comments waiting for the next message, as removable chips.
+    fn render_review_comments(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.review_comments.is_empty() {
+            return None;
+        }
+        let colors = cx.theme().colors.clone();
+        let chips = self.review_comments.iter().enumerate().map(|(index, comment)| {
+            let file = comment.path.rsplit('/').next().unwrap_or(&comment.path);
+            let text = format!("{file}:{} · {}", comment.line, comment.comment);
+            h_flex()
+                .h(px(26.))
+                .max_w(px(300.))
+                .pl(px(8.))
+                .pr(px(2.))
+                .gap(px(6.))
+                .rounded(px(6.))
+                .bg(colors.elevated_surface_background)
+                .child(
+                    Icon::new(IconName::Message)
+                        .size(IconSize::XSmall)
+                        .color(Color::Accent),
+                )
+                .child(div().min_w(px(0.)).child(
+                    Label::new(text).size(LabelSize::Small).truncate(),
+                ))
+                .child(
+                    IconButton::new(("review-comment-remove", index), IconName::Close)
+                        .size(ButtonSize::Compact)
+                        .icon_size(IconSize::XSmall)
+                        .tooltip(Tooltip::text("Remove"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if index < this.review_comments.len() {
+                                this.review_comments.remove(index);
+                                cx.notify();
+                            }
+                        })),
+                )
+        });
+        Some(h_flex().flex_wrap().gap(px(4.)).children(chips).into_any_element())
+    }
+
     fn render_queue(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.queued.is_empty() {
             return None;
@@ -3609,6 +3663,7 @@ impl ChatView {
                     .gap(px(6.))
                     .child(activity_line)
                     .children(self.render_queue(cx))
+                    .children(self.render_review_comments(cx))
                     .child(
                         v_flex()
                             .relative()
