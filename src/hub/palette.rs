@@ -508,7 +508,11 @@ impl HubView {
                     .gap(px(8.))
                     .rounded(px(5.))
                     .cursor_pointer()
-                    .when(highlighted, |this| this.bg(colors.element_selected))
+                    .when(highlighted, |this| {
+                        this.bg(colors.ghost_element_selected)
+                            .border_l_2()
+                            .border_color(colors.text_accent)
+                    })
                     .when(!highlighted, |this| {
                         this.hover(|style| style.bg(colors.element_hover))
                     })
@@ -582,12 +586,6 @@ impl HubView {
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| this.leave_palette(cx)))
                         .on_action(cx.listener(|this, _: &crate::chat::Submit, window, cx| {
                             this.run_selected_palette_row(window, cx)
-                        }))
-                        .capture_action(cx.listener(|this, _: &crate::text_input::Up, _, cx| {
-                            this.move_palette_selection(-1, cx)
-                        }))
-                        .capture_action(cx.listener(|this, _: &crate::text_input::Down, _, cx| {
-                            this.move_palette_selection(1, cx)
                         }))
                         // The one-line field leaves the arrows to its parent, but a
                         // capture listener alone did not reach the palette: take
