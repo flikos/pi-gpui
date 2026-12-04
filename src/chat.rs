@@ -1,5 +1,6 @@
 //! One pi session: transcript, composer and its own `pi --mode rpc` process.
 
+mod agent;
 mod checkpoints;
 mod dialog;
 mod find;
@@ -353,6 +354,10 @@ enum Row {
         log: ToolLog,
         /// Other pi sessions this call points to (see `session_links`).
         links: Vec<LinkSpec>,
+        /// The result's `details`, for the tools the agent draws as cards.
+        details: Value,
+        /// The plan card's "Keep planning": the row is a plain tool line again.
+        dismissed: bool,
     },
     Notice {
         tone: Tone,
@@ -776,11 +781,16 @@ impl ChatView {
             .rows
             .iter()
             .filter_map(|row| match row {
-                Row::Tool { links, .. } => Some(links),
+                Row::Tool { links, details, .. } => Some(
+                    links
+                        .iter()
+                        .map(|link| link.file.clone())
+                        .chain(agent::session_files(details))
+                        .collect::<Vec<_>>(),
+                ),
                 _ => None,
             })
             .flatten()
-            .map(|link| link.file.clone())
             .filter(|file| !self.link_states.contains_key(file))
             .collect();
         for file in new {
@@ -1321,6 +1331,8 @@ impl ChatView {
                         &record["args"],
                         &Value::Null,
                     ),
+                    details: Value::Null,
+                    dismissed: false,
                 });
                 if let Some(call_id) = record["toolCallId"].as_str() {
                     self.tool_rows
@@ -1355,6 +1367,7 @@ impl ChatView {
                         images,
                         log,
                         links,
+                        details,
                         ..
                     }) = self.rows.get_mut(index)
                 {
@@ -1364,6 +1377,10 @@ impl ChatView {
                         if !links.contains(&link) {
                             links.push(link);
                         }
+                    }
+                    // Partial results carry the runs of a subagent card too.
+                    if !result["details"].is_null() {
+                        *details = result["details"].clone();
                     }
                     let text = content_text(result);
                     // Live output shows its newest lines; a finished bash
@@ -2687,6 +2704,15 @@ impl ChatView {
         let default_open = details_expanded(cx);
         let key = |part: &str| SharedString::from(format!("{index}:{part}"));
 
+        // The agent's own tools are drawn as cards instead of a tool line.
+        let card_tool =
+            matches!(row, Row::Tool { name, .. } if name == "propose_plan" || name == "subagent");
+        let agent_card = if card_tool {
+            self.render_agent_card(index, window, cx)
+        } else {
+            None
+        };
+
         let content = match row {
             Row::User {
                 text,
@@ -2798,6 +2824,7 @@ impl ChatView {
                 view,
                 log,
                 links,
+                ..
             } => {
                 let session_links = self.render_session_links(index, links, cx);
                 let plugin_view = view
@@ -3057,6 +3084,7 @@ impl ChatView {
                     .into_any_element()
             }
         };
+        let content = agent_card.unwrap_or(content);
 
         let forkable = !matches!(
             row,
@@ -3701,6 +3729,7 @@ impl ChatView {
                     .gap(px(6.))
                     .child(activity_line)
                     .children(self.render_queue(cx))
+                    .children(self.render_subagents_pill(cx))
                     .children(self.render_review_comments(cx))
                     .child(
                         v_flex()
@@ -4063,6 +4092,8 @@ fn history_rows(messages: &[Value], link_rules: &[SessionLinkRule]) -> Vec<Row> 
                         expanded: None,
                         view: None,
                         log: ToolLog::default(),
+                        details: Value::Null,
+                        dismissed: false,
                     });
                     if let Some(id) = block["id"].as_str() {
                         tool_rows.insert(id.to_string(), rows.len() - 1);
@@ -4081,6 +4112,7 @@ fn history_rows(messages: &[Value], link_rules: &[SessionLinkRule]) -> Vec<Row> 
                         images,
                         log,
                         links,
+                        details,
                         ..
                     }) = rows.get_mut(index)
                 {
@@ -4091,6 +4123,7 @@ fn history_rows(messages: &[Value], link_rules: &[SessionLinkRule]) -> Vec<Row> 
                             links.push(link);
                         }
                     }
+                    *details = message["details"].clone();
                     let text = content_text(message);
                     *output = if is_shell(name) {
                         tail_lines(&text)
@@ -4129,6 +4162,8 @@ fn history_rows(messages: &[Value], link_rules: &[SessionLinkRule]) -> Vec<Row> 
                         ..ToolLog::default()
                     },
                     links: Vec::new(),
+                    details: Value::Null,
+                    dismissed: false,
                 })
             }
             "compactionSummary" => rows.push(Row::Summary {
@@ -4527,6 +4562,23 @@ mod tests {
             }
         ));
         assert!(matches!(&rows[4], Row::Assistant { text, .. } if text == "done"));
+    }
+
+    #[test]
+    fn history_keeps_the_details_agent_cards_read() {
+        let messages = vec![
+            json!({ "role": "assistant", "content": [
+                { "type": "toolCall", "id": "p", "name": "propose_plan", "arguments": {} }
+            ]}),
+            json!({ "role": "toolResult", "toolCallId": "p", "isError": false,
+                    "content": [{ "type": "text", "text": "Plan ready" }],
+                    "details": { "plan": { "title": "Ship it", "markdown": "1. Do it" } } }),
+        ];
+        let rows = history_rows(&messages, &[]);
+        let Row::Tool { details, .. } = &rows[0] else {
+            panic!("expected a tool row")
+        };
+        assert_eq!(agent::plan_of(details).unwrap().title, "Ship it");
     }
 
     #[test]
