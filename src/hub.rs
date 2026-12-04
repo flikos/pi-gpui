@@ -387,8 +387,15 @@ pub struct HubView {
     title_bar_drag_pending: bool,
     /// Hidden from the sidebar by the user (app state, pi's files untouched).
     hidden_sessions: HashSet<PathBuf>,
+    /// Pinned session files: listed above their project's other sessions.
+    pinned_sessions: HashSet<PathBuf>,
     /// Workspaces whose hidden sessions are shown for now.
     show_hidden: HashSet<PathBuf>,
+    /// Chats pi waits on a question in: their row shows an accent dot.
+    needs_input: HashSet<gpui::EntityId>,
+    /// Chats whose run finished while the user was in another chat: their row
+    /// shows a success dot until the chat is shown.
+    unread: HashSet<gpui::EntityId>,
     session_menu: Option<SessionMenu>,
     /// Whether the window has focus: notifications only when it does not.
     window_active: bool,
@@ -619,7 +626,10 @@ impl HubView {
             focus_active_chat: false,
             title_bar_drag_pending: false,
             hidden_sessions: HashSet::new(),
+            pinned_sessions: HashSet::new(),
             show_hidden: HashSet::new(),
+            needs_input: HashSet::new(),
+            unread: HashSet::new(),
             session_menu: None,
             window_active: window.is_window_active(),
             notified: HashMap::new(),
@@ -682,7 +692,12 @@ impl HubView {
         this.hidden_sessions = this
             .state_path
             .as_deref()
-            .map(load_hidden_sessions)
+            .map(|path| load_session_paths(path, "hiddenSessions"))
+            .unwrap_or_default();
+        this.pinned_sessions = this
+            .state_path
+            .as_deref()
+            .map(|path| load_session_paths(path, "pinnedSessions"))
             .unwrap_or_default();
         if let Some(path) = initial_workspace {
             this.add_workspace(path.clone(), cx);
@@ -1752,6 +1767,7 @@ impl HubView {
     fn activate(&mut self, view: Entity<ChatView>, cx: &mut Context<Self>) {
         self.settings_page = None;
         self.search_open = false;
+        self.unread.remove(&view.entity_id());
         self.active_chat = Some(view);
         self.focus_active_chat = true;
         self.notice = None;
@@ -1762,6 +1778,10 @@ impl HubView {
         match event {
             ChatEvent::Changed => {
                 self.report_session_state(&chat, cx);
+                // A dialog was answered: pi works again, so the accent dot goes.
+                if chat.read(cx).is_running() {
+                    self.needs_input.remove(&chat.entity_id());
+                }
                 // A prompt was sent: the Changes panel can now diff the last turn.
                 if self.active_chat.as_ref() == Some(&chat) {
                     self.refresh_diff(cx);
@@ -1787,12 +1807,19 @@ impl HubView {
                 }
             }
             ChatEvent::NeedsInput(question) => {
+                self.needs_input.insert(chat.entity_id());
+                cx.notify();
                 if !self.window_active {
                     let title = format!("pi needs you · {}", chat.read(cx).title());
                     crate::platform::notify(&title, question);
                 }
             }
             ChatEvent::Finished => {
+                self.needs_input.remove(&chat.entity_id());
+                if self.active_chat.as_ref() != Some(&chat) {
+                    self.unread.insert(chat.entity_id());
+                    cx.notify();
+                }
                 // Once per run: pi can settle again (title update) before the
                 // next run starts.
                 let run = chat.read(cx).runs();
@@ -1805,6 +1832,7 @@ impl HubView {
             }
             ChatEvent::Settled => {
                 // The run is written to disk now; refresh titles and order.
+                self.needs_input.remove(&chat.entity_id());
                 let workspace = chat.read(cx).workspace().to_path_buf();
                 self.load_sessions(&workspace, cx);
                 // The agent may have changed files.
@@ -1859,6 +1887,7 @@ impl HubView {
             "docks": self.docks.to_json(),
             "terminalHeight": self.terminal_height,
             "hiddenSessions": self.hidden_sessions.iter().collect::<Vec<_>>(),
+            "pinnedSessions": self.pinned_sessions.iter().collect::<Vec<_>>(),
             "workspaces": self.workspaces.iter().map(|entry| json!({
                 "path": entry.path,
                 "expanded": entry.expanded,
@@ -2831,10 +2860,38 @@ impl HubView {
             let all = self.session_rows(entry, cx);
             let hidden_count = all.iter().filter(|row| row.hidden).count();
             let show_hidden = self.show_hidden.contains(&entry.path);
-            for row in all {
-                if row.hidden && !show_hidden {
-                    continue;
+            // Pinned sessions of this project, in a small group above its rows.
+            let (pinned, rest): (Vec<SessionRow>, Vec<SessionRow>) = all
+                .into_iter()
+                .filter(|row| show_hidden || !row.hidden)
+                .partition(|row| self.is_pinned(row));
+            let empty = pinned.is_empty() && rest.is_empty();
+            if !pinned.is_empty() {
+                rows.push(
+                    div()
+                        .id(("pinned-group", index))
+                        .h(px(24.))
+                        .pl(px(26.))
+                        .gap(px(4.))
+                        .flex()
+                        .items_center()
+                        .child(
+                            Icon::new(IconName::Pin)
+                                .size(IconSize::XSmall)
+                                .color(Color::Placeholder),
+                        )
+                        .child(
+                            Label::new("Pinned")
+                                .size(LabelSize::XSmall)
+                                .color(Color::Placeholder),
+                        )
+                        .into_any_element(),
+                );
+                for row in pinned {
+                    rows.push(self.render_session_row(row, cx));
                 }
+            }
+            for row in rest {
                 rows.push(self.render_session_row(row, cx));
             }
             if hidden_count > 0 {
@@ -2876,7 +2933,7 @@ impl HubView {
                         .into_any_element(),
                 );
             }
-            if rows.is_empty() {
+            if empty {
                 let placeholder = match entry.sessions_state {
                     SessionsState::Loaded => h_flex().child(
                         Label::new("No sessions yet")
@@ -2976,6 +3033,12 @@ impl HubView {
         rows
     }
 
+    fn is_pinned(&self, row: &SessionRow) -> bool {
+        row.file
+            .as_ref()
+            .is_some_and(|file| self.pinned_sessions.contains(file))
+    }
+
     /// ⌘1…⌘9: switches to the n-th open session tab.
     fn select_session(&mut self, action: &SelectSession, _: &mut Window, cx: &mut Context<Self>) {
         if let Some((_, view)) = self
@@ -3000,15 +3063,23 @@ impl HubView {
             self.opening_session.as_ref() == Some(file) || self.renaming_sessions.contains(file)
         });
 
-        let marker = if is_running || is_busy {
+        // One small mark per row, in the same 12px slot: pi working, pi waiting
+        // on an answer, a run that finished while the user was elsewhere.
+        let chat_id = row.open_chat.as_ref().map(|view| view.entity_id());
+        let marker = if is_busy {
             Spinner::new()
                 .size(IconSize::XSmall)
-                .color(if is_running {
-                    Color::Accent
-                } else {
-                    Color::Muted
-                })
+                .color(Color::Muted)
                 .into_any_element()
+        } else if chat_id.is_some_and(|id| self.needs_input.contains(&id)) {
+            Indicator::dot(Color::Accent).into_any_element()
+        } else if is_running {
+            Spinner::new()
+                .size(IconSize::XSmall)
+                .color(Color::Accent)
+                .into_any_element()
+        } else if chat_id.is_some_and(|id| self.unread.contains(&id)) {
+            Indicator::dot(Color::Success).into_any_element()
         } else if row.open_chat.is_some() {
             Indicator::dot(Color::Muted).into_any_element()
         } else {
@@ -3162,6 +3233,7 @@ impl HubView {
             .file
             .as_ref()
             .is_some_and(|file| self.hidden_sessions.contains(file));
+        let pinned = self.is_pinned(&row);
         let item =
             |id: &'static str, icon: IconName, label: &'static str, color: Color, enabled: bool| {
                 h_flex()
@@ -3194,6 +3266,22 @@ impl HubView {
             }
         }));
         let has_file = row.file.is_some();
+        let pin = item(
+            "menu-pin",
+            IconName::Pin,
+            if pinned { "Unpin" } else { "Pin" },
+            Color::Default,
+            has_file,
+        )
+        .on_click(cx.listener({
+            let file = row.file.clone();
+            move |this, _, _, cx| {
+                this.session_menu = None;
+                if let Some(file) = &file {
+                    this.toggle_pinned(file.clone(), cx);
+                }
+            }
+        }));
         let hide = item(
             "menu-hide",
             if hidden {
@@ -3263,6 +3351,7 @@ impl HubView {
                         cx.notify();
                     }))
                     .child(rename)
+                    .child(pin)
                     .child(hide)
                     .children(close)
                     .child(div().my(px(4.)).h(px(1.)).bg(colors.border_variant))
@@ -3356,6 +3445,15 @@ impl HubView {
     fn toggle_hidden(&mut self, file: PathBuf, cx: &mut Context<Self>) {
         if !self.hidden_sessions.remove(&file) {
             self.hidden_sessions.insert(file);
+        }
+        self.save(cx);
+        cx.notify();
+    }
+
+    /// Pinning keeps the session above its project's rows, also across restarts.
+    fn toggle_pinned(&mut self, file: PathBuf, cx: &mut Context<Self>) {
+        if !self.pinned_sessions.remove(&file) {
+            self.pinned_sessions.insert(file);
         }
         self.save(cx);
         cx.notify();
@@ -3570,6 +3668,7 @@ impl HubView {
         match platform::move_to_trash(&file) {
             Ok(()) => {
                 self.hidden_sessions.remove(&file);
+                self.pinned_sessions.remove(&file);
                 self.save(cx);
             }
             Err(error) => {
@@ -5755,12 +5854,12 @@ fn load_state(path: &Path) -> Vec<(PathBuf, bool)> {
         .collect()
 }
 
-fn load_hidden_sessions(path: &Path) -> HashSet<PathBuf> {
+fn load_session_paths(path: &Path, key: &str) -> HashSet<PathBuf> {
     fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .and_then(|state| {
-            state["hiddenSessions"].as_array().map(|paths| {
+            state[key].as_array().map(|paths| {
                 paths
                     .iter()
                     .filter_map(|path| path.as_str().map(PathBuf::from))
@@ -5789,3 +5888,28 @@ pub(crate) fn write_atomically(path: &Path, value: &Value) -> Result<(), String>
 }
 
 pub(crate) use crate::platform::open_in_editor;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An older `state.json` without `pinnedSessions` reads as nothing pinned.
+    #[test]
+    fn session_paths_tolerate_a_missing_key() {
+        let directory = std::env::temp_dir().join(format!("pi-gpui-hub-{}", std::process::id()));
+        fs::create_dir_all(&directory).expect("temp dir");
+        let path = directory.join("state.json");
+        fs::write(
+            &path,
+            r#"{"hiddenSessions":["/a.jsonl"],"pinnedSessions":["/b.jsonl"]}"#,
+        )
+        .expect("write");
+        assert_eq!(
+            load_session_paths(&path, "pinnedSessions"),
+            HashSet::from([PathBuf::from("/b.jsonl")])
+        );
+        fs::write(&path, r#"{"hiddenSessions":["/a.jsonl"]}"#).expect("write");
+        assert!(load_session_paths(&path, "pinnedSessions").is_empty());
+        fs::remove_dir_all(&directory).ok();
+    }
+}
