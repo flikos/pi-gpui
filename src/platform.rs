@@ -226,6 +226,63 @@ fn on_path(program: &str) -> bool {
     })
 }
 
+/// Editors "Open in" offers: (the `open_in` setting id, the name shown, the
+/// macOS app bundle, the program on PATH). Xcode is left out: it opens single
+/// files, not project folders.
+const EDITORS: &[(&str, &str, &str, &str)] = &[
+    ("cursor", "Cursor", "Cursor.app", "cursor"),
+    ("vscode", "VS Code", "Visual Studio Code.app", "code"),
+    ("zed", "Zed", "Zed.app", "zed"),
+    ("sublime", "Sublime Text", "Sublime Text.app", "subl"),
+    ("nova", "Nova", "Nova.app", "nova"),
+];
+
+/// The editors installed in `apps`, in the order of `EDITORS`.
+#[cfg(target_os = "macos")]
+fn editors_in(apps: &std::path::Path) -> Vec<(&'static str, &'static str)> {
+    EDITORS
+        .iter()
+        .filter(|editor| apps.join(editor.2).exists())
+        .map(|editor| (editor.0, editor.1))
+        .collect()
+}
+
+/// The editors installed on this machine, in the order of `EDITORS`.
+#[cfg(target_os = "macos")]
+pub fn installed_editors() -> Vec<(&'static str, &'static str)> {
+    // Casks and apps dragged into place both land here.
+    editors_in(std::path::Path::new("/Applications"))
+}
+
+/// The editors installed on this machine, in the order of `EDITORS`.
+#[cfg(not(target_os = "macos"))]
+pub fn installed_editors() -> Vec<(&'static str, &'static str)> {
+    EDITORS
+        .iter()
+        .filter(|editor| on_path(editor.3))
+        .map(|editor| (editor.0, editor.1))
+        .collect()
+}
+
+/// Opens `folder` in the editor `id` of `installed_editors`.
+pub fn open_folder_in_editor(id: &str, folder: &std::path::Path) -> Result<(), String> {
+    use std::process::Command;
+
+    let Some((_, name, bundle, program)) = EDITORS.iter().find(|editor| editor.0 == id) else {
+        return Err(format!("\"{id}\" is not an editor this app knows"));
+    };
+    let app = std::path::Path::new("/Applications").join(bundle);
+    let result = if cfg!(target_os = "macos") && app.exists() {
+        Command::new("open").arg("-a").arg(app).arg(folder).spawn()
+    } else {
+        // An editor only on PATH (macOS CLIs, Linux packages).
+        Command::new(program).arg(folder).spawn()
+    };
+    result
+        .map(drop)
+        .map_err(|error| format!("Could not open {name}: {error}"))
+}
+
 /// `file://` URI with the bytes that need it percent-encoded.
 fn file_uri(path: &std::path::Path) -> String {
     use std::os::unix::ffi::OsStrExt as _;
@@ -406,5 +463,23 @@ pub fn notify(title: &str, body: &str) {
     };
     if let Err(error) = result {
         eprintln!("pi-gpui: could not show a notification: {error}");
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::editors_in;
+
+    #[test]
+    fn finds_the_editors_installed_in_the_apps_folder() {
+        let apps = std::env::temp_dir().join(format!("pi-gpui-apps-{}", std::process::id()));
+        std::fs::create_dir_all(apps.join("Zed.app")).unwrap();
+        std::fs::create_dir_all(apps.join("Nova.app")).unwrap();
+        std::fs::create_dir_all(apps.join("Xcode.app")).unwrap();
+
+        let found = editors_in(&apps);
+        std::fs::remove_dir_all(&apps).ok();
+
+        assert_eq!(found, [("zed", "Zed"), ("nova", "Nova")]);
     }
 }

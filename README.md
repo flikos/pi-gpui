@@ -89,6 +89,7 @@ Plugins can draw live views inside tool calls, in any language. [This one](examp
 | `⌘⇧C` | Compact the context (also the button next to the context ring) |
 | `⌘⇧M` | Model and thinking level |
 | `⌘⇧E` | Expand or collapse step details |
+| `⌘E` | Open the project in the editor, the file manager or the terminal drawer you picked |
 | `↩` / `⇧↩` | Send / new line (sending while pi works steers it) |
 | `Esc` | Stop the run |
 | `/` | Command menu |
@@ -109,6 +110,7 @@ On Linux `⌘` is `Ctrl` and `⌥` is `Alt`, with one exception: compact is `Ctr
   "content_max_width": 820,       // widest the chat column gets, in pixels, or "full"
   "buffer_font_family": "JetBrains Mono NL",  // code; bundled with the app
   "buffer_font_size": 12,
+  "open_in": "",                  // ⌘E: "zed", "cursor", "vscode", "sublime", "nova", "files" or "terminal"; empty is the first editor found
 }
 ```
 

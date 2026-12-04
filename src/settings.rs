@@ -59,6 +59,11 @@ const DEFAULT_FILE: &str = r#"// Pi GPUI settings.
   // back to Menlo.
   "buffer_font_family": "JetBrains Mono NL",
   "buffer_font_size": 12,
+
+  // "Open in" (⌘E): an editor installed on this machine ("cursor", "vscode",
+  // "zed", "sublime", "nova"), "files" for the file manager, or "terminal"
+  // for the terminal drawer. Empty picks the first editor found.
+  "open_in": "",
 }
 "#;
 
@@ -73,6 +78,9 @@ pub struct Settings {
     pub content_max_width: Option<f32>,
     pub buffer_font_family: SharedString,
     pub buffer_font_size: f32,
+    /// What ⌘E opens the project in: an editor id, `files` or `terminal`;
+    /// empty is the first editor found.
+    pub open_in: String,
     /// Plugin settings: top-level `"<plugin id>.<key>"` values, checked
     /// against each plugin's declarations where they are used.
     pub plugin_values: serde_json::Map<String, Value>,
@@ -88,6 +96,7 @@ impl Default for Settings {
             content_max_width: Some(DEFAULT_CONTENT_WIDTH),
             buffer_font_family: DEFAULT_BUFFER_FONT.into(),
             buffer_font_size: 12.,
+            open_in: String::new(),
             plugin_values: serde_json::Map::new(),
         }
     }
@@ -141,6 +150,11 @@ impl Settings {
             },
             buffer_font_family: text("buffer_font_family", defaults.buffer_font_family),
             buffer_font_size: size("buffer_font_size", defaults.buffer_font_size),
+            open_in: value["open_in"]
+                .as_str()
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string(),
             plugin_values: value
                 .as_object()
                 .into_iter()

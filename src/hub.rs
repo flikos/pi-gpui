@@ -62,12 +62,14 @@ actions!(
         CloseBranchMenu,
         ToggleTerminal,
         NewTerminal,
-        AddTerminalSelection
+        AddTerminalSelection,
+        OpenInFavourite
     ]
 );
 
 mod login;
 mod drawer;
+mod open_in;
 mod search;
 
 use drawer::TerminalTabs;
@@ -136,6 +138,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(
             &crate::keys::binding("cmd-shift-r"),
             ReloadSessions,
+            Some(KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            &crate::keys::binding("cmd-e"),
+            OpenInFavourite,
             Some(KEY_CONTEXT),
         ),
         KeyBinding::new(
@@ -383,6 +390,8 @@ pub struct HubView {
     /// Linux has no menu bar: Settings, updates and Quit live in this menu,
     /// opened from the title bar. Holds where it opens.
     app_menu: Option<Point<Pixels>>,
+    /// The "Open in" menu of the title bar, where it opens.
+    open_in_menu: Option<Point<Pixels>>,
     renaming: Option<Renaming>,
     /// Sessions being renamed through a short-lived pi process.
     renaming_sessions: HashSet<PathBuf>,
@@ -595,6 +604,7 @@ impl HubView {
             window_active: window.is_window_active(),
             notified: HashMap::new(),
             app_menu: None,
+            open_in_menu: None,
             renaming: None,
             renaming_sessions: HashSet::new(),
             command_held: false,
@@ -1753,6 +1763,7 @@ impl HubView {
     fn close_menus(&mut self, cx: &mut Context<Self>) -> bool {
         let open = self.session_menu.take().is_some()
             | self.app_menu.take().is_some()
+            | self.open_in_menu.take().is_some()
             | self.panel_menu.take().is_some()
             | self.update_popover.take().is_some();
         if open {
@@ -5058,6 +5069,7 @@ impl HubView {
                     .pr(px(10.))
                     .gap(px(12.))
                     .children(self.render_dock_toggle(DockSide::Left, cx))
+                    .children(self.render_open_in_button(cx))
                     .child(div().flex_1().min_w(px(0.)).flex().child(breadcrumb))
                     .child(
                         h_flex()
@@ -5357,6 +5369,7 @@ impl Render for HubView {
             .on_action(cx.listener(Self::toggle_changes))
             .on_action(cx.listener(Self::reload_sessions))
             .on_action(cx.listener(Self::toggle_terminal))
+            .on_action(cx.listener(Self::open_in_favourite))
             // Esc in the composer stops the run; an open menu closes first.
             .capture_action(cx.listener(|this, _: &crate::chat::CancelRun, _, cx| {
                 if this.close_menus(cx) {
@@ -5466,6 +5479,10 @@ impl Render for HubView {
             .children(
                 self.app_menu
                     .map(|position| self.render_app_menu(position, cx)),
+            )
+            .children(
+                self.open_in_menu
+                    .map(|position| self.render_open_in_menu(position, cx)),
             );
         crate::window_frame::decorate(content, window, cx)
     }
