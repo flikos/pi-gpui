@@ -60,6 +60,86 @@ struct Visible {
     children: Vec<usize>,
 }
 
+/// Where to move for a transcript message, without opening the tree.
+///
+/// The transcript shows the active path, possibly only its end (history
+/// before a compaction is not in it), so the message is found by its
+/// position among the messages of its kind counted from the last one, and
+/// checked by its text; a message at another position with that text is the
+/// fallback.
+///
+/// For an answer the target is the last result of the tools that answer
+/// called: they ran and their effects stay on disk, so pi should continue
+/// knowing what they returned. `current` says the session is already there.
+pub(super) fn jump_target(
+    data: &Value,
+    kind: NodeKind,
+    from_end: usize,
+    text: &str,
+) -> Option<TreeLine> {
+    let (lines, _) = flatten(data);
+    let squeezed = |text: &str| -> String { text.split_whitespace().collect() };
+    let wanted = squeezed(text);
+    let candidates: Vec<&TreeLine> = lines
+        .iter()
+        .filter(|line| line.active && line.kind == kind)
+        .collect();
+    let same = |line: &&&TreeLine| squeezed(&line.text) == wanted;
+    let mut target = candidates
+        .len()
+        .checked_sub(from_end + 1)
+        .and_then(|index| candidates.get(index))
+        .filter(same)
+        .or_else(|| candidates.iter().rev().find(same))
+        .map(|line| (*line).clone())?;
+    if kind == NodeKind::Assistant {
+        target.id = after_tool_results(data, &target.id);
+        target.current = data["leafId"].as_str() == Some(target.id.as_str());
+    }
+    Some(target)
+}
+
+/// The last tool result that follows the entry `id` on the active path
+/// before the next message, or `id` itself when there is none.
+fn after_tool_results(data: &Value, id: &str) -> String {
+    let entries: HashMap<&str, &Value> = data["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| Some((entry["id"].as_str()?, entry)))
+        .collect();
+    // From the leaf back to `id`: what follows it, last entry first.
+    let mut following = Vec::new();
+    let mut cursor = data["leafId"].as_str();
+    while let Some(current) = cursor.filter(|current| *current != id) {
+        // Bounded in case of a parent cycle.
+        if following.len() > entries.len() {
+            break;
+        }
+        following.push(current);
+        cursor = entries
+            .get(current)
+            .and_then(|entry| entry["parentId"].as_str());
+    }
+    if cursor.is_none() {
+        return id.to_string();
+    }
+    let mut target = id;
+    for entry in following.iter().rev() {
+        let Some(value) = entries.get(entry) else {
+            break;
+        };
+        match (value["type"].as_str(), value["message"]["role"].as_str()) {
+            (Some("message"), Some("toolResult")) => target = entry,
+            // The next message or summary ends the answer's turn; other
+            // entries (labels, model changes) are bookkeeping in between.
+            (Some("message" | "compaction" | "branch_summary"), _) => break,
+            _ => {}
+        }
+    }
+    target.to_string()
+}
+
 /// Flattens a `get_entries` response. Returns the lines and the index of the
 /// current position.
 pub(super) fn flatten(data: &Value) -> (Vec<TreeLine>, Option<usize>) {
@@ -328,6 +408,57 @@ mod tests {
         assert_eq!(current, Some(5));
         assert!(lines[5].current && lines[4].active && !lines[2].active);
         assert_eq!(lines[2].label.as_deref(), Some("idea"));
+    }
+
+    #[test]
+    fn transcript_messages_are_found_on_the_active_path() {
+        let data = sample();
+        let find =
+            |kind, from_end, text| jump_target(&data, kind, from_end, text).map(|line| line.id);
+        // The active path is u1, a1, u3, a3: branch A is never a match.
+        assert_eq!(find(NodeKind::User, 0, "branch B").as_deref(), Some("u3"));
+        assert_eq!(find(NodeKind::User, 1, "first").as_deref(), Some("u1"));
+        assert_eq!(
+            find(NodeKind::Assistant, 1, "answer").as_deref(),
+            Some("a1")
+        );
+        assert_eq!(find(NodeKind::User, 0, "branch A"), None);
+        // Whitespace differs between a streamed answer and the stored one.
+        assert_eq!(
+            find(NodeKind::Assistant, 0, "answer\n\nB").as_deref(),
+            Some("a3")
+        );
+        // A wrong position (rows the tree does not have) falls back to the text.
+        assert_eq!(find(NodeKind::User, 5, "first").as_deref(), Some("u1"));
+    }
+
+    #[test]
+    fn a_jump_to_an_answer_keeps_the_results_of_its_tools() {
+        let result = |id: &str, parent: &str| json!({ "type": "message", "id": id, "parentId": parent, "message": { "role": "toolResult", "content": [] } });
+        // u1 → a1 (calls two tools) → r1 → r2 → model change → a2 → u2 → a3.
+        let data = json!({
+            "leafId": "a3",
+            "entries": [
+                message("u1", None, "user", "fix it"),
+                message("a1", Some("u1"), "assistant", "looking"),
+                result("r1", "a1"),
+                result("r2", "r1"),
+                { "type": "model_change", "id": "m1", "parentId": "r2" },
+                message("a2", Some("m1"), "assistant", "fixed"),
+                message("u2", Some("a2"), "user", "thanks"),
+                message("a3", Some("u2"), "assistant", "welcome"),
+            ],
+        });
+        let jump =
+            |from_end, text| jump_target(&data, NodeKind::Assistant, from_end, text).unwrap();
+        assert_eq!(jump(2, "looking").id, "r2");
+        assert_eq!(jump(1, "fixed").id, "a2");
+        assert!(!jump(1, "fixed").current);
+        // The last answer is where the session already is.
+        assert!(jump(0, "welcome").current);
+        // A user message is never moved past: the session goes to before it.
+        let user = jump_target(&data, NodeKind::User, 0, "thanks").unwrap();
+        assert_eq!((user.id.as_str(), user.current), ("u2", false));
     }
 
     #[test]

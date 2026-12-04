@@ -60,6 +60,7 @@ icons! {
     File => "file",
     Folder => "folder",
     Fork => "fork",
+    Rewind => "rewind",
     FolderOpen => "folder_open",
     GitPullRequest => "git_pull_request",
     Info => "info",

@@ -395,6 +395,16 @@ enum Forking {
     Switching { edit: bool },
 }
 
+/// A move to a transcript message (the row's "go back here" button), waiting
+/// for `get_entries` to find the message's entry.
+struct Jumping {
+    kind: tree::NodeKind,
+    /// Position among the transcript's messages of this kind, counted from
+    /// the last one.
+    from_end: usize,
+    text: String,
+}
+
 pub struct ChatView {
     /// How plugins name this open session (`sessions.*`).
     handle: String,
@@ -429,6 +439,7 @@ pub struct ChatView {
     /// `set_model` was sent and not answered yet.
     switching_model: bool,
     forking: Option<Forking>,
+    jumping: Option<Jumping>,
     /// The session switched to a fork; the sidebar should reload its list.
     forked: bool,
     /// Built-in commands plus pi's (`get_commands`).
@@ -635,6 +646,7 @@ impl ChatView {
             connection: Connection::Failed(String::new()),
             loading_history: false,
             forking: None,
+            jumping: None,
             forked: false,
             slash_commands: slash::builtin(),
             slash_highlight: 0,
@@ -1063,6 +1075,7 @@ impl ChatView {
         self.pending_prompt = false;
         self.switching_model = false;
         self.forking = None;
+        self.jumping = None;
         self.forked = false;
         self.compacting = false;
         self.navigating = None;
@@ -1561,6 +1574,9 @@ impl ChatView {
             if matches!(command, "get_fork_messages" | "fork" | "clone") {
                 self.forking = None;
             }
+            if command == "get_entries" {
+                self.jumping = None;
+            }
             if is_navigation {
                 self.navigating = None;
             }
@@ -1652,6 +1668,18 @@ impl ChatView {
                 self.slash_commands.extend(slash::from_pi(data));
             }
             "get_entries" => {
+                if let Some(jump) = self.jumping.take() {
+                    let previous_len = self.rows.len();
+                    match tree::jump_target(data, jump.kind, jump.from_end, &jump.text) {
+                        Some(line) => self.navigate_to(&line, false),
+                        None => self.push_notice(
+                            Tone::Error,
+                            "Could not go there: this message is not in pi's session tree."
+                                .to_string(),
+                        ),
+                    }
+                    self.sync_list(previous_len, Vec::new());
+                }
                 if let Some(view) = &mut self.tree {
                     let (lines, current) = tree::flatten(data);
                     view.selected = current.unwrap_or(lines.len().saturating_sub(1));
@@ -2174,11 +2202,18 @@ impl ChatView {
         let Some(line) = self.selected_tree_line() else {
             return;
         };
+        let previous_len = self.rows.len();
+        self.navigate_to(&line, summarize);
+        self.sync_list(previous_len, Vec::new());
+        self.close_tree(window, cx);
+    }
+
+    /// Sends the move to `line`; the caller syncs the list for the notices.
+    fn navigate_to(&mut self, line: &tree::TreeLine, summarize: bool) {
+        // Already there. A user message still moves: to before it.
         if line.current && line.kind != tree::NodeKind::User {
-            self.close_tree(window, cx);
             return;
         }
-        let previous_len = self.rows.len();
         if !self.can_fork() {
             self.push_notice(
                 Tone::Info,
@@ -2202,8 +2237,63 @@ impl ChatView {
                 Err(error) => self.push_notice(Tone::Error, error),
             }
         }
-        self.sync_list(previous_len, Vec::new());
-        self.close_tree(window, cx);
+    }
+
+    /// What the "go back here" button of `row` moves to: your messages and
+    /// pi's answers with text, the entries the tree shows. The last answer
+    /// is where the session already is.
+    fn jump_kind(&self, row: usize) -> Option<tree::NodeKind> {
+        match self.rows.get(row)? {
+            Row::User { .. } => Some(tree::NodeKind::User),
+            Row::Assistant { text, .. } if !text.trim().is_empty() => self.rows[row + 1..]
+                .iter()
+                .any(|later| {
+                    matches!(
+                        later,
+                        Row::User { .. } | Row::Assistant { .. } | Row::Tool { .. }
+                    )
+                })
+                .then_some(tree::NodeKind::Assistant),
+            _ => None,
+        }
+    }
+
+    /// Moves the session to the message in `row`, as picking it in the tree
+    /// does: a user message returns to the composer and the session
+    /// continues from before it; after an answer it continues from there.
+    /// The branch that is left stays in the tree.
+    fn jump_to_row(&mut self, row: usize, cx: &mut Context<Self>) {
+        let Some(kind) = self.jump_kind(row) else {
+            return;
+        };
+        if !self.can_fork() {
+            return;
+        }
+        let same_kind = |row: &Row| match (kind, row) {
+            (tree::NodeKind::User, Row::User { .. }) => true,
+            (tree::NodeKind::Assistant, Row::Assistant { text, .. }) => !text.trim().is_empty(),
+            _ => false,
+        };
+        let text = match &self.rows[row] {
+            Row::User { text, .. } => text.to_string(),
+            Row::Assistant { text, .. } => text.clone(),
+            _ => return,
+        };
+        self.jumping = Some(Jumping {
+            kind,
+            from_end: self.rows[row + 1..]
+                .iter()
+                .filter(|row| same_kind(row))
+                .count(),
+            text,
+        });
+        if let Err(error) = self.send(json!({ "type": "get_entries" })) {
+            self.jumping = None;
+            let previous_len = self.rows.len();
+            self.push_notice(Tone::Error, error);
+            self.sync_list(previous_len, Vec::new());
+        }
+        cx.notify();
     }
 
     /// Forks a new session from the selected user message.
@@ -2230,6 +2320,7 @@ impl ChatView {
             && !self.is_running()
             && !self.loading_history
             && self.forking.is_none()
+            && self.jumping.is_none()
             && !self.compacting
             && self.navigating.is_none()
     }
@@ -2648,7 +2739,7 @@ impl ChatView {
         if self.forking.is_some() {
             return Some("Forking…".to_string());
         }
-        if self.navigating.is_some() {
+        if self.navigating.is_some() || self.jumping.is_some() {
             return Some("Moving in the session tree…".to_string());
         }
         if self.compacting {
@@ -3177,6 +3268,8 @@ impl ChatView {
         } else {
             "Fork after this turn"
         };
+        // Only where a fork is possible: both need pi idle.
+        let jump = self.jump_kind(index).filter(|_| forkable);
         div()
             .id(("row", index))
             .group(ROW_GROUP)
@@ -3250,6 +3343,23 @@ impl ChatView {
                                             .tooltip(Tooltip::text(fork_tooltip))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.fork_from_row(index, cx)
+                                            })),
+                                    )
+                                })
+                                .when_some(jump, |this, kind| {
+                                    this.child(
+                                        IconButton::new(("jump", index), IconName::Rewind)
+                                            .size(ButtonSize::Compact)
+                                            .icon_size(IconSize::XSmall)
+                                            .tooltip(Tooltip::text(
+                                                if kind == tree::NodeKind::User {
+                                                    "Go back and edit this message"
+                                                } else {
+                                                    "Go back to this answer"
+                                                },
+                                            ))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.jump_to_row(index, cx)
                                             })),
                                     )
                                 }),
