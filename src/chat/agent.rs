@@ -847,6 +847,30 @@ mod tests {
     }
 
     #[test]
+    fn live_status_file_drives_the_card() {
+        let status = json!({ "state": "running", "steps": [
+            { "agent": "worker", "description": "port the palette", "status": "running",
+              "startedAt": 10, "tokens": { "total": 4200 }, "currentTool": "bash",
+              "sessionFile": "/tmp/run.jsonl" }
+        ]});
+        let runs = live_runs(&status);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].name, "worker");
+        assert_eq!(runs[0].brief, "port the palette");
+        assert_eq!(runs[0].status, "running");
+        assert_eq!(runs[0].tokens, 4200);
+        assert_eq!(runs[0].last_tool, "bash");
+
+        // Finished: the card stops spinning and shows the outcome.
+        let done = json!({ "state": "complete", "steps": [
+            { "agent": "worker", "status": "complete", "startedAt": 10, "endedAt": 25 }
+        ]});
+        assert_eq!(live_runs(&done)[0].status, "done");
+        assert_eq!(live_runs(&done)[0].ended_at, Some(25));
+        assert!(live_runs(&json!({ "state": "running" })).is_empty());
+    }
+
+    #[test]
     fn external_pi_subagents_runs_and_launches() {
         // Completion: pi-subagents sends one record per run.
         let done = json!({ "mode": "single", "runs": [
