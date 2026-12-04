@@ -493,6 +493,11 @@ pub struct ChatView {
     queued: Vec<String>,
     /// Comments on diff lines, sent with the next message.
     review_comments: Vec<crate::diff::ReviewComment>,
+    /// When this chat's pi may act on its own. Starts from the setting, and
+    /// lives in its own file so the extension can follow a change without a
+    /// restart (it reads the file on every tool call).
+    permission_mode: String,
+    permission_file: PathBuf,
     /// The agent's task list, as the extension last published it.
     tasks: Vec<controls::Task>,
     /// The `/goal` text, empty when there is none.
@@ -544,6 +549,9 @@ impl ChatView {
         plugins: Entity<PluginRegistry>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let permission_mode = crate::settings::Settings::get(cx).permission_mode.clone();
+        let permission_file = permission_file_path();
+        write_permission(&permission_file, &permission_mode);
         let composer = cx.new(|cx| TextInput::new(COMPOSER_PLACEHOLDER, cx).with_attachments());
         // The send button's state depends on the composer text.
         let composer_subscription = cx.observe(&composer, |this, composer, cx| {
@@ -665,6 +673,8 @@ impl ChatView {
             history: None,
             queued: Vec::new(),
             review_comments: Vec::new(),
+            permission_mode,
+            permission_file,
             tasks: Vec::new(),
             goal: String::new(),
             tasks_open: false,
@@ -1059,6 +1069,8 @@ impl ChatView {
             &self.workspace,
             self.session_file.as_deref(),
             &extensions,
+            &self.permission_mode,
+            Some(&self.permission_file),
         );
         match spawned {
             Ok((process, receiver)) => {
@@ -4046,6 +4058,26 @@ async fn pump_events(
         {
             return;
         }
+    }
+}
+
+/// A per-chat file the agent extension reads its permission mode from.
+fn permission_file_path() -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = format!("{}-{n}.txt", std::process::id());
+    crate::sessions::app_data_directory()
+        .unwrap_or_default()
+        .join("permissions")
+        .join(name)
+}
+
+fn write_permission(path: &Path, mode: &str) {
+    if let Some(directory) = path.parent() {
+        std::fs::create_dir_all(directory).ok();
+    }
+    if let Err(error) = std::fs::write(path, mode) {
+        eprintln!("pi-gpui: could not write the permission mode: {error}");
     }
 }
 

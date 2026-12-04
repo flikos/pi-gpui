@@ -111,24 +111,32 @@ impl ChatView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let current = Settings::get(cx).permission_mode.clone();
+        let current = self.permission_mode.clone();
         let values: Vec<&str> = available_modes(cx).iter().map(|(value, ..)| *value).collect();
-        let next = next_mode(&current, &values);
-        self.set_permission_mode(next, cx);
+        let next = next_mode(&current, &values).to_string();
+        self.set_permission_mode(&next, cx);
     }
 
+    /// This chat only: another chat keeps its own mode, and the setting stays
+    /// the default for chats opened later.
     fn set_permission_mode(&mut self, mode: &str, cx: &mut Context<Self>) {
-        let current = Settings::get(cx).permission_mode.clone();
+        let current = self.permission_mode.clone();
         if mode == "plan" && current != "plan" {
             self.mode_before_plan = current;
         }
-        settings::set(cx, "permission_mode", json!(mode));
+        if self.permission_mode == mode {
+            return;
+        }
+        self.permission_mode = mode.to_string();
+        // The extension reads this file on every tool call: the running pi
+        // picks the change up without a restart, and other chats keep theirs.
+        super::write_permission(&self.permission_file, mode);
         cx.notify();
     }
 
     /// Plan mode on, or back to the mode it was turned on from.
     pub(super) fn set_plan_mode(&mut self, on: bool, cx: &mut Context<Self>) {
-        if on != (Settings::get(cx).permission_mode == "plan") {
+        if on != (self.permission_mode == "plan") {
             let mode = if on {
                 "plan".to_string()
             } else {
@@ -184,7 +192,7 @@ impl ChatView {
     /// When pi may act on its own; its menu lists the modes, Shift+Tab cycles.
     pub(super) fn render_permission_chip(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors.clone();
-        let current = Settings::get(cx).permission_mode.clone();
+        let current = self.permission_mode.clone();
         let (_, label, _, icon) = MODES
             .iter()
             .find(|(value, ..)| *value == current)
@@ -450,7 +458,7 @@ impl ChatView {
         if settings.pi_experience == "classic" {
             return None;
         }
-        let plan = settings.permission_mode == "plan";
+        let plan = self.permission_mode == "plan";
         let colors = cx.theme().colors.clone();
         let segments = [
             (

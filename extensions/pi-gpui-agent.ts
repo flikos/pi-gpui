@@ -113,8 +113,20 @@ function experience(): Experience {
 }
 
 function permissionMode(): PermissionMode {
-	const value = settings().permission_mode;
-	return ["auto", "edits", "ask", "plan"].includes(value) ? value : "full";
+	// Each chat has its own file, rewritten when the user changes the mode, so
+	// a switch reaches the running pi without a restart. The environment holds
+	// the mode the chat started with; settings.json is the default for new
+	// chats and the fallback when pi is started by hand.
+	const file = process.env.PI_GPUI_PERMISSION_FILE;
+	let value = "";
+	try {
+		if (file) value = readFileSync(file, "utf8").trim();
+	} catch {
+		// Missing file: fall through to the environment.
+	}
+	if (!value) value = process.env.PI_GPUI_PERMISSION ?? "";
+	if (!value) value = settings().permission_mode;
+	return ["auto", "edits", "ask", "plan"].includes(value) ? (value as PermissionMode) : "full";
 }
 
 /** Shell commands that only look: allowed in plan mode, and without asking in auto mode. */

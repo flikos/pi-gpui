@@ -463,6 +463,8 @@ pub fn spawn_pi(
     workspace: &Path,
     session: Option<&Path>,
     extensions: &[PathBuf],
+    permission_mode: &str,
+    permission_file: Option<&Path>,
 ) -> std::io::Result<(JsonlProcess, mpsc::Receiver<JsonlMessage>)> {
     let mut command = Command::new(&installation.executable);
     command.args(["--mode", "rpc"]);
@@ -482,6 +484,12 @@ pub fn spawn_pi(
     }
     command
         .current_dir(workspace)
+        // This chat's permission mode; the extension prefers it over settings.json.
+        .env("PI_GPUI_PERMISSION", permission_mode)
+        .env(
+            "PI_GPUI_PERMISSION_FILE",
+            permission_file.unwrap_or(Path::new("")),
+        )
         .env("PATH", path_with_executable_dir(&installation.executable))
         // The agent extension reads the modes from here, and may edit it.
         .env("PI_GPUI_SETTINGS", crate::settings::path());
@@ -544,7 +552,7 @@ pub async fn rename_session(
     name: String,
 ) -> Result<(), String> {
     use futures::StreamExt as _;
-    let (process, mut receiver) = spawn_pi(&installation, &workspace, Some(&session), &[])
+    let (process, mut receiver) = spawn_pi(&installation, &workspace, Some(&session), &[], "full", None)
         .map_err(|error| error.to_string())?;
     process
         .send(serde_json::json!({ "id": "rename", "type": "set_session_name", "name": name }))?;

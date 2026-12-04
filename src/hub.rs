@@ -4082,6 +4082,20 @@ impl HubView {
             cx,
         );
         // A width typed into the file that is none of these selects nothing.
+        let permission_control = segmented(
+            "permission_mode",
+            [
+                ("ask", "Ask"),
+                ("edits", "Edits"),
+                ("auto", "Auto"),
+                ("plan", "Plan"),
+                ("full", "Full"),
+            ]
+            .into_iter()
+            .map(|(value, label)| (json!(value), label, current.permission_mode == value))
+            .collect(),
+            cx,
+        );
         let width_control = segmented(
             "content_max_width",
             vec![
@@ -4401,6 +4415,12 @@ impl HubView {
                         custom_control,
                     ))
                     .children(theme_banner)
+                    .child(row(
+                        "Permissions for new chats".into(),
+                        "What pi may do on its own in a chat you open from now on. Each chat keeps its own mode; the chip in the composer changes that one."
+                            .into(),
+                        permission_control,
+                    ))
                     .child(row(
                         "Chat width".into(),
                         match current.content_max_width {
