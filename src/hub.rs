@@ -1705,6 +1705,20 @@ impl HubView {
         }
     }
 
+    /// Esc: closes every open menu and popover that has no key context of its
+    /// own, then focuses the composer. True when one was open.
+    fn close_menus(&mut self, cx: &mut Context<Self>) -> bool {
+        let open = self.session_menu.take().is_some()
+            | self.app_menu.take().is_some()
+            | self.panel_menu.take().is_some()
+            | self.update_popover.take().is_some();
+        if open {
+            self.focus_active_chat = true;
+            cx.notify();
+        }
+        open
+    }
+
     fn save(&mut self, cx: &mut Context<Self>) {
         self.publish_projects(cx);
         let Some(state_path) = self.state_path.clone() else {
@@ -4187,9 +4201,9 @@ impl HubView {
                         theme_control,
                     ))
                     .child(row(
-                        "Your themes".into(),
+                        "More themes".into(),
                         format!(
-                            "JSON files in {themes_label}. Six colors are enough; Zed themes work too. Edits apply on save."
+                            "Themes that ship with the app, plus JSON files in {themes_label}. Six colors are enough; Zed themes work too. Edits apply on save."
                         )
                         .into(),
                         custom_control,
@@ -5300,6 +5314,12 @@ impl Render for HubView {
             .on_action(cx.listener(Self::toggle_changes))
             .on_action(cx.listener(Self::reload_sessions))
             .on_action(cx.listener(Self::toggle_terminal))
+            // Esc in the composer stops the run; an open menu closes first.
+            .capture_action(cx.listener(|this, _: &crate::chat::CancelRun, _, cx| {
+                if this.close_menus(cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 if this.resizing_terminal {
                     if event.pressed_button != Some(MouseButton::Left) {
