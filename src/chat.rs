@@ -2743,7 +2743,7 @@ impl ChatView {
 
         // The agent's own tools are drawn as cards instead of a tool line.
         let card_tool =
-            matches!(row, Row::Tool { name, .. } if name == "propose_plan" || name == "subagent");
+            matches!(row, Row::Tool { name, .. } if name == "propose_plan" || name == "pi_gpui_subagent" || name == "subagent");
         let agent_card = if card_tool {
             self.render_agent_card(index, window, cx)
         } else {

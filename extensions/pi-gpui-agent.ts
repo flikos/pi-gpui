@@ -9,7 +9,9 @@
  *     classic   pi exactly as it ships, nothing added
  *     everyday  + plan mode (/plan) that ends in a plan card (propose_plan),
  *               a goal (/goal) and a pinned task list (todo_write)
- *     agentic   + subagents (the subagent tool) on top of everyday
+ *     agentic   + subagents (the pi_gpui_subagent tool: its runs are drawn as
+ *               live cards; the name differs from pi-subagents' "subagent" so
+ *               both extensions can load in one pi)
  * - "autopilot": true   agentic with a goal set keeps going, up to
  *     MAX_AUTOPILOT_TURNS extra turns, until it calls goal_done
  * - "permission_mode": "full" | "auto" | "edits" | "ask" | "plan"
@@ -32,6 +34,12 @@ const GOAL_KEY = "pi-gpui:goal";
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls", "todo_write", "goal_done", "propose_plan"]);
 const EDIT_TOOLS = new Set(["write", "edit"]);
 const MAX_SUBAGENTS = 4;
+/**
+ * Our own tool name: pi refuses to start when two extensions register one name,
+ * and the popular pi-subagents extension already owns "subagent". The app draws
+ * live cards from this tool's `details`, so it keeps a name of its own.
+ */
+const SUBAGENT_TOOL = "pi_gpui_subagent";
 // shortcut: a fixed cap stops a model that never calls goal_done; make it a setting if people ask.
 const MAX_AUTOPILOT_TURNS = 6;
 
@@ -369,12 +377,12 @@ export default function (pi: any) {
 	});
 
 	pi.registerTool({
-		name: "subagent",
+		name: SUBAGENT_TOOL,
 		label: "Subagents",
-		description: `Hand independent tasks to subagents: separate pi processes with fresh context that work in the same folder and report back. Up to ${MAX_SUBAGENTS} run in parallel. Give each a complete, self-contained brief; they cannot see this conversation.`,
-		promptSnippet: "subagent: delegate independent tasks to parallel pi workers",
+		description: `Hand independent tasks to subagents: separate pi processes with fresh context that work in the same folder and report back. Up to ${MAX_SUBAGENTS} run in parallel. Give each a complete, self-contained brief; they cannot see this conversation. The app shows each run as a live card.`,
+		promptSnippet: `${SUBAGENT_TOOL}: delegate independent tasks to parallel pi workers`,
 		promptGuidelines: [
-			"Use subagent to research or build independent pieces in parallel, such as exploring several parts of a codebase at once. Do small or tightly connected work yourself. Never give two subagents overlapping files to edit.",
+			`Use ${SUBAGENT_TOOL} to research or build independent pieces in parallel, such as exploring several parts of a codebase at once. Do small or tightly connected work yourself. Never give two subagents overlapping files to edit.`,
 		],
 		parameters: {
 			type: "object",
@@ -431,7 +439,7 @@ export default function (pi: any) {
 	const syncTools = () => {
 		const mode = experience();
 		const everyday = ["todo_write", "goal_done"];
-		const agentic = ["subagent"];
+		const agentic = [SUBAGENT_TOOL];
 		const active = new Set<string>(pi.getActiveTools?.() ?? []);
 		for (const name of [...everyday, ...agentic, "propose_plan"]) active.delete(name);
 		if (mode !== "classic") for (const name of everyday) active.add(name);

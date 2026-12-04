@@ -118,9 +118,79 @@ pub(super) fn subagents_of(details: &Value) -> Vec<Subagent> {
         .collect()
 }
 
+/// Runs reported by the pi-subagents plugin, which owns the `subagent` tool
+/// name. Its shape differs from ours: on completion it sends
+/// `details.runs` (one record per run), and while running it only has the
+/// launch (`mode`, `runId`, `asyncId`, `lifecycleStatus`). Anything missing
+/// stays empty and the card shows less, never nothing.
+pub(super) fn external_subagents_of(details: &Value) -> Vec<Subagent> {
+    let runs = details["runs"].as_array();
+    if let Some(runs) = runs.filter(|runs| !runs.is_empty()) {
+        return runs
+            .iter()
+            .map(|run| {
+                let status = match run["status"].as_str().unwrap_or("running") {
+                    "complete" | "completed" | "done" => "done",
+                    "failed" | "stopped" | "paused" | "error" => "failed",
+                    _ => "running",
+                };
+                Subagent {
+                    name: run["agent"]
+                        .as_str()
+                        .or(run["sessionName"].as_str())
+                        .or(run["name"].as_str())
+                        .unwrap_or("Subagent")
+                        .to_string(),
+                    brief: run["task"].as_str().unwrap_or_default().to_string(),
+                    status: status.to_string(),
+                    started_at: run["startedAt"].as_i64(),
+                    ended_at: run["endedAt"].as_i64(),
+                    tokens: run["usage"]["totalTokens"]
+                        .as_u64()
+                        .or(run["tokens"].as_u64())
+                        .unwrap_or(0),
+                    last_tool: run["lastTool"].as_str().unwrap_or_default().to_string(),
+                    session_file: run["sessionFile"]
+                        .as_str()
+                        .filter(|file| !file.is_empty())
+                        .map(PathBuf::from),
+                }
+            })
+            .collect();
+    }
+    // A launch with no results yet: one card for the run that was started.
+    let present = |key: &str| !details[key].is_null();
+    let running = present("asyncId") || present("asyncDir") || present("lifecycleStatus");
+    if !running {
+        return Vec::new();
+    }
+    let status = match details["lifecycleStatus"].as_str().unwrap_or("running") {
+        "complete" | "completed" | "done" => "done",
+        "failed" | "stopped" | "error" => "failed",
+        _ => "running",
+    };
+    vec![Subagent {
+        name: details["mode"].as_str().unwrap_or("Subagent").to_string(),
+        brief: details["runId"].as_str().unwrap_or_default().to_string(),
+        status: status.to_string(),
+        started_at: details["startedAt"].as_i64(),
+        ended_at: details["endedAt"].as_i64(),
+        tokens: 0,
+        last_tool: String::new(),
+        session_file: details["sessionFile"]
+            .as_str()
+            .filter(|file| !file.is_empty())
+            .map(PathBuf::from),
+    }]
+}
+
 /// The sessions of a `subagent` run, read like the links of a tool row so
 /// that their cards can open them.
 pub(super) fn session_files(details: &Value) -> Vec<PathBuf> {
+    let external = external_subagents_of(details);
+    if !external.is_empty() {
+        return external.into_iter().filter_map(|run| run.session_file).collect();
+    }
     subagents_of(details)
         .into_iter()
         .filter_map(|run| run.session_file)
@@ -168,8 +238,13 @@ impl ChatView {
                     cx,
                 ))
             }
-            "subagent" => {
+            "pi_gpui_subagent" => {
                 let runs = subagents_of(details);
+                (!runs.is_empty()).then(|| self.render_subagents(index, &runs, *status, cx))
+            }
+            // The pi-subagents plugin's own tool: its runs get the same cards.
+            "subagent" => {
+                let runs = external_subagents_of(details);
                 (!runs.is_empty()).then(|| self.render_subagents(index, &runs, *status, cx))
             }
             _ => None,
@@ -576,7 +651,7 @@ impl ChatView {
                 details,
                 ..
             } = row
-                && name == "subagent"
+                && name == "pi_gpui_subagent"
             {
                 let running = subagents_of(details)
                     .iter()
@@ -677,6 +752,32 @@ mod tests {
                 .ends_with("ship-it-2.md")
         );
         std::fs::remove_dir_all(&workspace).ok();
+    }
+
+    #[test]
+    fn external_pi_subagents_runs_and_launches() {
+        // Completion: pi-subagents sends one record per run.
+        let done = json!({ "mode": "single", "runs": [
+            { "agent": "explorer", "task": "map auth", "status": "complete",
+              "startedAt": 1, "endedAt": 2, "usage": { "totalTokens": 1200 },
+              "lastTool": "read", "sessionFile": "/tmp/a.jsonl" }
+        ]});
+        let runs = external_subagents_of(&done);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].name, "explorer");
+        assert_eq!(runs[0].status, "done");
+        assert_eq!(runs[0].tokens, 1200);
+        assert_eq!(runs[0].session_file.as_deref(), Some(Path::new("/tmp/a.jsonl")));
+
+        // Launch: only the async ids, one card, still running.
+        let started = json!({ "mode": "single", "runId": "r1", "asyncId": "r1",
+                              "asyncDir": "/tmp/runs/r1", "lifecycleStatus": "running" });
+        let runs = external_subagents_of(&started);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, "running");
+
+        // Management calls and plain results draw no card.
+        assert!(external_subagents_of(&json!({ "mode": "management", "results": [] })).is_empty());
     }
 
     #[test]
