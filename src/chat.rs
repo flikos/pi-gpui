@@ -1,6 +1,7 @@
 //! One pi session: transcript, composer and its own `pi --mode rpc` process.
 
 mod dialog;
+mod find;
 mod history;
 mod log_viewer;
 mod overlays;
@@ -45,6 +46,8 @@ actions!(
     [
         Submit,
         CancelRun,
+        FindInChat,
+        FindClose,
         ToggleModelPicker,
         DismissModelPicker,
         CopySelection,
@@ -95,6 +98,8 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("enter", Submit, Some(text_input::KEY_CONTEXT)),
         KeyBinding::new("escape", CancelRun, Some(KEY_CONTEXT)),
+        KeyBinding::new(&crate::keys::binding("cmd-f"), FindInChat, Some(KEY_CONTEXT)),
+        KeyBinding::new("escape", FindClose, Some(find::FIND_CONTEXT)),
         KeyBinding::new(
             &crate::keys::binding("cmd-shift-m"),
             ToggleModelPicker,
@@ -466,6 +471,7 @@ pub struct ChatView {
     /// Prompt history (↑/↓ in the composer): steps back from the newest
     /// prompt to the draft.
     history: Option<(usize, SharedString)>,
+    find: Option<find::FindBar>,
     /// Move focus to the new dialog on the next render.
     focus_dialog: bool,
     /// Free text typed for a select; answers the input it leads to.
@@ -605,6 +611,7 @@ impl ChatView {
             animation: AnimationTicker::default(),
             dialog: None,
             history: None,
+            find: None,
             focus_dialog: false,
             queued_dialog_answer: None,
             view_focus: cx.focus_handle(),
@@ -3565,6 +3572,7 @@ impl Render for ChatView {
         }
         let tree_overlay = self.tree.as_ref().map(|view| self.render_tree(view, cx));
         let log_overlay = self.render_log_viewer(cx);
+        let find_bar = self.render_find_bar(window, cx);
 
         let key_context = if self.dialog_takes_keys() {
             format!("{KEY_CONTEXT} {}", dialog::DIALOG_CONTEXT)
@@ -3603,6 +3611,7 @@ impl Render for ChatView {
             .on_action(cx.listener(Self::slash_down))
             .on_action(cx.listener(Self::slash_complete))
             .on_action(cx.listener(Self::slash_dismiss))
+            .on_action(cx.listener(Self::open_find))
             .on_action(cx.listener(Self::history_up))
             .on_action(cx.listener(Self::history_down))
             .on_action(cx.listener(Self::submit))
@@ -3619,6 +3628,7 @@ impl Render for ChatView {
             .child(self.render_composer(window, cx))
             .children(tree_overlay)
             .children(log_overlay)
+            .children(find_bar)
     }
 }
 

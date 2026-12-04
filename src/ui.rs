@@ -34,6 +34,20 @@ pub trait OneLine: Styled + Sized {
 
 impl<T: Styled> OneLine for T {}
 
+/// The surface of a floating bar over the app (find, palette): the raised
+/// background, nudged lighter in dark themes so its shadow has something to
+/// sit on.
+pub fn overlay_background(colors: &ThemeColors) -> gpui::Hsla {
+    let raised = colors.elevated_surface_background;
+    if raised.l < 0.5 {
+        let mut lighter = raised;
+        lighter.l = (lighter.l + 0.035).min(1.);
+        lighter
+    } else {
+        raised
+    }
+}
+
 /// Horizontal stack with centered items, like Zed's `h_flex`.
 pub fn h_flex() -> Div {
     div().flex().flex_row().items_center()

@@ -44,6 +44,9 @@ pub struct TextSelection {
     copy_focus: FocusHandle,
     /// Relative file links resolve against this folder (the session's project).
     link_base: Option<PathBuf>,
+    /// Find in chat: the query and the row of the current match. Blocks
+    /// keyed `<row>:user` or `<row>:md…` highlight it.
+    find: Option<(SharedString, Option<usize>)>,
 }
 
 impl TextSelection {
@@ -56,6 +59,14 @@ impl TextSelection {
             dragging: false,
             copy_focus,
             link_base: None,
+            find: None,
+        }
+    }
+
+    pub fn set_find(&mut self, find: Option<(SharedString, Option<usize>)>, cx: &mut Context<Self>) {
+        if self.find != find {
+            self.find = find;
+            cx.notify();
         }
     }
 
@@ -434,33 +445,22 @@ impl Element for SelectableText {
         let wrap_width = (!self.no_wrap).then_some(bounds.size.width);
         let layout = self.shape(wrap_width, window, cx).map(Rc::new);
         let mut selections = Vec::new();
-        if let (Some(layout), Some(range)) = (&layout, self.selection.read(cx).range_in(&self.key))
-        {
-            let range = range.start.min(self.text.len())..range.end.min(self.text.len());
-            if !range.is_empty() {
-                let start = layout.position_for_offset(range.start);
-                let end = layout.position_for_offset(range.end);
-                let color = cx.theme().colors.info.opacity(0.3);
-                let line_height = layout.line_height;
-                let mut row_top = start.y;
-                while row_top <= end.y {
-                    let left = if row_top == start.y { start.x } else { px(0.) };
-                    let right = if row_top == end.y {
-                        end.x
-                    } else {
-                        bounds.size.width
-                    };
-                    if right > left {
-                        selections.push(fill(
-                            Bounds::from_corners(
-                                bounds.origin + point(left, row_top),
-                                bounds.origin + point(right, row_top + line_height),
-                            ),
-                            color,
-                        ));
-                    }
-                    row_top += line_height;
+        if let Some(layout) = &layout {
+            let state = self.selection.read(cx);
+            if let Some((query, current)) = &state.find
+                && let Some(row) = find_row(&self.key)
+            {
+                let accent = cx.theme().colors.text_accent;
+                let color = accent.opacity(if *current == Some(row) { 0.45 } else { 0.2 });
+                for start in find_offsets(&self.text, query) {
+                    let range = start..start + query.len();
+                    selections.extend(range_quads(layout, bounds, &self.text, range, color));
                 }
+            }
+            if let Some(range) = state.range_in(&self.key) {
+                let range = range.start.min(self.text.len())..range.end.min(self.text.len());
+                let color = cx.theme().colors.info.opacity(0.3);
+                selections.extend(range_quads(layout, bounds, &self.text, range, color));
             }
         }
         PrepaintState {
@@ -598,6 +598,77 @@ impl Element for SelectableText {
     }
 }
 
+/// One quad per line of `range`, so a wrapped match is highlighted whole.
+fn range_quads(
+    layout: &TextLayout,
+    bounds: Bounds<Pixels>,
+    text: &str,
+    range: Range<usize>,
+    color: Hsla,
+) -> Vec<PaintQuad> {
+    let mut quads = Vec::new();
+    if range.is_empty() || !text.is_char_boundary(range.start) {
+        return quads;
+    }
+    let mut start = layout.position_for_offset(range.start);
+    // At a soft wrap the start offset reports the previous row's end.
+    let first_char = text[range.start..].chars().next().map_or(1, char::len_utf8);
+    let after_first = layout.position_for_offset((range.start + first_char).min(range.end));
+    if after_first.y > start.y {
+        start = point(px(0.), after_first.y);
+    }
+    let end = layout.position_for_offset(range.end);
+    let line_height = layout.line_height;
+    let mut row_top = start.y;
+    while row_top <= end.y {
+        let left = if row_top == start.y { start.x } else { px(0.) };
+        let right = if row_top == end.y {
+            end.x
+        } else {
+            bounds.size.width
+        };
+        if right > left {
+            quads.push(fill(
+                Bounds::from_corners(
+                    bounds.origin + point(left, row_top),
+                    bounds.origin + point(right, row_top + line_height),
+                ),
+                color,
+            ));
+        }
+        row_top += line_height;
+    }
+    quads
+}
+
+/// The chat row of a message block (`12:user`, `12:md:0.1`), for find.
+fn find_row(key: &str) -> Option<usize> {
+    let (row, part) = key.split_once(':')?;
+    (part == "user" || part.starts_with("md"))
+        .then(|| row.parse().ok())
+        .flatten()
+}
+
+/// Byte offsets where `query` occurs, ignoring ASCII case.
+// shortcut: non-ASCII letters match case-sensitively, keeps byte offsets intact; fold Unicode if users ask.
+pub fn find_offsets(text: &str, query: &str) -> Vec<usize> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let (text, query) = (text.as_bytes(), query.as_bytes());
+    let mut offsets = Vec::new();
+    let mut index = 0;
+    while index + query.len() <= text.len() {
+        if text[index..index + query.len()].eq_ignore_ascii_case(query) {
+            offsets.push(index);
+            index += query.len();
+        } else {
+            index += 1;
+        }
+    }
+    offsets
+}
+
 /// Opens a link from an answer. Web and mail links go to the browser. Anything
 /// else is a file: `file://` URLs, absolute paths, `~/...` and paths relative
 /// to the project, optionally with a `#anchor` or a `:line` suffix. macOS
@@ -711,5 +782,11 @@ mod link_tests {
         assert_eq!(resolve_file_link("docs/missing.pdf", Some(&root)), None);
 
         std::fs::remove_dir_all(&root).ok();
+    }
+    #[test]
+    fn find_ignores_ascii_case_and_targets_messages() {
+        assert_eq!(find_offsets("Café cafe CAFE", "cafe"), [6, 11]);
+        assert_eq!(find_offsets("aaaa", "aa"), [0, 2]);
+        assert!(find_offsets("abc", "").is_empty());
     }
 }
