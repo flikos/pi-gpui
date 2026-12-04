@@ -220,10 +220,24 @@ pub fn open_in_editor(path: &std::path::Path) {
     }
 }
 
+/// Whether `program` is on PATH. Uses the augmented PATH, not the app's own:
+/// an app opened from Finder has launchd's bare one, without ~/.local/bin.
 fn on_path(program: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|directory| directory.join(program).is_file())
-    })
+    on_path_in(&crate::pi::standard_path(), program)
+}
+
+fn on_path_in(path: &std::ffi::OsStr, program: &str) -> bool {
+    std::env::split_paths(path).any(|directory| directory.join(program).is_file())
+}
+
+/// The entries without a macOS bundle, found in `path`, in `EDITORS` order.
+#[cfg(target_os = "macos")]
+fn editors_on_path(path: &std::ffi::OsStr) -> Vec<(&'static str, &'static str)> {
+    EDITORS
+        .iter()
+        .filter(|editor| editor.2.is_empty() && on_path_in(path, editor.3))
+        .map(|editor| (editor.0, editor.1))
+        .collect()
 }
 
 /// Editors "Open in" offers: (the `open_in` setting id, the name shown, the
@@ -258,12 +272,7 @@ pub fn installed_editors() -> Vec<(&'static str, &'static str)> {
     // Casks and apps dragged into place both land here.
     let mut found = editors_in(std::path::Path::new("/Applications"));
     // Tools without a bundle (px0) are found on PATH; they are last in EDITORS.
-    found.extend(
-        EDITORS
-            .iter()
-            .filter(|editor| editor.2.is_empty() && on_path(editor.3))
-            .map(|editor| (editor.0, editor.1)),
-    );
+    found.extend(editors_on_path(&crate::pi::standard_path()));
     found
 }
 
@@ -494,5 +503,19 @@ mod tests {
         std::fs::remove_dir_all(&apps).ok();
 
         assert_eq!(found, [("zed", "Zed"), ("nova", "Nova")]);
+    }
+
+    #[test]
+    fn finds_tools_without_a_bundle_on_path() {
+        let bin = std::env::temp_dir().join(format!("pi-gpui-bin-{}", std::process::id()));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("px0"), "#!/bin/sh\n").unwrap();
+        let path = std::env::join_paths([&bin]).unwrap();
+
+        let found = super::editors_on_path(&path);
+        std::fs::remove_dir_all(&bin).ok();
+
+        // px0 is the only editor offered without an .app bundle.
+        assert_eq!(found, [("px0", "px0")]);
     }
 }
