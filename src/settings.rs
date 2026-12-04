@@ -324,7 +324,9 @@ pub fn init(cx: &mut App) {
         themes: Vec::new(),
         errors: Vec::new(),
         theme_error: None,
-        stamp: Vec::new(),
+        // Not "nothing read yet": a missing folder also stamps as empty, and
+        // the first read must happen anyway for the bundled themes.
+        stamp: vec![(PathBuf::from("<unread>"), None)],
     };
     themes.refresh();
     cx.set_global(themes);
