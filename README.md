@@ -65,6 +65,15 @@ Plugins can draw live views inside tool calls, in any language. [This one](examp
 - A tool call that points to other pi sessions (a subagent's, for example) gets a button that opens them, if their project is in the sidebar; see [session links](docs/PLUGINS.md#session-links).
 - Extension questions (`select`, `confirm`, `input`, `editor`) are asked inline in the transcript: pick with a click, digits or arrows, or type your own answer.
 - Plugins in any language: buttons, keybindings and status, tools for pi, and live views inside tool calls. [It runs DOOM](examples/plugins/doom). See [docs/PLUGINS.md](docs/PLUGINS.md).
+- An integrated terminal drawer (`⌘J`): your shell in the project's folder, one tab per project (`⌃⇧` opens another), theme colours, selection and copy/paste, and "Add to chat" (`⌘⇧A`) to send a selection to pi as a code block.
+- Checkpoints: the project's files are snapshotted before every message. "Restore files to before this message" puts them back (ignored files stay), and the notice it leaves can undo it.
+- Git without leaving the chat: write the commit message yourself or let pi write it from the diff; commit, commit & push, or commit, push & create a pull request; pull when the branch is behind; create a branch from the branch menu. "Last turn" in the Changes panel shows only what changed since your last message, and hovering a diff line adds a comment that goes out with your next message.
+- Start a chat in its own `git worktree` (`⌘⇧N`), so its changes stay out of your checkout; closing it keeps a dirty worktree and removes a clean one.
+- Mention any project file with `@` in the message field, recall earlier prompts with `↑`/`↓`, find in the chat (`⌘F`) and stash a draft (`⌘S`) to bring it back later.
+- Messages sent while pi works wait in a queue above the message field (steer, edit or remove one); `⌘⏎` hands the message to the running turn instead.
+- Three ways to run pi, picked in the composer or in Settings: classic pi as it ships, every day with a plan card, `/goal` and a live task list, or agentic with subagents whose runs appear as live cards. Each chat keeps its own experience, permission mode and autonomous mode.
+- Permission modes per chat (`⇧Tab` cycles): ask before changes, accept edits, auto with a model that judges risky calls, plan only, or full access. Whatever pi is about to run, read-only commands never ask.
+- A sidebar that says what is going on: a spinner on a working chat, an accent dot when pi waits for you, a green dot when a run finished while you were in another chat. Pin a session to keep it above its project.
 - Per-session model and thinking level, without touching pi's defaults.
 - Log pi in to model providers from the app: Settings → Model providers, or `/login` in a chat. pi's own `pi auth login` does the sign-in (browser, device code or API key) and keeps the credentials; the app shows its prompts and never reads them.
 - Markdown answers styled after Zed's agent panel, with syntax-highlighted code; all transcript text is selectable.
@@ -92,7 +101,14 @@ Plugins can draw live views inside tool calls, in any language. [This one](examp
 | `⌘⇧M` | Model and thinking level |
 | `⌘⇧E` | Expand or collapse step details |
 | `⌘E` | Open the project in the editor, the file manager or the terminal drawer you picked |
-| `↩` / `⇧↩` | Send / new line (sending while pi works steers it) |
+| `⌘J` | Show or hide the terminal drawer (`⌃⇧`) new tab, `⌘⇧A` send the selection to the chat) |
+| `⌘/` | Every keyboard shortcut |
+| `⌘⇧N` | New session in its own git worktree |
+| `⌘F` | Find in the chat (`↵` next, `⇧↵` previous, `Esc` closes) |
+| `⌘S` | Stash the draft |
+| `⇧Tab` | Cycle the permission mode of this chat |
+| `↩` / `⇧↩` | Send / new line (sending while pi works queues the message) |
+| `⌘⏎` | Send the message to the running turn instead of the queue |
 | `Esc` | Stop the run |
 | `/` | Command menu |
 
@@ -112,9 +128,9 @@ On Linux `⌘` is `Ctrl` and `⌥` is `Alt`, with one exception: compact is `Ctr
   "content_max_width": 820,       // widest the chat column gets, in pixels, or "full"
   "buffer_font_family": "JetBrains Mono NL",  // code; bundled with the app
   "buffer_font_size": 12,
-  "pi_experience": "classic",     // "classic", "everyday" (plan mode, /goal, task list) or "agentic" (+ subagents)
-  "autopilot": false,             // agentic pi with a goal set keeps going until the goal is met
-  "permission_mode": "full",      // "full", "auto", "edits", "ask" or "plan" (read only)
+  "pi_experience": "classic",     // default for new chats: "classic", "everyday" (plan mode, /goal, task list) or "agentic" (+ subagents)
+  "autopilot": false,             // default for new chats: agentic pi with a goal keeps going until it is met
+  "permission_mode": "full",      // default for new chats: "full", "auto", "edits", "ask" or "plan" (read only)
   "auto_model": "",               // model that judges tool calls in auto mode, as "provider/model"
   "open_in": "",                  // ⌘E: "zed", "cursor", "vscode", "sublime", "nova", "files" or "terminal"; empty is the first editor found
 }
