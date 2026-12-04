@@ -4294,6 +4294,18 @@ impl HubView {
             cx,
         );
         // A width typed into the file that is none of these selects nothing.
+        let verbosity_control = segmented(
+            "verbosity",
+            [
+                ("everything", "Everything"),
+                ("balanced", "Balanced"),
+                ("essentials", "Conversation"),
+            ]
+            .into_iter()
+            .map(|(value, label)| (json!(value), label, current.verbosity == value))
+            .collect(),
+            cx,
+        );
         let permission_control = segmented(
             "permission_mode",
             [
@@ -4627,6 +4639,11 @@ impl HubView {
                         custom_control,
                     ))
                     .children(theme_banner)
+                    .child(row(
+                        "Detail level".into(),
+                        "How much of pi's work the transcript shows: every tool call open, one quiet line per step, or only the conversation (failed steps stay).".into(),
+                        verbosity_control,
+                    ))
                     .child(row(
                         "Permissions, experience and autopilot are per chat".into(),
                         "The modes below are the default for chats you open from now on. An open chat keeps its own, changed with the chips in its composer."

@@ -74,6 +74,7 @@ Plugins can draw live views inside tool calls, in any language. [This one](examp
 - Three ways to run pi, picked in the composer or in Settings: classic pi as it ships, every day with a plan card, `/goal` and a live task list, or agentic with subagents whose runs appear as live cards. Each chat keeps its own experience, permission mode and autonomous mode.
 - Permission modes per chat (`⇧Tab` cycles): ask before changes, accept edits, auto with a model that judges risky calls, plan only, or full access. Whatever pi is about to run, read-only commands never ask.
 - A sidebar that says what is going on: a spinner on a working chat, an accent dot when pi waits for you, a green dot when a run finished while you were in another chat. Pin a session to keep it above its project.
+- A detail level for the transcript: every tool call with its output open, one quiet line per step, or only the conversation; failed steps always stay.
 - Per-session model and thinking level, without touching pi's defaults.
 - Log pi in to model providers from the app: Settings → Model providers, or `/login` in a chat. pi's own `pi auth login` does the sign-in (browser, device code or API key) and keeps the credentials; the app shows its prompts and never reads them.
 - Markdown answers styled after Zed's agent panel, with syntax-highlighted code; all transcript text is selectable.
@@ -132,6 +133,7 @@ On Linux `⌘` is `Ctrl` and `⌥` is `Alt`, with one exception: compact is `Ctr
   "autopilot": false,             // default for new chats: agentic pi with a goal keeps going until it is met
   "permission_mode": "full",      // default for new chats: "full", "auto", "edits", "ask" or "plan" (read only)
   "auto_model": "",               // model that judges tool calls in auto mode, as "provider/model"
+  "verbosity": "balanced",        // "everything" (every call open), "balanced" (one line per step) or "essentials" (conversation only)
   "open_in": "",                  // ⌘E: "zed", "cursor", "vscode", "sublime", "nova", "files" or "terminal"; empty is the first editor found
 }
 ```

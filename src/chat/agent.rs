@@ -733,29 +733,31 @@ impl ChatView {
 
     /// Subagents at work right now, across the transcript, and the row of the
     /// newest call that started them.
+    /// Subagent runs still working, and the row that shows them: ours and
+    /// pi-subagents' alike, because both are how work happens in the background.
     pub(super) fn running_subagents(&self) -> Option<(usize, usize)> {
         let mut count = 0;
         let mut last = None;
         for (index, row) in self.rows.iter().enumerate() {
-            if let Row::Tool {
-                name,
-                status: ToolStatus::Running,
-                details,
-                ..
-            } = row
-                && name == "pi_gpui_subagent"
-            {
-                let running = subagents_of(details)
-                    .iter()
-                    .filter(|run| run.status == "running")
-                    .count();
-                if running > 0 {
-                    count += running;
-                    last = Some(index);
-                }
+            let Row::Tool { name, details, .. } = row else {
+                continue;
+            };
+            let runs = if name == "pi_gpui_subagent" {
+                subagents_of(details)
+            } else if name == "subagent" {
+                external_run(details)
+                    .and_then(|(id, _)| self.external_runs.get(&id).cloned())
+                    .unwrap_or_default()
+            } else {
+                continue;
+            };
+            let running = runs.iter().filter(|run| run.status == "running").count();
+            if running > 0 {
+                count += running;
+                last = Some(index);
             }
         }
-        last.map(|index| (count, index))
+        last.map(|row| (count, row))
     }
 
     /// "2 subagents running", above the composer; jumps to their cards.

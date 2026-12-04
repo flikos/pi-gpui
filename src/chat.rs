@@ -196,6 +196,7 @@ impl Global for DetailsExpanded {}
 fn details_expanded(cx: &App) -> bool {
     cx.try_global::<DetailsExpanded>()
         .is_some_and(|details| details.expanded)
+        || crate::settings::Settings::get(cx).verbosity == "everything"
 }
 
 #[derive(Clone, PartialEq)]
@@ -2846,6 +2847,19 @@ impl ChatView {
         let Some(row) = self.rows.get(index) else {
             return div().into_any_element();
         };
+        // Verbosity: "essentials" keeps the conversation and hides the steps
+        // that worked, leaving failures and the agent's own cards in place.
+        let essentials = crate::settings::Settings::get(cx).verbosity == "essentials";
+        let is_card = matches!(
+            row,
+            Row::Tool { name, .. }
+                if name == "propose_plan" || name == "pi_gpui_subagent" || name == "subagent"
+        );
+        let worked = matches!(row, Row::Tool { status, .. } if *status != ToolStatus::Failed);
+        let pinned_tool = matches!(row, Row::Tool { name, status, .. } if name == "todo_write" && *status != ToolStatus::Failed);
+        if pinned_tool || (essentials && worked && !is_card) {
+            return div().into_any_element();
+        }
         let colors = cx.theme().colors.clone();
         let answer = match row {
             Row::Assistant { text, .. } if !text.is_empty() => {

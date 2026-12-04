@@ -75,6 +75,7 @@ const DEFAULT_FILE: &str = r#"// Pi GPUI settings.
   // "Open in" (⌘E): an editor installed on this machine ("cursor", "vscode",
   // "zed", "sublime", "nova"), "files" for the file manager, or "terminal"
   // for the terminal drawer. Empty picks the first editor found.
+  "verbosity": "balanced",       // "everything", "balanced" or "essentials": how much of pi's work the transcript shows
   "open_in": "",
 
   // The newest upstream release (bytesbay/pi-gpui) you looked at. This build
@@ -109,6 +110,8 @@ pub struct Settings {
     /// The newest upstream release the user reviewed; newer ones show a
     /// marker in the title bar until they are reviewed too.
     pub upstream_reviewed: String,
+    /// How much of pi's work the transcript shows.
+    pub verbosity: String,
     /// Plugin settings: top-level `"<plugin id>.<key>"` values, checked
     /// against each plugin's declarations where they are used.
     pub plugin_values: serde_json::Map<String, Value>,
@@ -130,6 +133,7 @@ impl Default for Settings {
             auto_model: String::new(),
             open_in: String::new(),
             upstream_reviewed: String::new(),
+            verbosity: "balanced".into(),
             plugin_values: serde_json::Map::new(),
         }
     }
@@ -206,6 +210,7 @@ impl Settings {
                 .map(str::trim)
                 .unwrap_or_default()
                 .to_string(),
+            verbosity: choice(value, "verbosity", &["everything", "balanced", "essentials"], "balanced".to_string()),
             upstream_reviewed: value["upstream_reviewed"]
                 .as_str()
                 .map(str::trim)
@@ -768,6 +773,11 @@ mod tests {
         assert_eq!(parse(&written).unwrap().pi_experience, "agentic");
         let written = set_top_level_value(&written, "auto_model", &json!("anthropic/claude"));
         assert_eq!(parse(&written).unwrap().auto_model, "anthropic/claude");
+        let written = set_top_level_value(&written, "verbosity", &json!("essentials"));
+        assert_eq!(parse(&written).unwrap().verbosity, "essentials");
+        // An unknown level falls back to the balanced one.
+        let written = set_top_level_value(&written, "verbosity", &json!("verbose"));
+        assert_eq!(parse(&written).unwrap().verbosity, "balanced");
     }
 
     #[test]
