@@ -3,7 +3,6 @@
 
 use std::path::PathBuf;
 
-use gpui::{Corner, anchored, deferred};
 use serde_json::{Value, json};
 
 use super::*;
@@ -134,13 +133,13 @@ impl ChatView {
         }
     }
 
-    /// The stash button, shown while anything is stashed, and its menu.
+    /// The stash button, shown while anything is stashed.
     pub(super) fn render_stash_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.stash.is_empty() {
             return None;
         }
-        let colors = cx.theme().colors.clone();
-        let button = IconButton::new("stash", IconName::Archive)
+        Some(
+            IconButton::new("stash", IconName::Archive)
             .icon_size(IconSize::Medium)
             .toggle_state(self.stash_open)
             .tooltip(Tooltip::with_keys(
@@ -152,8 +151,19 @@ impl ChatView {
                 this.stash = load();
                 this.stash_open = !this.stash_open && !this.stash.is_empty();
                 cx.notify();
-            }));
-        let menu = self.stash_open.then(|| {
+            }))
+            .into_any_element(),
+        )
+    }
+
+    /// The stash list, over the composer. Rendered at the chat's root: inside
+    /// the composer's row it would be drawn but get no clicks.
+    pub(super) fn render_stash_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.stash_open {
+            return None;
+        }
+        let colors = cx.theme().colors.clone();
+        let menu = {
             let rows = self.stash.iter().enumerate().map(|(index, entry)| {
                 h_flex()
                     .id(("stashed", index))
@@ -193,6 +203,9 @@ impl ChatView {
             });
             v_flex()
                 .id("stash-menu")
+                .absolute()
+                .left(px(16.))
+                .bottom(px(92.))
                 .w(px(420.))
                 .p(px(6.))
                 .rounded(px(12.))
@@ -217,26 +230,8 @@ impl ChatView {
                         .overflow_y_scroll()
                         .children(rows),
                 )
-        });
-        Some(
-            div()
-                .relative()
-                .child(button)
-                .when_some(menu, |this, menu| {
-                    this.child(
-                        div().absolute().top_0().left_0().child(
-                            deferred(
-                                anchored()
-                                    .anchor(Corner::BottomLeft)
-                                    .snap_to_window_with_margin(px(8.))
-                                    .child(div().pb(px(6.)).child(menu)),
-                            )
-                            .with_priority(1),
-                        ),
-                    )
-                })
-                .into_any_element(),
-        )
+        };
+        Some(menu.into_any_element())
     }
 }
 

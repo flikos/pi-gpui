@@ -3581,6 +3581,7 @@ impl Render for ChatView {
         let tree_overlay = self.tree.as_ref().map(|view| self.render_tree(view, cx));
         let log_overlay = self.render_log_viewer(cx);
         let find_bar = self.render_find_bar(window, cx);
+        let stash_menu = self.render_stash_menu(cx);
 
         let key_context = if self.dialog_takes_keys() {
             format!("{KEY_CONTEXT} {}", dialog::DIALOG_CONTEXT)
@@ -3646,6 +3647,7 @@ impl Render for ChatView {
             .children(tree_overlay)
             .children(log_overlay)
             .children(find_bar)
+            .children(stash_menu)
     }
 }
 
