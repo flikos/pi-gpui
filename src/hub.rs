@@ -375,6 +375,11 @@ pub struct HubView {
     /// Workspaces whose hidden sessions are shown for now.
     show_hidden: HashSet<PathBuf>,
     session_menu: Option<SessionMenu>,
+    /// Whether the window has focus: notifications only when it does not.
+    window_active: bool,
+    /// The run each chat was last announced for (`ChatView::runs`), so a
+    /// finished run is announced once even when pi settles again.
+    notified: HashMap<gpui::EntityId, u64>,
     /// Linux has no menu bar: Settings, updates and Quit live in this menu,
     /// opened from the title bar. Holds where it opens.
     app_menu: Option<Point<Pixels>>,
@@ -483,6 +488,7 @@ impl HubView {
         .detach();
         // Installed or updated pi in a terminal? Coming back checks again.
         cx.observe_window_activation(window, |this: &mut Self, window, cx| {
+            this.window_active = window.is_window_active();
             if window.is_window_active()
                 && matches!(this.installation, InstallationState::Failed(_))
             {
@@ -551,6 +557,7 @@ impl HubView {
         .detach();
         // Changes made in an editor show up when coming back to the app.
         cx.observe_window_activation(window, |this: &mut Self, window, cx| {
+            this.window_active = window.is_window_active();
             if window.is_window_active() {
                 this.refresh_visible_panels(cx);
                 // A checkout in a terminal changes the branch, not the files.
@@ -573,6 +580,8 @@ impl HubView {
             hidden_sessions: HashSet::new(),
             show_hidden: HashSet::new(),
             session_menu: None,
+            window_active: window.is_window_active(),
+            notified: HashMap::new(),
             app_menu: None,
             renaming: None,
             renaming_sessions: HashSet::new(),
@@ -1674,6 +1683,23 @@ impl HubView {
             ChatEvent::NewSession => {
                 let workspace = chat.read(cx).workspace().to_path_buf();
                 self.start_chat(&workspace, None, cx);
+            }
+            ChatEvent::NeedsInput(question) => {
+                if !self.window_active {
+                    let title = format!("pi needs you · {}", chat.read(cx).title());
+                    crate::platform::notify(&title, question);
+                }
+            }
+            ChatEvent::Finished => {
+                // Once per run: pi can settle again (title update) before the
+                // next run starts.
+                let run = chat.read(cx).runs();
+                if !self.window_active
+                    && !chat.read(cx).is_running()
+                    && self.notified.insert(chat.entity_id(), run) != Some(run)
+                {
+                    crate::platform::notify("pi is done", &chat.read(cx).title());
+                }
             }
             ChatEvent::Settled => {
                 // The run is written to disk now; refresh titles and order.

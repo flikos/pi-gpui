@@ -243,6 +243,10 @@ pub enum ChatEvent {
     OpenSession { workspace: PathBuf, file: PathBuf },
     /// `/login [provider]` or `/logout`: the app's provider settings.
     Login { provider: Option<String> },
+    /// pi is waiting on an answer; `question` is the dialog's title.
+    NeedsInput(String),
+    /// A run ended, so the app can tell the user when it is in the background.
+    Finished,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -431,6 +435,8 @@ pub struct ChatView {
     _usage_tick: Task<()>,
     picker_closed_at: Option<Instant>,
     running: bool,
+    /// Runs started so far (`agent_start`), to announce each finished one once.
+    runs: u64,
     rows: Vec<Row>,
     list_state: ListState,
     active_assistant: Option<usize>,
@@ -573,6 +579,7 @@ impl ChatView {
             switching_model: false,
             picker_closed_at: None,
             running: false,
+            runs: 0,
             rows: Vec::new(),
             list_state: ListState::new(0, ListAlignment::Bottom, px(LIST_OVERDRAW)),
             active_assistant: None,
@@ -889,6 +896,12 @@ impl ChatView {
         self.session_file.as_deref()
     }
 
+    /// Runs started so far: the hub announces each finished one once, however
+    /// often pi settles again for the title.
+    pub fn runs(&self) -> u64 {
+        self.runs
+    }
+
     /// True from the moment a prompt is sent, so the sidebar reacts immediately.
     pub fn is_running(&self) -> bool {
         self.running || self.pending_prompt
@@ -1121,10 +1134,14 @@ impl ChatView {
         if summary_before != (self.is_running(), self.title(), self.session_file.clone()) {
             cx.emit(ChatEvent::Changed);
         }
+        let was_running = summary_before.0;
         if settled || std::mem::take(&mut self.forked) {
             // The agent may have committed or switched branch.
             self.refresh_branch(cx);
             cx.emit(ChatEvent::Settled);
+        }
+        if was_running && !self.is_running() {
+            cx.emit(ChatEvent::Finished);
         }
         cx.notify();
     }
@@ -1150,6 +1167,7 @@ impl ChatView {
             "response" => self.apply_response(record, cx),
             "agent_start" => {
                 self.running = true;
+                self.runs += 1;
                 self.pending_prompt = false;
             }
             "agent_settled" => {

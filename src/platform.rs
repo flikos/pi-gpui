@@ -380,3 +380,31 @@ pub async fn pick_folders(prompt: &str) -> Result<Option<Vec<std::path::PathBuf>
     }
     Ok(done_rx.await.unwrap_or(None))
 }
+
+/// A desktop notification, for a finished run or a question while the app is
+/// in the background.
+pub fn notify(title: &str, body: &str) {
+    // macOS asks through AppleScript; Linux through the notification daemon.
+    let result = if cfg!(target_os = "macos") {
+        std::process::Command::new("osascript")
+            .args([
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 2 of argv) with title (item 1 of argv)",
+                "-e",
+                "end run",
+            ])
+            .args([title, body])
+            .spawn()
+            .map(drop)
+    } else {
+        std::process::Command::new("notify-send")
+            .args(["--app-name=pi-gpui", title, body])
+            .spawn()
+            .map(drop)
+    };
+    if let Err(error) = result {
+        eprintln!("pi-gpui: could not show a notification: {error}");
+    }
+}
