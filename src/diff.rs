@@ -1191,13 +1191,13 @@ fn load_changes(workspace: &Path) -> Result<Option<Changes>, String> {
     }))
 }
 
-enum GitError {
+pub(crate) enum GitError {
     Spawn(String),
     Failed(String),
 }
 
 impl GitError {
-    fn message(self) -> String {
+    pub(crate) fn message(self) -> String {
         match self {
             GitError::Spawn(message) | GitError::Failed(message) => message,
         }
@@ -1250,7 +1250,7 @@ pub fn checkout(workspace: &Path, branch: &str) -> Result<(), String> {
         .map_err(GitError::message)
 }
 
-fn git(directory: &Path, arguments: &[&str]) -> Result<String, GitError> {
+pub(crate) fn git(directory: &Path, arguments: &[&str]) -> Result<String, GitError> {
     let output = Command::new("git")
         .arg("-C")
         .arg(directory)

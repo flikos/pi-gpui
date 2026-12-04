@@ -523,6 +523,26 @@ pub async fn rename_session(
     result
 }
 
+/// One question to the user's default model, no tools, session or project
+/// context: `pi -p` with the prompt on stdin. Returns the answer. Blocking.
+pub fn ask(workspace: &Path, prompt: String) -> Result<String, String> {
+    let executable = discover().ok_or("pi is not installed")?;
+    let mut command = Command::new(&executable);
+    command
+        .args([
+            "-p",
+            "--no-session",
+            "--no-tools",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-context-files",
+        ])
+        .current_dir(workspace)
+        .env("PATH", path_with_executable_dir(&executable));
+    let answer = run_with_input(&mut command, Some(prompt), Duration::from_secs(120))?;
+    Ok(answer.trim().to_string())
+}
+
 /// The bridge's command; hidden from the command menu.
 pub const NAVIGATE_COMMAND: &str = "pi-gpui-navigate";
 
@@ -615,24 +635,4 @@ mod tests {
         let path = child_path(Path::new("/pi/bin/pi"), Some(OsStr::new("/usr/bin")), None);
         assert_eq!(path, OsString::from("/pi/bin:/usr/bin"));
     }
-}
-
-/// One question to the user's default model, no tools, session or project
-/// context: `pi -p` with the prompt on stdin. Returns the answer. Blocking.
-pub fn ask(workspace: &Path, prompt: String) -> Result<String, String> {
-    let executable = discover().ok_or("pi is not installed")?;
-    let mut command = Command::new(&executable);
-    command
-        .args([
-            "-p",
-            "--no-session",
-            "--no-tools",
-            "--no-skills",
-            "--no-prompt-templates",
-            "--no-context-files",
-        ])
-        .current_dir(workspace)
-        .env("PATH", path_with_executable_dir(&executable));
-    let answer = run_with_input(&mut command, Some(prompt), Duration::from_secs(120))?;
-    Ok(answer.trim().to_string())
 }

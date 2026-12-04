@@ -1,5 +1,6 @@
 //! One pi session: transcript, composer and its own `pi --mode rpc` process.
 
+mod checkpoints;
 mod dialog;
 mod find;
 mod history;
@@ -15,7 +16,7 @@ mod stash;
 mod tree;
 mod usage;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -259,6 +260,8 @@ pub enum ChatEvent {
     NeedsInput(String),
     /// A run ended, so the app can tell the user when it is in the background.
     Finished,
+    /// Files changed outside a run (a checkpoint restore): panels refresh.
+    FilesChanged,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -482,6 +485,10 @@ pub struct ChatView {
     queued: Vec<String>,
     /// Comments on diff lines, sent with the next message.
     review_comments: Vec<crate::diff::ReviewComment>,
+    /// Checkpoint refs saved for this session.
+    checkpoints: HashSet<String>,
+    /// The row whose files a restore changed, and how to undo it.
+    restore_undo: Option<(usize, String)>,
     mention_files: Option<std::sync::Arc<Vec<String>>>,
     mention_open: bool,
     mention_highlight: usize,
@@ -638,6 +645,8 @@ impl ChatView {
             history: None,
             queued: Vec::new(),
             review_comments: Vec::new(),
+            checkpoints: HashSet::new(),
+            restore_undo: None,
             mention_files: None,
             mention_open: false,
             mention_highlight: 0,
@@ -1039,6 +1048,7 @@ impl ChatView {
                 if self.rows.is_empty() && self.session_file.is_some() {
                     self.loading_history = true;
                     commands.push(json!({ "type": "get_messages" }));
+                    self.load_checkpoints(cx);
                 }
                 for command in commands {
                     if let Err(error) = self.send(command) {
@@ -1152,6 +1162,7 @@ impl ChatView {
                 self.pending_prompt = true;
                 // Sending is an explicit "show me the latest": re-enter follow mode.
                 self.list_state.reset(self.rows.len());
+                self.take_checkpoint(self.rows.len() - 1, cx);
                 cx.emit(ChatEvent::Changed);
                 true
             }
@@ -3015,6 +3026,10 @@ impl ChatView {
                     Tone::Warning => (IconName::Warning, Color::Warning),
                     Tone::Error => (IconName::Warning, Color::Error),
                 };
+                let undo_here = self
+                    .restore_undo
+                    .as_ref()
+                    .is_some_and(|(row, _)| *row == index);
                 h_flex()
                     .items_start()
                     .gap(px(6.))
@@ -3032,6 +3047,13 @@ impl ChatView {
                         .size(LabelSize::Small)
                         .color(color),
                     )
+                    .when(undo_here, |this| {
+                        this.child(
+                            Button::new(("undo-restore", index), "Undo restore")
+                                .size(ButtonSize::Compact)
+                                .on_click(cx.listener(|this, _, _, cx| this.undo_restore(cx))),
+                        )
+                    })
                     .into_any_element()
             }
         };
@@ -3090,25 +3112,41 @@ impl ChatView {
                                 ),
                         )
                     })
-                    .when(forkable, |this| {
+                    .when(forkable || self.saved_checkpoint(index).is_some(), |this| {
                         // In the row's left gutter, which is part of the row's
-                        // hover area, so the button stays while the pointer moves to it.
+                        // hover area, so the buttons stay while the pointer moves to them.
                         this.child(
-                            div()
+                            h_flex()
                                 .absolute()
                                 .top(px(0.))
                                 .left(px(-(ROW_GUTTER - 2.)))
+                                .gap(px(1.))
                                 .opacity(0.)
                                 .group_hover(ROW_GROUP, |style| style.opacity(1.))
-                                .child(
-                                    IconButton::new(("fork", index), IconName::Fork)
-                                        .size(ButtonSize::Compact)
-                                        .icon_size(IconSize::XSmall)
-                                        .tooltip(Tooltip::text(fork_tooltip))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.fork_from_row(index, cx)
-                                        })),
-                                ),
+                                .when(self.saved_checkpoint(index).is_some(), |this| {
+                                    this.child(
+                                        IconButton::new(("restore-files", index), IconName::Restore)
+                                            .size(ButtonSize::Compact)
+                                            .icon_size(IconSize::XSmall)
+                                            .tooltip(Tooltip::text(
+                                                "Restore files to before this message",
+                                            ))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.confirm_restore(index, window, cx)
+                                            })),
+                                    )
+                                })
+                                .when(forkable, |this| {
+                                    this.child(
+                                        IconButton::new(("fork", index), IconName::Fork)
+                                            .size(ButtonSize::Compact)
+                                            .icon_size(IconSize::XSmall)
+                                            .tooltip(Tooltip::text(fork_tooltip))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.fork_from_row(index, cx)
+                                            })),
+                                    )
+                                }),
                         )
                     }),
             )

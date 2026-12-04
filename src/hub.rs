@@ -1696,6 +1696,11 @@ impl HubView {
                 let workspace = chat.read(cx).workspace().to_path_buf();
                 self.start_chat(&workspace, None, cx);
             }
+            ChatEvent::FilesChanged => {
+                if self.active_chat.as_ref() == Some(&chat) {
+                    self.refresh_visible_panels(cx);
+                }
+            }
             ChatEvent::NeedsInput(question) => {
                 if !self.window_active {
                     let title = format!("pi needs you · {}", chat.read(cx).title());
