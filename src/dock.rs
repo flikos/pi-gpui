@@ -11,16 +11,23 @@ pub enum PanelKind {
     Sessions,
     Files,
     Diff,
+    Overview,
 }
 
 impl PanelKind {
-    pub const ALL: [PanelKind; 3] = [PanelKind::Sessions, PanelKind::Files, PanelKind::Diff];
+    pub const ALL: [PanelKind; 4] = [
+        PanelKind::Sessions,
+        PanelKind::Files,
+        PanelKind::Diff,
+        PanelKind::Overview,
+    ];
 
     fn key(self) -> &'static str {
         match self {
             PanelKind::Sessions => "sessions",
             PanelKind::Files => "files",
             PanelKind::Diff => "diff",
+            PanelKind::Overview => "overview",
         }
     }
 
@@ -33,6 +40,7 @@ impl PanelKind {
             PanelKind::Sessions => "Projects",
             PanelKind::Files => "Files",
             PanelKind::Diff => "Changes",
+            PanelKind::Overview => "Overview",
         }
     }
 
@@ -41,6 +49,7 @@ impl PanelKind {
             PanelKind::Sessions => IconName::Message,
             PanelKind::Files => IconName::Folder,
             PanelKind::Diff => IconName::Diff,
+            PanelKind::Overview => IconName::Info,
         }
     }
 }
@@ -107,8 +116,8 @@ pub struct Docks {
 }
 
 impl Default for Docks {
-    /// Projects on the left as before; files and changes on the right,
-    /// closed until asked for.
+    /// Projects on the left as before; files, changes and the overview on the
+    /// right, closed until asked for.
     fn default() -> Self {
         Self {
             left: Dock {
@@ -118,7 +127,7 @@ impl Default for Docks {
                 width: 272.,
             },
             right: Dock {
-                panels: vec![PanelKind::Files, PanelKind::Diff],
+                panels: vec![PanelKind::Files, PanelKind::Diff, PanelKind::Overview],
                 active: Some(PanelKind::Files),
                 open: false,
                 width: 360.,
@@ -240,7 +249,12 @@ mod tests {
         assert_eq!(restored.left.active, None);
         assert_eq!(
             restored.right.panels,
-            vec![PanelKind::Files, PanelKind::Diff, PanelKind::Sessions]
+            vec![
+                PanelKind::Files,
+                PanelKind::Diff,
+                PanelKind::Overview,
+                PanelKind::Sessions
+            ]
         );
         assert_eq!(restored.right.active, Some(PanelKind::Sessions));
         assert_eq!(restored.right.width, 400.);
@@ -258,8 +272,19 @@ mod tests {
             vec![PanelKind::Files, PanelKind::Sessions]
         );
         assert_eq!(docks.left.active, Some(PanelKind::Files));
-        assert_eq!(docks.right.panels, vec![PanelKind::Diff]);
+        assert_eq!(
+            docks.right.panels,
+            vec![PanelKind::Diff, PanelKind::Overview]
+        );
         assert_eq!(docks.right.active, Some(PanelKind::Diff));
+    }
+
+    #[test]
+    fn the_right_dock_shows_the_overview_after_changes() {
+        assert_eq!(
+            Docks::default().right.panels,
+            vec![PanelKind::Files, PanelKind::Diff, PanelKind::Overview]
+        );
     }
 
     #[test]

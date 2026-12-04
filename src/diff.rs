@@ -324,8 +324,13 @@ pub struct DiffPanel {
 
 impl EventEmitter<ReviewComment> for DiffPanel {}
 
+/// A refresh finished: the Overview panel lists these changes too.
+pub struct DiffRefreshed;
+
+impl EventEmitter<DiffRefreshed> for DiffPanel {}
+
 impl DiffPanel {
-    fn files(&self) -> Option<&[FileDiff]> {
+    pub fn files(&self) -> Option<&[FileDiff]> {
         match &self.state {
             State::Loaded(changes) => Some(&changes.files),
             _ => None,
@@ -432,6 +437,7 @@ impl DiffPanel {
                         State::Failed(error)
                     }
                 };
+                cx.emit(DiffRefreshed);
                 cx.notify();
             })
             .ok();

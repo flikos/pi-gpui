@@ -24,7 +24,7 @@ pub(super) struct TerminalTabs {
 }
 
 impl TerminalTabs {
-    fn active(&self) -> Option<&Entity<TerminalView>> {
+    pub(super) fn active(&self) -> Option<&Entity<TerminalView>> {
         self.tabs.get(self.active).map(|(view, _)| view)
     }
 }
@@ -83,7 +83,7 @@ impl HubView {
         self.add_terminal(&workspace, window, cx);
     }
 
-    fn add_terminal(&mut self, workspace: &Path, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn add_terminal(&mut self, workspace: &Path, window: &mut Window, cx: &mut Context<Self>) {
         match TerminalView::new(workspace, cx) {
             Ok(view) => {
                 let path = workspace.to_path_buf();

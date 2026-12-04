@@ -220,6 +220,11 @@ impl TerminalView {
         self.write(bytes);
     }
 
+    /// A command typed at the prompt and run, as if the user wrote it.
+    pub fn run(&self, command: &str) {
+        self.input(format!("{command}\r").into_bytes());
+    }
+
     pub fn selection_text(&self) -> Option<String> {
         self.term.lock().selection_to_string().filter(|text| !text.trim().is_empty())
     }

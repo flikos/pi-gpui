@@ -70,6 +70,8 @@ actions!(
 mod login;
 mod drawer;
 mod open_in;
+mod overview;
+mod scripts;
 mod search;
 
 use drawer::TerminalTabs;
@@ -430,6 +432,11 @@ pub struct HubView {
     terminal_height: f32,
     /// The drawer's top edge is being dragged.
     resizing_terminal: bool,
+    /// Overview sections folded closed.
+    overview_folded: HashSet<&'static str>,
+    /// The active session's project and its scripts, read when the Overview
+    /// is shown.
+    scripts: Option<(PathBuf, Vec<scripts::Script>)>,
     /// The chat the panels last followed; they catch up in the next render.
     panels_follow: Option<gpui::EntityId>,
     /// Tab order set by dragging; open sessions missing here go last.
@@ -558,6 +565,13 @@ impl HubView {
             },
         )
         .detach();
+        // The Overview lists the loaded changes too, and the diff panel loads
+        // them in the background.
+        cx.subscribe(
+            &diff_panel,
+            |_: &mut Self, _, _: &crate::diff::DiffRefreshed, cx| cx.notify(),
+        )
+        .detach();
         let files_panel = cx.new(FilesPanel::new);
         cx.subscribe(
             &files_panel,
@@ -626,6 +640,8 @@ impl HubView {
             terminal_open: false,
             terminal_height,
             resizing_terminal: false,
+            overview_folded: HashSet::new(),
+            scripts: None,
             panels_follow: None,
             tab_order: Vec::new(),
 
@@ -1869,6 +1885,7 @@ impl HubView {
             PanelKind::Diff => AnyView::from(self.diff_panel.clone())
                 .cached(StyleRefinement::default().size_full())
                 .into_any_element(),
+            PanelKind::Overview => self.render_overview(cx),
         };
         let body = v_flex()
             .size_full()
@@ -2620,6 +2637,11 @@ impl HubView {
         match kind {
             PanelKind::Files => self.refresh_files(cx),
             PanelKind::Diff => self.refresh_diff(cx),
+            // The Overview lists the same changes, and the scripts.
+            PanelKind::Overview => {
+                self.refresh_diff(cx);
+                self.refresh_scripts(cx);
+            }
             PanelKind::Sessions => {}
         }
         cx.notify();
@@ -2646,7 +2668,8 @@ impl HubView {
             .active_chat
             .as_ref()
             .map(|chat| chat.read(cx).workspace().to_path_buf());
-        let visible = self.docks.is_visible(PanelKind::Diff);
+        let visible =
+            self.docks.is_visible(PanelKind::Diff) || self.docks.is_visible(PanelKind::Overview);
         self.diff_panel.update(cx, |panel, cx| {
             panel.set_workspace(workspace, cx);
             if visible {
@@ -2658,6 +2681,7 @@ impl HubView {
     fn refresh_visible_panels(&mut self, cx: &mut Context<Self>) {
         self.refresh_files(cx);
         self.refresh_diff(cx);
+        self.refresh_scripts(cx);
     }
 
     fn render_workspace(
