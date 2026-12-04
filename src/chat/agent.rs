@@ -169,9 +169,15 @@ pub(super) fn external_subagents_of(details: &Value) -> Vec<Subagent> {
         "failed" | "stopped" | "error" => "failed",
         _ => "running",
     };
+    // A launch with no results yet: name the run by its shape, never by an id.
+    let name = match details["mode"].as_str().unwrap_or_default() {
+        "fanout" => "Parallel subagents",
+        "workflow" => "Subagent workflow",
+        _ => "Subagent run",
+    };
     vec![Subagent {
-        name: details["mode"].as_str().unwrap_or("Subagent").to_string(),
-        brief: details["runId"].as_str().unwrap_or_default().to_string(),
+        name: name.to_string(),
+        brief: String::new(),
         status: status.to_string(),
         started_at: details["startedAt"].as_i64(),
         ended_at: details["endedAt"].as_i64(),
