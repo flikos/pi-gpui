@@ -42,6 +42,7 @@ actions!(
     [
         AddWorkspace,
         NewChat,
+        NewWorktreeChat,
         CloseChat,
         ToggleDetails,
         CancelRename,
@@ -114,6 +115,11 @@ pub fn bind_keys(cx: &mut App) {
             Some(KEY_CONTEXT),
         ),
         KeyBinding::new(&crate::keys::binding("cmd-n"), NewChat, Some(KEY_CONTEXT)),
+        KeyBinding::new(
+            &crate::keys::binding("cmd-shift-n"),
+            NewWorktreeChat,
+            Some(KEY_CONTEXT),
+        ),
         KeyBinding::new(&crate::keys::binding("cmd-w"), CloseChat, Some(KEY_CONTEXT)),
         KeyBinding::new(
             &crate::keys::binding("cmd-shift-e"),
@@ -1123,6 +1129,55 @@ impl HubView {
                 cx.notify();
             }
         }
+    }
+
+    /// ⌘⇧N: a chat in its own worktree, on a new branch, so its changes stay
+    /// apart from the project's checkout. Made in the background.
+    fn new_worktree_chat(&mut self, _: &NewWorktreeChat, _: &mut Window, cx: &mut Context<Self>) {
+        let workspace = self
+            .active_chat
+            .as_ref()
+            .map(|chat| chat.read(cx).workspace().to_path_buf())
+            .or_else(|| self.workspaces.first().map(|entry| entry.path.clone()));
+        let Some(workspace) = workspace else {
+            self.notice = Some(("Add a project first.".to_string(), Color::Warning));
+            cx.notify();
+            return;
+        };
+        // The chat's title is its first prompt: it names the branch.
+        let prompt = self
+            .active_chat
+            .as_ref()
+            .map(|chat| chat.read(cx).title())
+            .unwrap_or_default();
+        self.notice = Some(("Preparing a worktree…".to_string(), Color::Muted));
+        cx.notify();
+        let creating = cx.background_spawn({
+            let workspace = workspace.clone();
+            async move { crate::worktree::create(&workspace, &prompt) }
+        });
+        cx.spawn(async move |this, cx| {
+            let created = creating.await;
+            this.update(cx, |this, cx| match created {
+                Ok(folder) => {
+                    // add_workspace keeps the canonical path; start there too.
+                    let folder = folder.canonicalize().unwrap_or(folder);
+                    this.notice = None;
+                    this.add_workspace(folder.clone(), cx);
+                    this.save(cx);
+                    this.start_chat(&folder, None, cx);
+                }
+                Err(error) => {
+                    this.notice = Some((
+                        format!("Could not create the worktree: {error}"),
+                        Color::Error,
+                    ));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Activates an already open chat for `session`, otherwise starts pi on it
@@ -3400,9 +3455,59 @@ impl HubView {
                 }
             }
         }
-        // A session started here may have just been written; list it.
-        self.load_sessions(&workspace, cx);
+        // Closing the last chat in a worktree pi-gpui made settles the folder.
+        if crate::worktree::is_managed(&workspace) && self.workspaces[index].chats.is_empty() {
+            self.settle_worktree(workspace, cx);
+        } else {
+            // A session started here may have just been written; list it.
+            self.load_sessions(&workspace, cx);
+        }
         cx.notify();
+    }
+
+    /// A worktree chat was the last one in its folder: a clean worktree goes
+    /// away with it, one with changes stays and says so. Its branch stays.
+    fn settle_worktree(&mut self, workspace: PathBuf, cx: &mut Context<Self>) {
+        let folder = workspace.clone();
+        let name = folder
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let settling = cx.background_spawn(async move {
+            if crate::worktree::is_dirty(&folder) {
+                return Ok(false);
+            }
+            crate::worktree::remove(&folder, false).map(|_| true)
+        });
+        cx.spawn(async move |this, cx| {
+            let settled = settling.await;
+            this.update(cx, |this, cx| {
+                match settled {
+                    Ok(true) => {
+                        this.remove_workspace(&workspace, cx);
+                        this.notice = Some((
+                            "Removed the worktree: it had no changes. Its branch stays.".to_string(),
+                            Color::Default,
+                        ));
+                    }
+                    Ok(false) => {
+                        this.notice = Some((
+                            format!("Kept the worktree \"{name}\": it has changes. Its branch stays."),
+                            Color::Warning,
+                        ));
+                    }
+                    Err(error) => {
+                        this.notice = Some((
+                            format!("Could not remove the worktree: {error}"),
+                            Color::Error,
+                        ));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn confirm_delete(
@@ -5381,6 +5486,7 @@ impl Render for HubView {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::prompt_add_workspace))
             .on_action(cx.listener(Self::new_chat))
+            .on_action(cx.listener(Self::new_worktree_chat))
             .on_action(cx.listener(Self::close_active_chat))
             .on_action(cx.listener(Self::run_plugin_command))
             .on_action(cx.listener(Self::toggle_details))

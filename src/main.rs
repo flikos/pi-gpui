@@ -29,6 +29,7 @@ mod terminal;
 mod ui;
 mod updater;
 mod window_frame;
+mod worktree;
 
 use std::path::PathBuf;
 
@@ -250,6 +251,7 @@ fn app_menus() -> Vec<Menu> {
             name: "File".into(),
             items: vec![
                 MenuItem::action("New Session", hub::NewChat),
+                MenuItem::action("New Session in a Worktree", hub::NewWorktreeChat),
                 MenuItem::action("Close Session", hub::CloseChat),
                 MenuItem::action("Reload All Sessions", hub::ReloadSessions),
                 MenuItem::action("Add Project…", hub::AddWorkspace),
