@@ -3,7 +3,7 @@
 //! composer.
 
 use super::*;
-use crate::settings::{self, Settings};
+use crate::settings::Settings;
 
 /// The `setStatus` keys the extension publishes the goal and the task list under.
 pub(super) const TODOS_KEY: &str = "pi-gpui:todos";
@@ -130,7 +130,12 @@ impl ChatView {
         self.permission_mode = mode.to_string();
         // The extension reads this file on every tool call: the running pi
         // picks the change up without a restart, and other chats keep theirs.
-        super::write_permission(&self.permission_file, mode);
+        super::write_modes(
+            &self.permission_file,
+            &self.permission_mode,
+            &self.experience,
+            self.autopilot,
+        );
         cx.notify();
     }
 
@@ -300,7 +305,7 @@ impl ChatView {
     /// The pi experience as a chip; its menu switches it for the next message.
     pub(super) fn render_experience_chip(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors.clone();
-        let current = Settings::get(cx).pi_experience.clone();
+        let current = self.experience.clone();
         let (_, label, _, icon) = EXPERIENCES
             .iter()
             .find(|(value, ..)| *value == current)
@@ -363,7 +368,13 @@ impl ChatView {
                             if value == "classic" {
                                 this.set_plan_mode(false, cx);
                             }
-                            settings::set(cx, "pi_experience", json!(value));
+                            this.experience = value.to_string();
+                            super::write_modes(
+                                &this.permission_file,
+                                &this.permission_mode,
+                                &this.experience,
+                                this.autopilot,
+                            );
                             cx.notify();
                         }))
                         .child(div().pt(px(2.)).child(
@@ -390,7 +401,7 @@ impl ChatView {
                 );
             }
             if current == "agentic" {
-                let on = Settings::get(cx).autopilot;
+                let on = self.autopilot;
                 list = list.child(
                     h_flex()
                         .id("autopilot")
@@ -400,8 +411,14 @@ impl ChatView {
                         .rounded(px(6.))
                         .cursor_pointer()
                         .hover(|style| style.bg(colors.ghost_element_hover))
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            settings::set(cx, "autopilot", json!(!on));
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.autopilot = !on;
+                            super::write_modes(
+                                &this.permission_file,
+                                &this.permission_mode,
+                                &this.experience,
+                                this.autopilot,
+                            );
                             cx.notify();
                         }))
                         .child(Icon::new(IconName::Sparkle).size(IconSize::Small).color(
@@ -454,8 +471,7 @@ impl ChatView {
 
     /// Build | Plan, a segmented switch for plan mode; not in classic pi.
     pub(super) fn render_mode_switch(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let settings = Settings::get(cx);
-        if settings.pi_experience == "classic" {
+        if self.experience == "classic" {
             return None;
         }
         let plan = self.permission_mode == "plan";
@@ -536,7 +552,7 @@ impl ChatView {
             .count();
         let all_done = !self.tasks.is_empty() && done == self.tasks.len();
         let has_tasks = !self.tasks.is_empty();
-        let autopilot = Settings::get(cx).autopilot && Settings::get(cx).pi_experience == "agentic";
+        let autopilot = self.autopilot && self.experience == "agentic";
         // Without a goal, the strip leads with the step pi is on.
         let step = self
             .tasks

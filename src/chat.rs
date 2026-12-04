@@ -497,6 +497,9 @@ pub struct ChatView {
     /// lives in its own file so the extension can follow a change without a
     /// restart (it reads the file on every tool call).
     permission_mode: String,
+    /// classic / everyday / agentic, per chat like the permission mode.
+    experience: String,
+    autopilot: bool,
     permission_file: PathBuf,
     /// The agent's task list, as the extension last published it.
     tasks: Vec<controls::Task>,
@@ -549,9 +552,17 @@ impl ChatView {
         plugins: Entity<PluginRegistry>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let permission_mode = crate::settings::Settings::get(cx).permission_mode.clone();
+        let settings = crate::settings::Settings::get(cx);
+        let permission_mode = settings.permission_mode.clone();
+        let experience = settings.pi_experience.clone();
+        let autopilot = settings.autopilot;
         let permission_file = permission_file_path();
-        write_permission(&permission_file, &permission_mode);
+        write_modes(
+            &permission_file,
+            &permission_mode,
+            &experience,
+            autopilot,
+        );
         let composer = cx.new(|cx| TextInput::new(COMPOSER_PLACEHOLDER, cx).with_attachments());
         // The send button's state depends on the composer text.
         let composer_subscription = cx.observe(&composer, |this, composer, cx| {
@@ -674,6 +685,8 @@ impl ChatView {
             queued: Vec::new(),
             review_comments: Vec::new(),
             permission_mode,
+            experience,
+            autopilot,
             permission_file,
             tasks: Vec::new(),
             goal: String::new(),
@@ -4072,12 +4085,18 @@ fn permission_file_path() -> PathBuf {
         .join(name)
 }
 
-fn write_permission(path: &Path, mode: &str) {
+/// The agent modes of one chat, as the extension reads them.
+fn write_modes(path: &Path, permission: &str, experience: &str, autopilot: bool) {
     if let Some(directory) = path.parent() {
         std::fs::create_dir_all(directory).ok();
     }
-    if let Err(error) = std::fs::write(path, mode) {
-        eprintln!("pi-gpui: could not write the permission mode: {error}");
+    let modes = serde_json::json!({
+        "permission_mode": permission,
+        "pi_experience": experience,
+        "autopilot": autopilot,
+    });
+    if let Err(error) = std::fs::write(path, modes.to_string()) {
+        eprintln!("pi-gpui: could not write this chat's agent modes: {error}");
     }
 }
 

@@ -108,24 +108,32 @@ function setSetting(key: string, value: string) {
 }
 
 function experience(): Experience {
-	const value = settings().pi_experience;
+	const value = chatModes().pi_experience ?? settings().pi_experience;
 	return value === "everyday" || value === "agentic" ? value : "classic";
 }
 
-function permissionMode(): PermissionMode {
-	// Each chat has its own file, rewritten when the user changes the mode, so
-	// a switch reaches the running pi without a restart. The environment holds
-	// the mode the chat started with; settings.json is the default for new
-	// chats and the fallback when pi is started by hand.
+/**
+ * This chat's agent modes, from the file the app rewrites whenever a chip
+ * changes (so a switch reaches the running pi without a restart). The
+ * environment holds what the chat started with; settings.json is the default
+ * for new chats and the fallback when pi is started by hand.
+ */
+function chatModes(): any {
 	const file = process.env.PI_GPUI_PERMISSION_FILE;
-	let value = "";
 	try {
-		if (file) value = readFileSync(file, "utf8").trim();
+		if (file) {
+			const text = readFileSync(file, "utf8").trim();
+			if (text) return JSON.parse(text);
+		}
 	} catch {
-		// Missing file: fall through to the environment.
+		// Missing or unreadable: the environment and settings answer instead.
 	}
-	if (!value) value = process.env.PI_GPUI_PERMISSION ?? "";
-	if (!value) value = settings().permission_mode;
+	return {};
+}
+
+function permissionMode(): PermissionMode {
+	const own = chatModes().permission_mode ?? process.env.PI_GPUI_PERMISSION ?? "";
+	const value = own || settings().permission_mode;
 	return ["auto", "edits", "ask", "plan"].includes(value) ? (value as PermissionMode) : "full";
 }
 
@@ -209,7 +217,7 @@ export default function (pi: any) {
 		}
 		if (SETTINGS) {
 			rules.push(
-				`You are running inside Pi GPUI, a desktop app for pi. Its settings file is ${SETTINGS} (JSON with comments). You may edit it to change the app for the user: "theme", "pi_experience" (classic, everyday, agentic), "autopilot" (true or false), "verbosity" (everything, balanced, essentials), "permission_mode" (full, auto, edits, ask, plan) and "auto_model". The app applies edits immediately.`,
+				`You are running inside Pi GPUI, a desktop app for pi. Its settings file is ${SETTINGS} (JSON with comments). You may edit it to change the app for the user: "theme", "verbosity" (everything, balanced, essentials), "auto_model", and the defaults for new chats "pi_experience" (classic, everyday, agentic), "autopilot" (true or false) and "permission_mode" (full, auto, edits, ask, plan). Each open chat keeps its own experience, autopilot and permission mode, which the user changes with the composer chips. The app applies edits immediately.`,
 			);
 		}
 	});
@@ -337,7 +345,8 @@ export default function (pi: any) {
 		autopilotTurns = 0;
 	});
 	pi.on("agent_before_settle", (event: any) => {
-		if (experience() !== "agentic" || settings().autopilot !== true || !goal || permissionMode() === "plan") return;
+		const autopilotOn = (chatModes().autopilot ?? settings().autopilot) === true;
+		if (experience() !== "agentic" || !autopilotOn || !goal || permissionMode() === "plan") return;
 		if (autopilotTurns >= MAX_AUTOPILOT_TURNS) return;
 		autopilotTurns++;
 		return {

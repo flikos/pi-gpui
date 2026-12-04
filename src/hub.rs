@@ -4416,8 +4416,8 @@ impl HubView {
                     ))
                     .children(theme_banner)
                     .child(row(
-                        "Permissions for new chats".into(),
-                        "What pi may do on its own in a chat you open from now on. Each chat keeps its own mode; the chip in the composer changes that one."
+                        "Permissions, experience and autopilot are per chat".into(),
+                        "The modes below are the default for chats you open from now on. An open chat keeps its own, changed with the chips in its composer."
                             .into(),
                         permission_control,
                     ))
