@@ -47,6 +47,7 @@ actions!(
     chat,
     [
         Submit,
+        SubmitSteer,
         CancelRun,
         FindInChat,
         FindClose,
@@ -100,6 +101,7 @@ const TOOL_OUTPUT_PREVIEW_CHARS: usize = 2_000;
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("enter", Submit, Some(text_input::KEY_CONTEXT)),
+        KeyBinding::new(&crate::keys::binding("cmd-enter"), SubmitSteer, Some(KEY_CONTEXT)),
         KeyBinding::new("escape", CancelRun, Some(KEY_CONTEXT)),
         KeyBinding::new(&crate::keys::binding("cmd-f"), FindInChat, Some(KEY_CONTEXT)),
         KeyBinding::new("escape", FindClose, Some(find::FIND_CONTEXT)),
@@ -476,6 +478,8 @@ pub struct ChatView {
     /// prompt to the draft.
     history: Option<(usize, SharedString)>,
     /// Project files for `@` mentions; `None` until first loaded.
+    /// Messages waiting for the running turn to end.
+    queued: Vec<String>,
     mention_files: Option<std::sync::Arc<Vec<String>>>,
     mention_open: bool,
     mention_highlight: usize,
@@ -630,6 +634,7 @@ impl ChatView {
             animation: AnimationTicker::default(),
             dialog: None,
             history: None,
+            queued: Vec::new(),
             mention_files: None,
             mention_open: false,
             mention_highlight: 0,
@@ -1060,6 +1065,12 @@ impl ChatView {
     }
 
     fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
+        self.submit_with(false, window, cx);
+    }
+
+    /// Sends the composer. While pi works the message waits in the queue
+    /// unless `steer`, which hands it to the running turn.
+    fn submit_with(&mut self, steer: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.dialog.is_some() {
             let text = self.composer.read(cx).submit_text();
             if self.submit_to_dialog(&text, cx) {
@@ -1095,8 +1106,13 @@ impl ChatView {
             }
         }
 
-        let steering = self.running;
-        if self.send_prompt(message, steering, cx) {
+        if self.is_running() && !steer {
+            self.queued.push(message.to_string());
+            self.composer.update(cx, |composer, cx| composer.clear(cx));
+            cx.notify();
+            return;
+        }
+        if self.send_prompt(message, steer, cx) {
             self.composer.update(cx, |composer, cx| composer.clear(cx));
         }
         cx.notify();
@@ -1160,11 +1176,14 @@ impl ChatView {
         let summary_before = (self.is_running(), self.title(), self.session_file.clone());
         let mut changed = Vec::new();
         let mut settled = false;
+        let mut stopped = false;
         self.forward_to_plugins(&batch, cx);
         for message in batch {
             match message {
                 JsonlMessage::Record(record) => {
                     settled |= record["type"] == "agent_settled";
+                    stopped |= record["type"] == "agent_settled"
+                        && record["aborted"].as_bool() == Some(true);
                     self.apply_record(&record, &mut changed, cx);
                 }
                 JsonlMessage::Malformed(line) => self.push_notice(
@@ -1195,6 +1214,11 @@ impl ChatView {
         }
         if was_running && !self.is_running() {
             cx.emit(ChatEvent::Finished);
+        }
+        // A stopped run keeps the queue: you stopped for a reason.
+        if settled && !stopped && !self.is_running() && !self.queued.is_empty() {
+            let next = self.queued.remove(0);
+            self.send_prompt(&next, false, cx);
         }
         cx.notify();
     }
@@ -3377,6 +3401,99 @@ impl ChatView {
             .into_any_element()
     }
 
+    /// Messages waiting for the run to end, above the composer.
+    fn render_queue(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.queued.is_empty() {
+            return None;
+        }
+        let colors = cx.theme().colors.clone();
+        let rows = self.queued.iter().enumerate().map(|(index, text)| {
+            let text = attachments::display_text(text);
+            h_flex()
+                .h(px(30.))
+                .pl(px(30.))
+                .pr(px(2.))
+                .gap(px(8.))
+                .child(
+                    div().flex_1().min_w(px(0.)).child(
+                        Label::new(text)
+                            .size(LabelSize::Small)
+                            .truncate(),
+                    ),
+                )
+                .child(
+                    IconButton::new(("queued-steer", index), IconName::ArrowUp)
+                        .size(ButtonSize::Compact)
+                        .icon_size(IconSize::XSmall)
+                        .tooltip(Tooltip::text("Steer now"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if index < this.queued.len() {
+                                let text = this.queued.remove(index);
+                                this.send_prompt(&text, true, cx);
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(
+                    IconButton::new(("queued-edit", index), IconName::Pencil)
+                        .size(ButtonSize::Compact)
+                        .icon_size(IconSize::XSmall)
+                        .tooltip(Tooltip::text("Edit"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if index < this.queued.len() {
+                                let text = this.queued.remove(index);
+                                let draft = this.composer.read(cx).text().trim().to_string();
+                                let text = if draft.is_empty() {
+                                    text
+                                } else {
+                                    format!("{text}\n\n{draft}")
+                                };
+                                this.composer.update(cx, |composer, cx| composer.set_text(text, cx));
+                                window.focus(&this.composer.read(cx).focus_handle(cx));
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(
+                    IconButton::new(("queued-remove", index), IconName::Close)
+                        .size(ButtonSize::Compact)
+                        .icon_size(IconSize::XSmall)
+                        .tooltip(Tooltip::text("Remove"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if index < this.queued.len() {
+                                this.queued.remove(index);
+                                cx.notify();
+                            }
+                        })),
+                )
+        });
+        Some(
+            v_flex()
+                .w_full()
+                .px(px(6.))
+                .py(px(4.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(colors.border_variant)
+                .bg(colors.elevated_surface_background)
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .px(px(8.))
+                        .pt(px(4.))
+                        .pb(px(2.))
+                        .child(Icon::new(IconName::ListTree).size(IconSize::XSmall).color(Color::Muted))
+                        .child(
+                            Label::new(format!("Queued · {}", self.queued.len()))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        ),
+                )
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+
     fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors.clone();
         let ready = matches!(self.connection, Connection::Ready(_));
@@ -3491,6 +3608,7 @@ impl ChatView {
                     )
                     .gap(px(6.))
                     .child(activity_line)
+                    .children(self.render_queue(cx))
                     .child(
                         v_flex()
                             .relative()
@@ -3719,6 +3837,9 @@ impl Render for ChatView {
             .on_action(cx.listener(Self::history_up))
             .on_action(cx.listener(Self::history_down))
             .on_action(cx.listener(Self::submit))
+            .on_action(
+                cx.listener(|this, _: &SubmitSteer, window, cx| this.submit_with(true, window, cx)),
+            )
             .on_action(cx.listener(Self::cancel_run))
             .on_action(cx.listener(Self::toggle_model_picker))
             .on_action(cx.listener(Self::copy_selection))
