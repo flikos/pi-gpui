@@ -43,6 +43,7 @@ macro_rules! icons {
 
 icons! {
     ArrowUp => "arrow_up",
+    ArrowDown => "arrow_down",
     Archive => "archive",
     Check => "check",
     ChevronDown => "chevron_down",
@@ -60,6 +61,7 @@ icons! {
     Folder => "folder",
     Fork => "fork",
     FolderOpen => "folder_open",
+    GitPullRequest => "git_pull_request",
     Info => "info",
     LoadCircle => "load_circle",
     Maximize => "maximize",

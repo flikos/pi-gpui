@@ -201,7 +201,7 @@ pub fn check_installation() -> Result<Installation, CheckError> {
 }
 
 /// Explicit `PI_EXECUTABLE` first, then the general lookup.
-fn discover() -> Option<PathBuf> {
+pub fn discover() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PI_EXECUTABLE") {
         let path = PathBuf::from(explicit);
         return path.is_file().then_some(path);
@@ -356,12 +356,24 @@ fn child_path(
 }
 
 fn run_with_timeout(command: &mut Command, timeout: Duration) -> Result<String, String> {
+    run_with_input(command, None, timeout)
+}
+
+/// Runs `command`, writing `input` to its stdin when given.
+fn run_with_input(command: &mut Command, input: Option<String>, timeout: Duration) -> Result<String, String> {
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| error.to_string())?;
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        // A thread, so a child that stops reading cannot block us; dropping stdin ends the input.
+        thread::spawn(move || {
+            use std::io::Write as _;
+            let _ = stdin.write_all(input.as_bytes());
+        });
+    }
 
     let mut stdout = child.stdout.take().ok_or("stdout is unavailable")?;
     let mut stderr = child.stderr.take().ok_or("stderr is unavailable")?;
@@ -603,4 +615,24 @@ mod tests {
         let path = child_path(Path::new("/pi/bin/pi"), Some(OsStr::new("/usr/bin")), None);
         assert_eq!(path, OsString::from("/pi/bin:/usr/bin"));
     }
+}
+
+/// One question to the user's default model, no tools, session or project
+/// context: `pi -p` with the prompt on stdin. Returns the answer. Blocking.
+pub fn ask(workspace: &Path, prompt: String) -> Result<String, String> {
+    let executable = discover().ok_or("pi is not installed")?;
+    let mut command = Command::new(&executable);
+    command
+        .args([
+            "-p",
+            "--no-session",
+            "--no-tools",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-context-files",
+        ])
+        .current_dir(workspace)
+        .env("PATH", path_with_executable_dir(&executable));
+    let answer = run_with_input(&mut command, Some(prompt), Duration::from_secs(120))?;
+    Ok(answer.trim().to_string())
 }

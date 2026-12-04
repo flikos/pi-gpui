@@ -536,7 +536,7 @@ impl HubView {
             }),
         ];
         let docks = state_path.as_deref().map(load_docks).unwrap_or_default();
-        let diff_panel = cx.new(|_| DiffPanel::new());
+        let diff_panel = cx.new(|cx| DiffPanel::new(cx));
         let files_panel = cx.new(FilesPanel::new);
         cx.subscribe(
             &files_panel,
