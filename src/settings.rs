@@ -21,10 +21,11 @@ const DEFAULT_BUFFER_FONT: &str = "JetBrains Mono NL";
 /// Ships with macOS; used when the configured code font is missing.
 const FALLBACK_BUFFER_FONT: &str = "Menlo";
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
-/// `content_max_width` when it is not set.
-pub const DEFAULT_CONTENT_WIDTH: f32 = 820.;
-/// The value of `content_max_width` that removes the limit.
-pub const CONTENT_WIDTH_FULL: &str = "full";
+/// `chat_width` when it is not set: a bit narrower than three quarters.
+pub const DEFAULT_CHAT_WIDTH: f32 = 0.7;
+/// Narrowest the transcript column gets, as a share of the chat's pane: the
+/// composer's controls stop fitting below this.
+pub const MIN_CHAT_WIDTH: f32 = 1. / 3.;
 /// `ui_scale` when it is not set: text as it is in px settings.
 const DEFAULT_UI_SCALE: f32 = 1.;
 
@@ -50,9 +51,10 @@ const DEFAULT_FILE: &str = r#"// Pi GPUI settings.
   // Text size of messages and answers, in pixels.
   "agent_font_size": 14,
 
-  // Widest the messages and the message field get, in pixels, or "full" to
-  // use the whole width of the window.
-  "content_max_width": 820,
+  // How wide the messages and the message field get, as a share of the room
+  // the chat has: 0.5 is half of it, 1 the whole width. At least 0.33. Drag
+  // the edges of the chat or use the Settings page to change it.
+  "chat_width": 0.7,
 
   // Font and size of code blocks, tool output and inline code. JetBrains
   // Mono NL comes with the app; another font that is not installed falls
@@ -92,8 +94,9 @@ pub struct Settings {
     /// Multiplies every text size of the interface; 1.0 is the size settings say.
     pub ui_scale: f32,
     pub agent_font_size: f32,
-    /// Widest the transcript column gets; `None` is the whole window.
-    pub content_max_width: Option<f32>,
+    /// How wide the transcript column and the message field get, as a share of
+    /// the chat's pane: 1 is the whole width.
+    pub chat_width: f32,
     pub buffer_font_family: SharedString,
     pub buffer_font_size: f32,
     /// "classic", "everyday" or "agentic": what the agent extension adds to pi.
@@ -124,7 +127,7 @@ impl Default for Settings {
             ui_font_family: ".SystemUIFont".into(),
             ui_scale: DEFAULT_UI_SCALE,
             agent_font_size: 14.,
-            content_max_width: Some(DEFAULT_CONTENT_WIDTH),
+            chat_width: DEFAULT_CHAT_WIDTH,
             buffer_font_family: DEFAULT_BUFFER_FONT.into(),
             buffer_font_size: 12.,
             pi_experience: "classic".into(),
@@ -176,15 +179,10 @@ impl Settings {
                 .map(|scale| (scale as f32).clamp(0.8, 1.5))
                 .unwrap_or(defaults.ui_scale),
             agent_font_size: size("agent_font_size", defaults.agent_font_size),
-            content_max_width: match &value["content_max_width"] {
-                Value::String(text) if text.trim().eq_ignore_ascii_case(CONTENT_WIDTH_FULL) => None,
-                // Narrower than this the composer's controls no longer fit.
-                Value::Number(width) => width
-                    .as_f64()
-                    .map(|width| (width as f32).clamp(400., 10_000.))
-                    .or(defaults.content_max_width),
-                _ => defaults.content_max_width,
-            },
+            chat_width: value["chat_width"]
+                .as_f64()
+                .map(|width| clamp_chat_width(width as f32))
+                .unwrap_or(defaults.chat_width),
             buffer_font_family: text("buffer_font_family", defaults.buffer_font_family),
             buffer_font_size: size("buffer_font_size", defaults.buffer_font_size),
             pi_experience: choice(
@@ -516,6 +514,45 @@ pub fn apply_theme_for(appearance: gpui::WindowAppearance, cx: &mut App) {
     cx.refresh_windows();
 }
 
+/// Keeps a width inside the share of the pane the transcript can have.
+pub fn clamp_chat_width(width: f32) -> f32 {
+    if width.is_nan() {
+        return DEFAULT_CHAT_WIDTH;
+    }
+    width.clamp(MIN_CHAT_WIDTH, 1.)
+}
+
+/// The widths the slider of the Settings page snaps to; the chat itself can be
+/// set to anything between [`MIN_CHAT_WIDTH`] and 1.
+pub const CHAT_WIDTH_STEPS: [f32; 3] = [MIN_CHAT_WIDTH, 0.5, 1.];
+
+/// The nearest preset: dragging the slider sets only presets.
+pub fn snap_chat_width(width: f32) -> f32 {
+    CHAT_WIDTH_STEPS
+        .into_iter()
+        .min_by(|a, b| (a - width).abs().total_cmp(&(b - width).abs()))
+        .unwrap_or(width)
+}
+
+/// "70%": the width as the Settings page field shows it.
+pub fn chat_width_label(width: f32) -> String {
+    format!("{}%", (width * 100.).round() as u32)
+}
+
+/// A width typed into the Settings page field: "70", "70%" or "0.7".
+pub fn parse_chat_width(text: &str) -> Option<f32> {
+    let value: f32 = text.trim().trim_end_matches('%').trim().parse().ok()?;
+    if !value.is_finite() || value <= 0. {
+        return None;
+    }
+    // A whole number above 1 is a percentage, as the field shows them.
+    Some(clamp_chat_width(if value > 1. {
+        value / 100.
+    } else {
+        value
+    }))
+}
+
 /// Writes one setting into the file, keeping the rest of it as it is, and
 /// applies it right away.
 pub fn set(cx: &mut App, key: &str, value: Value) {
@@ -743,16 +780,27 @@ mod tests {
     }
 
     #[test]
-    fn content_width_is_pixels_or_full() {
-        let width = |text: &str| parse(text).unwrap().content_max_width;
-        assert_eq!(width("{}"), Some(DEFAULT_CONTENT_WIDTH));
-        assert_eq!(width(r#"{ "content_max_width": 1200 }"#), Some(1200.));
-        assert_eq!(width(r#"{ "content_max_width": "full" }"#), None);
-        assert_eq!(width(r#"{ "content_max_width": 10 }"#), Some(400.));
-        assert_eq!(
-            width(r#"{ "content_max_width": "wide" }"#),
-            Some(DEFAULT_CONTENT_WIDTH)
-        );
+    fn chat_width_is_a_share_of_the_pane_between_a_third_and_all() {
+        let width = |text: &str| parse(text).unwrap().chat_width;
+        assert_eq!(width("{}"), DEFAULT_CHAT_WIDTH);
+        assert_eq!(width(r#"{ "chat_width": 0.5 }"#), 0.5);
+        assert_eq!(width(r#"{ "chat_width": 1 }"#), 1.);
+        assert_eq!(width(r#"{ "chat_width": 0.1 }"#), MIN_CHAT_WIDTH);
+        assert_eq!(width(r#"{ "chat_width": 4 }"#), 1.);
+        assert_eq!(width(r#"{ "chat_width": "wide" }"#), DEFAULT_CHAT_WIDTH);
+    }
+
+    #[test]
+    fn the_slider_snaps_to_presets_and_the_field_takes_any_width() {
+        assert_eq!(snap_chat_width(0.45), 0.5);
+        assert_eq!(snap_chat_width(0.34), MIN_CHAT_WIDTH);
+        assert_eq!(snap_chat_width(0.9), 1.);
+        assert_eq!(parse_chat_width("45%"), Some(0.45));
+        assert_eq!(parse_chat_width("45"), Some(0.45));
+        assert_eq!(parse_chat_width("0.45"), Some(0.45));
+        assert_eq!(parse_chat_width("10"), Some(MIN_CHAT_WIDTH));
+        assert_eq!(parse_chat_width("wide"), None);
+        assert_eq!(chat_width_label(0.45), "45%");
     }
 
     #[test]

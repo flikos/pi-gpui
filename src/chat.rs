@@ -27,10 +27,10 @@ use std::time::{Duration, Instant};
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use gpui::{
-    AnyElement, App, AsyncApp, Context, Anchor, ElementId, Entity, EventEmitter, FocusHandle,
-    Focusable, FontWeight, Global, KeyBinding, ListAlignment, ListState, MouseButton, ScrollHandle,
-    SharedString, Subscription, Task, WeakEntity, Window, actions, anchored, deferred, div, list,
-    px,
+    AnyElement, App, AsyncApp, Context, Anchor, CursorStyle, ElementId, Entity, EventEmitter,
+    FocusHandle, Focusable, FontWeight, Global, KeyBinding, ListAlignment, ListState, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Pixels, ScrollHandle, SharedString, Subscription, Task,
+    WeakEntity, Window, actions, anchored, deferred, div, list, px,
 };
 use serde_json::{Value, json};
 
@@ -434,6 +434,12 @@ pub struct ChatView {
     /// After scrolling to the message: move this far into it (share of its
     /// height) once it has been laid out, so the line itself is in view.
     reveal_within: Option<(usize, f32)>,
+    /// Width of the chat's pane from the last paint, and the press that started
+    /// a width drag: where it began and the width it began with.
+    pane_width: Option<Pixels>,
+    width_drag: Option<(Pixels, f32, bool)>,
+    /// The width while an edge is dragged: not saved until the mouse is up.
+    width_preview: Option<f32>,
     model: Option<ModelInfo>,
     thinking_level: Option<String>,
     thinking_levels: Vec<SharedString>,
@@ -674,6 +680,9 @@ impl ChatView {
             history_loaded: false,
             reveal: None,
             reveal_within: None,
+            pane_width: None,
+            width_drag: None,
+            width_preview: None,
             model: None,
             thinking_level: None,
             thinking_levels: Vec::new(),
@@ -3334,10 +3343,6 @@ impl ChatView {
                 div()
                     .relative()
                     .w_full()
-                    .when_some(
-                        crate::settings::Settings::get(cx).content_max_width,
-                        |this, width| this.max_w(px(width)),
-                    )
                     .child(content)
                     .when_some(sent_at, |this, at| {
                         // A small pill on the row's top edge, like a chat app's
@@ -4043,10 +4048,6 @@ impl ChatView {
             .child(
                 v_flex()
                     .w_full()
-                    .when_some(
-                        crate::settings::Settings::get(cx).content_max_width,
-                        |this, width| this.max_w(px(width)),
-                    )
                     .gap(px(6.))
                     .child(activity_line)
                     .children(self.render_pinned(cx))
@@ -4130,6 +4131,123 @@ impl ChatView {
 impl Focusable for ChatView {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+impl ChatView {
+    /// The transcript column: a share of the pane, centered, with a grip on each
+    /// edge that drags its width (see `chat_width` in the settings).
+    fn render_width_column(
+        &self,
+        body: AnyElement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors.clone();
+        let grip = |left_edge: bool, cx: &mut Context<Self>| {
+            let id = if left_edge {
+                "chat-width-left"
+            } else {
+                "chat-width-right"
+            };
+            div()
+                .id(id)
+                .absolute()
+                .top(px(0.))
+                .bottom(px(0.))
+                .w(px(6.))
+                .when(left_edge, |this| this.left(px(-3.)))
+                .when(!left_edge, |this| this.right(px(-3.)))
+                .cursor(CursorStyle::ResizeLeftRight)
+                .hover(|style| style.bg(colors.border_variant))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        let width = this
+                            .width_preview
+                            .unwrap_or(crate::settings::Settings::get(cx).chat_width);
+                        this.width_drag = Some((event.position.x, width, left_edge));
+                    }),
+                )
+        };
+
+        let width = self
+            .width_preview
+            .unwrap_or(crate::settings::Settings::get(cx).chat_width);
+        let view = cx.entity();
+        h_flex()
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            // The share is of the pane, and the spares beside the column split
+            // what is left: the column stays centered whatever the width.
+            .on_children_prepainted(move |bounds, _, cx| {
+                let pane: Pixels = bounds.iter().map(|bounds| bounds.size.width).sum();
+                view.update(cx, |this, _| this.pane_width = Some(pane));
+            })
+            // The grip only starts the drag: the pane is what the pointer stays
+            // over while the column changes width under it.
+            .on_mouse_move(
+                cx.listener(|this, event: &MouseMoveEvent, _, cx| this.drag_width(event, cx)),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.end_width_drag(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.end_width_drag(cx)),
+            )
+            .child(div().flex_1())
+            .child(
+                v_flex()
+                    .relative()
+                    .w(gpui::relative(width))
+                    .min_h(px(0.))
+                    .child(body)
+                    .child(self.render_composer(window, cx))
+                    .child(grip(true, cx))
+                    .child(grip(false, cx)),
+            )
+            .child(div().flex_1())
+            .into_any_element()
+    }
+
+    fn drag_width(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let (Some((start_x, start, left_edge)), Some(pane)) = (self.width_drag, self.pane_width)
+        else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.width_drag = None;
+            return;
+        }
+        if pane <= px(1.) {
+            return;
+        }
+        // Both edges move with the pointer, so the width changes by twice the
+        // distance the pointer travels.
+        let moved = f32::from(event.position.x - start_x) / f32::from(pane) * 2.;
+        let width = crate::settings::clamp_chat_width(if left_edge {
+            start - moved
+        } else {
+            start + moved
+        });
+        if self.width_preview != Some(width) {
+            self.width_preview = Some(width);
+            cx.notify();
+        }
+    }
+
+    fn end_width_drag(&mut self, cx: &mut Context<Self>) {
+        self.width_drag = None;
+        let Some(width) = self.width_preview.take() else {
+            return;
+        };
+        if width != crate::settings::Settings::get(cx).chat_width {
+            crate::settings::set(cx, "chat_width", json!(width));
+        }
+        cx.notify();
     }
 }
 
@@ -4305,8 +4423,7 @@ impl Render for ChatView {
             .text_size(px(crate::settings::Settings::get(cx).agent_text_size()))
             .line_height(px(crate::settings::Settings::get(cx).agent_line_height()))
             .children(self.render_connection_banner(cx))
-            .child(body)
-            .child(self.render_composer(window, cx))
+            .child(self.render_width_column(body, window, cx))
             .children(tree_overlay)
             .children(log_overlay)
             .children(find_bar)

@@ -11,10 +11,10 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, AnyView, App, ClickEvent, Context, ElementId, Entity, FocusHandle, Focusable,
-    FontWeight, KeyBinding, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    Pixels, Point, ScrollHandle, SharedString, StyleRefinement, Subscription, Task, Window,
-    WindowControlArea, actions, anchored, deferred, div, point, px,
+    AnyElement, AnyView, App, Bounds, ClickEvent, Context, CursorStyle, ElementId, Entity,
+    FocusHandle, Focusable, FontWeight, KeyBinding, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollHandle, SharedString, StyleRefinement,
+    Subscription, Task, Window, WindowControlArea, actions, anchored, deferred, div, point, px,
 };
 use serde_json::{Value, json};
 
@@ -101,8 +101,25 @@ const TERMINAL_DEFAULT_HEIGHT: f32 = 280.;
 const TERMINAL_MAX_SHARE: f32 = 0.75;
 const TERMINAL_HEADER_HEIGHT: f32 = 34.;
 const SETTINGS_FIELD_CONTEXT: &str = "SettingsField";
-/// The "Wide" choice of the chat width setting, in pixels.
-const WIDE_CONTENT_WIDTH: f32 = 1200.;
+/// Width of the chat width slider's track on the Settings page, and the
+/// diameter of its knob.
+const CHAT_WIDTH_TRACK: f32 = 180.;
+const KNOB: f32 = 14.;
+/// The preset a press at `x` on the chat width slider picks: the slider has
+/// three stops, and only the field or the chat's own edges set anything else.
+fn set_preset_width(x: Pixels, track: Bounds<Pixels>, cx: &mut Context<HubView>) {
+    let knob = f32::from(Settings::get(cx).scaled(KNOB));
+    let share = ((f32::from(x) - f32::from(track.left()) - knob / 2.)
+        / (f32::from(track.size.width) - knob).max(1.))
+        .clamp(0., 1.);
+    let width = settings::snap_chat_width(
+        settings::MIN_CHAT_WIDTH + share * (1. - settings::MIN_CHAT_WIDTH),
+    );
+    if (width - Settings::get(cx).chat_width).abs() > 0.0001 {
+        settings::set(cx, "chat_width", json!(width));
+    }
+}
+
 /// Height of the strip of open session tabs above the chat.
 const TAB_BAR_HEIGHT: f32 = 34.;
 const SESSIONS_PER_WORKSPACE: usize = 20;
@@ -286,6 +303,8 @@ enum UpdatePopover {
 struct SettingsPage {
     ui_font: Entity<TextInput>,
     code_font: Entity<TextInput>,
+    /// The chat width as the field shows it, e.g. "70%".
+    chat_width: Entity<TextInput>,
     /// Text and number fields of plugin settings, by settings.json key.
     plugin_fields: std::collections::HashMap<String, Entity<TextInput>>,
 }
@@ -4138,6 +4157,11 @@ impl HubView {
             self.settings_page = Some(SettingsPage {
                 ui_font: text_field(settings.ui_font_family.clone(), ".SystemUIFont", cx),
                 code_font: text_field(settings.buffer_font_family.clone(), "JetBrains Mono NL", cx),
+                chat_width: text_field(
+                    settings::chat_width_label(settings.chat_width).into(),
+                    "70%",
+                    cx,
+                ),
                 plugin_fields: Default::default(),
             });
             self.ensure_plugin_fields(cx);
@@ -4246,17 +4270,57 @@ impl HubView {
         }
     }
 
+    /// The width typed into the Settings page field: percent, or a share.
+    fn commit_chat_width(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = &self.settings_page else {
+            return;
+        };
+        let typed = settings::parse_chat_width(&page.chat_width.read(cx).text());
+        let current = Settings::get(cx).chat_width;
+        if let Some(width) = typed
+            && width != current
+        {
+            settings::set(cx, "chat_width", json!(width));
+        }
+        // Show what it settled on, also when the text was not a width. The
+        // setting itself may only reach the app on its next poll, so label the
+        // width that was typed, not the one still in memory.
+        let label = settings::chat_width_label(typed.unwrap_or(current));
+        page.chat_width
+            .update(cx, |input, cx| input.set_text(label, cx));
+    }
+
     /// Zed-style settings: each row explains a setting and changes it in
     /// place; the JSON file stays the source of truth and is one click away.
-    fn render_settings_page(&self, page: &SettingsPage, cx: &mut Context<Self>) -> AnyElement {
+    fn render_settings_page(
+        &self,
+        page: &SettingsPage,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let colors = cx.theme().colors.clone();
         let current = Settings::get(cx).clone();
+        // The field follows the width, except while someone types into it.
+        let focused = {
+            let input = page.chat_width.read(cx);
+            input.focus_handle(cx).is_focused(window)
+        };
+        if !focused {
+            let label = settings::chat_width_label(current.chat_width);
+            if page.chat_width.read(cx).text().as_ref() != label {
+                page.chat_width
+                    .update(cx, |input, cx| input.set_text(label, cx));
+            }
+        }
         let file = cx.global::<settings::SettingsFile>();
         let path = file.path.clone();
         let error = file.error.clone();
 
         let row = |title: SharedString, description: SharedString, control: AnyElement| {
             h_flex()
+                // A control that no longer fits beside the text drops below it
+                // instead of running past the edge (a large ui_scale, a narrow page).
+                .flex_wrap()
                 .gap(px(24.))
                 .py(px(12.))
                 .border_b_1()
@@ -4368,27 +4432,97 @@ impl HubView {
             .collect(),
             cx,
         );
-        let width_control = segmented(
-            "content_max_width",
-            vec![
-                (
-                    json!(settings::DEFAULT_CONTENT_WIDTH),
-                    "Standard",
-                    current.content_max_width == Some(settings::DEFAULT_CONTENT_WIDTH),
-                ),
-                (
-                    json!(WIDE_CONTENT_WIDTH),
-                    "Wide",
-                    current.content_max_width == Some(WIDE_CONTENT_WIDTH),
-                ),
-                (
-                    json!(settings::CONTENT_WIDTH_FULL),
-                    "Full",
-                    current.content_max_width.is_none(),
-                ),
-            ],
-            cx,
-        );
+        // The slider has three stops, a third, a half and all of it; any other
+        // width comes from the field here or from dragging the chat's edges.
+        let width_control = {
+            let track: Rc<Cell<Bounds<Pixels>>> = Rc::new(Cell::new(Bounds::default()));
+            let (knob_size, track_width) = (
+                Settings::get(cx).scaled(KNOB),
+                Settings::get(cx).scaled(CHAT_WIDTH_TRACK),
+            );
+            let (knob_size, track_width) = (f32::from(knob_size), f32::from(track_width));
+            let knob =
+                (current.chat_width - settings::MIN_CHAT_WIDTH) / (1. - settings::MIN_CHAT_WIDTH);
+            let knob = knob.clamp(0., 1.);
+            let travel = (track_width - knob_size).max(1.);
+            let measure = track.clone();
+            let slider = div()
+                .id("chat-width-slider")
+                .relative()
+                .h(px(knob_size + 8.))
+                .w(px(track_width))
+                .cursor(CursorStyle::PointingHand)
+                .on_mouse_down(MouseButton::Left, {
+                    let track = track.clone();
+                    cx.listener(move |_, event: &MouseDownEvent, _, cx| {
+                        set_preset_width(event.position.x, track.get(), cx)
+                    })
+                })
+                .on_mouse_move({
+                    let track = track.clone();
+                    cx.listener(move |_, event: &MouseMoveEvent, _, cx| {
+                        if event.pressed_button == Some(MouseButton::Left) {
+                            set_preset_width(event.position.x, track.get(), cx)
+                        }
+                    })
+                })
+                .child(
+                    div()
+                        .absolute()
+                        .top(px((knob_size + 8. - 4.) / 2.))
+                        .left(px(knob_size / 2.))
+                        .right(px(knob_size / 2.))
+                        .h(px(4.))
+                        .rounded_full()
+                        .bg(colors.element_background),
+                )
+                .children([0., 0.25, 1.].map(|step| {
+                    div()
+                        .absolute()
+                        .top(px((knob_size + 8. - 4.) / 2.))
+                        .left(px(KNOB / 2. + step * travel - 2.))
+                        .size(px(4.))
+                        .rounded_full()
+                        .bg(colors.border)
+                }))
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(4.))
+                        .left(px(knob * travel))
+                        .size(px(knob_size))
+                        .rounded_full()
+                        .bg(colors.elevated_surface_background)
+                        .border_1()
+                        .border_color(colors.border),
+                );
+            let field = div()
+                .w(Settings::get(cx).scaled(64.))
+                .overflow_hidden()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(colors.border)
+                .bg(colors.editor_background)
+                .key_context(SETTINGS_FIELD_CONTEXT)
+                .on_action(
+                    cx.listener(|this, _: &crate::chat::Submit, _, cx| this.commit_chat_width(cx)),
+                )
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| this.commit_chat_width(cx)))
+                .child(page.chat_width.clone());
+            h_flex()
+                .gap(px(10.))
+                .items_center()
+                // The slider measures itself once painted: the press maps a
+                // pointer position to a share of the track.
+                .on_children_prepainted(move |bounds, _, _| {
+                    if let Some(bounds) = bounds.first() {
+                        measure.set(*bounds)
+                    }
+                })
+                .child(slider)
+                .child(field)
+                .into_any_element()
+        };
 
         let user_themes = cx.global::<settings::UserThemes>();
         let themes_directory = user_themes.directory.clone();
@@ -4719,13 +4853,8 @@ impl HubView {
                     ))
                     .child(row(
                         "Chat width".into(),
-                        match current.content_max_width {
-                            Some(width) => format!(
-                                "Messages and the message field are at most {width} px wide. Another width can be set in settings.json."
-                            ),
-                            None => "Messages and the message field use the whole width of the window.".to_string(),
-                        }
-                        .into(),
+                        "How much of its room the chat takes: the messages and the message field are centered in a column of this width. Drag the edges of the chat, type a share here, or move the slider, which jumps to a third, a half or all of it."
+                            .into(),
                         width_control,
                     ))
                     .child(group("Fonts".into()))
@@ -5860,7 +5989,7 @@ impl Render for HubView {
             None
         };
         let main = if let Some(page) = &self.settings_page {
-            self.render_settings_page(page, cx)
+            self.render_settings_page(page, window, cx)
         } else if let Some(search_page) = search_page {
             search_page
         } else {
