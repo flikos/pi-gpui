@@ -1,6 +1,7 @@
 mod attachments;
 #[cfg(all(debug_assertions, target_os = "macos"))]
 mod automation;
+mod browser;
 mod chat;
 mod checkpoint;
 mod diff;

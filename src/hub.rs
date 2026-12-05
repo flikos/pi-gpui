@@ -18,6 +18,7 @@ use gpui::{
 };
 use serde_json::{Value, json};
 
+use crate::browser::BrowserView;
 use crate::chat::{ChatEvent, ChatStatus, ChatView, DetailsExpanded};
 use crate::diff::DiffPanel;
 use crate::dock::{DockSide, Docks, PanelKind, right_share};
@@ -480,6 +481,7 @@ pub struct HubView {
     files_panel: Entity<FilesPanel>,
     /// The File tab: one file of the project, highlighted.
     file_view: Entity<file_view::FileView>,
+    browser: Entity<BrowserView>,
     /// Right-click menu of a side panel.
     panel_menu: Option<PanelMenu>,
     /// Branch menu of the title bar.
@@ -645,6 +647,7 @@ impl HubView {
         .detach();
         let files_panel = cx.new(FilesPanel::new);
         let file_view = cx.new(file_view::FileView::new);
+        let browser = cx.new(BrowserView::new);
         cx.subscribe_in(
             &files_panel,
             window,
@@ -717,6 +720,7 @@ impl HubView {
             diff_panel,
             files_panel,
             file_view,
+            browser,
             panel_menu: None,
             branch_menu: None,
             branch_chip_left: Rc::new(Cell::new(TRAFFIC_LIGHT_PADDING)),
@@ -2063,6 +2067,9 @@ impl HubView {
                 .cached(StyleRefinement::default().size_full())
                 .into_any_element(),
             PanelKind::Overview => self.render_overview(cx),
+            PanelKind::Browser => AnyView::from(self.browser.clone())
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element(),
         };
         let body = v_flex()
             .size_full()
@@ -2905,7 +2912,7 @@ impl HubView {
                 self.refresh_diff(cx);
                 self.refresh_scripts(cx);
             }
-            PanelKind::Sessions => {}
+            PanelKind::Sessions | PanelKind::Browser => {}
         }
         cx.notify();
     }
@@ -5976,6 +5983,17 @@ impl Render for HubView {
         }
         let colors = cx.theme().colors.clone();
         let viewport = f32::from(window.viewport_size().width);
+        // A native web view draws over everything gpui draws, so it steps
+        // behind the menus, the palette and the shortcuts sheet.
+        let covered = self.session_menu.is_some()
+            || self.panel_menu.is_some()
+            || self.branch_menu.is_some()
+            || self.app_menu.is_some()
+            || self.open_in_menu.is_some()
+            || self.palette.is_some()
+            || self.shortcuts_open;
+        self.browser
+            .update(cx, |browser, _| browser.set_covered(covered));
         self.animation.set_active(self.sidebar_is_animating(cx), cx);
 
         let notice = self.notice.clone().map(|(message, color)| {

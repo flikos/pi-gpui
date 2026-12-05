@@ -13,15 +13,17 @@ pub enum PanelKind {
     File,
     Diff,
     Overview,
+    Browser,
 }
 
 impl PanelKind {
-    pub const ALL: [PanelKind; 5] = [
+    pub const ALL: [PanelKind; 6] = [
         PanelKind::Sessions,
         PanelKind::Files,
         PanelKind::File,
         PanelKind::Diff,
         PanelKind::Overview,
+        PanelKind::Browser,
     ];
 
     fn key(self) -> &'static str {
@@ -31,6 +33,7 @@ impl PanelKind {
             PanelKind::File => "file",
             PanelKind::Diff => "diff",
             PanelKind::Overview => "overview",
+            PanelKind::Browser => "browser",
         }
     }
 
@@ -45,6 +48,7 @@ impl PanelKind {
             PanelKind::File => "File",
             PanelKind::Diff => "Changes",
             PanelKind::Overview => "Overview",
+            PanelKind::Browser => "Browser",
         }
     }
 
@@ -55,6 +59,7 @@ impl PanelKind {
             PanelKind::File => IconName::File,
             PanelKind::Diff => IconName::Diff,
             PanelKind::Overview => IconName::Info,
+            PanelKind::Browser => IconName::Eye,
         }
     }
 }
@@ -143,6 +148,7 @@ impl Default for Docks {
                     PanelKind::File,
                     PanelKind::Diff,
                     PanelKind::Overview,
+                    PanelKind::Browser,
                 ],
                 active: Some(PanelKind::Files),
                 open: false,
@@ -308,6 +314,7 @@ mod tests {
                 PanelKind::File,
                 PanelKind::Diff,
                 PanelKind::Overview,
+                PanelKind::Browser,
                 PanelKind::Sessions
             ]
         );
@@ -395,7 +402,12 @@ mod tests {
         assert_eq!(docks.left.active, Some(PanelKind::Files));
         assert_eq!(
             docks.right.panels,
-            vec![PanelKind::File, PanelKind::Diff, PanelKind::Overview]
+            vec![
+                PanelKind::File,
+                PanelKind::Diff,
+                PanelKind::Overview,
+                PanelKind::Browser
+            ]
         );
         // The saved dock had no active panel, so it takes the first one.
         assert_eq!(docks.right.active, Some(PanelKind::File));
@@ -409,7 +421,8 @@ mod tests {
                 PanelKind::Files,
                 PanelKind::File,
                 PanelKind::Diff,
-                PanelKind::Overview
+                PanelKind::Overview,
+                PanelKind::Browser
             ]
         );
     }
