@@ -4261,6 +4261,7 @@ impl HubView {
                 .child(
                     v_flex()
                         .flex_1()
+                        .flex_basis(px(200.))
                         // A wide control (many themes) must not squeeze the
                         // text into a column of single letters.
                         .min_w(px(160.))
@@ -4272,7 +4273,8 @@ impl HubView {
                                 .color(Color::Muted),
                         ),
                 )
-                .child(div().min_w(px(0.)).child(control))
+                // Not shrinkable: its real width decides whether it wraps below.
+                .child(div().flex_none().child(control))
                 .into_any_element()
         };
         let group = |title: SharedString| {
@@ -4407,7 +4409,9 @@ impl HubView {
             h_flex()
                 .flex_wrap()
                 .min_w(px(0.))
-                .max_w(px(320.))
+                // Room for a few theme names; the row width decides the rest,
+                // so the buttons beside it always fit.
+                .max_w(Settings::get(cx).scaled(320.))
                 .p(px(2.))
                 .gap(px(2.))
                 .rounded(px(7.))
@@ -4439,16 +4443,25 @@ impl HubView {
                                 settings::set(cx, "theme", json!(name.to_string()));
                             })
                         })
-                        .child(Label::new(name).size(LabelSize::Small).color(if selected {
-                            Color::Default
-                        } else {
-                            Color::Muted
-                        }))
+                        .child(
+                            div().min_w(px(0.)).child(
+                                Label::new(name)
+                                    .size(LabelSize::Small)
+                                    .truncate()
+                                    .color(if selected {
+                                        Color::Default
+                                    } else {
+                                        Color::Muted
+                                    }),
+                            ),
+                        )
                 }))
         });
         let custom_control = h_flex()
             .flex_wrap()
             .justify_end()
+            .min_w(px(0.))
+            .max_w(gpui::relative(1.))
             .gap(px(6.))
             .children(custom_chips)
             .child(
@@ -4496,7 +4509,12 @@ impl HubView {
                                 .size(IconSize::XSmall)
                                 .color(Color::Warning),
                         )
-                        .child(Label::new(problem).size(LabelSize::Small))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(Label::new(problem).size(LabelSize::Small)),
+                        )
                 }))
         });
 
@@ -4507,7 +4525,7 @@ impl HubView {
                     settings::set(cx, key, json!(next as u64));
                 }
             };
-            let _ = cx;
+            let width = Settings::get(cx).scaled(44.);
             h_flex()
                 .gap(px(4.))
                 .child(
@@ -4520,7 +4538,7 @@ impl HubView {
                 )
                 .child(
                     div()
-                        .w(px(44.))
+                        .w(width)
                         .flex()
                         .justify_center()
                         .child(Label::new(format!("{} px", value as u64))),
@@ -4551,7 +4569,7 @@ impl HubView {
                 )
                 .child(
                     div()
-                        .w(px(44.))
+                        .w(Settings::get(cx).scaled(44.))
                         .flex()
                         .justify_center()
                         .child(Label::new(format!("{}%", (value * 100.).round() as u64))),
@@ -4567,6 +4585,7 @@ impl HubView {
         let field = |key: &'static str, input: &Entity<TextInput>, cx: &mut Context<Self>| {
             div()
                 .w(px(220.))
+                .overflow_hidden()
                 .rounded(px(6.))
                 .border_1()
                 .border_color(colors.border)
@@ -4644,10 +4663,12 @@ impl HubView {
                 .bg(colors.error_background)
                 .child(Icon::new(IconName::Warning).size(IconSize::XSmall).color(Color::Error))
                 .child(
-                    Label::new(format!(
-                        "settings.json could not be read, the previous settings stay in effect: {error}"
-                    ))
-                    .size(LabelSize::Small),
+                    div().flex_1().min_w(px(0.)).child(
+                        Label::new(format!(
+                            "settings.json could not be read, the previous settings stay in effect: {error}"
+                        ))
+                        .size(LabelSize::Small),
+                    ),
                 )
         });
 
@@ -4780,6 +4801,8 @@ impl HubView {
                     .into_any_element()
             }
             SettingKind::Select(options) => h_flex()
+                .flex_wrap()
+                .min_w(px(0.))
                 .p(px(2.))
                 .gap(px(2.))
                 .rounded(px(7.))
@@ -4833,6 +4856,7 @@ impl HubView {
                 let submit_key = key.clone();
                 div()
                     .w(width)
+                    .overflow_hidden()
                     .rounded(px(6.))
                     .border_1()
                     .border_color(colors.border)
