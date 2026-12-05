@@ -2,9 +2,12 @@
 //! thoughts and tool output in the transcript. Plain GPUI text cannot be
 //! selected, so this element shapes and paints its text itself.
 //!
-//! A selection lives inside one block (one message, one thought...). It is
-//! stored in a shared [`TextSelection`] entity rather than in the element, so
-//! it survives the virtualized list re-creating rows while scrolling.
+//! One selection spans blocks: it starts in the block where the drag began and
+//! ends in the block under the pointer, highlighting the blocks in between
+//! whole. Blocks are ordered by the numbers in their key (`{row}:md3.1`), which
+//! is the order the transcript paints them in. The selection lives in a shared
+//! [`TextSelection`] entity rather than in the element, so it survives the
+//! virtualized list re-creating rows while scrolling.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -34,11 +37,24 @@ pub struct SpanStyle {
     pub link: Option<SharedString>,
 }
 
+/// One end of a selection: the block it is in, and a byte offset in the text.
+#[derive(Clone)]
+struct Endpoint {
+    order: Vec<u64>,
+    key: SharedString,
+    offset: usize,
+}
+
+impl Endpoint {
+    fn is_in(&self, key: &SharedString) -> bool {
+        &self.key == key
+    }
+}
+
 pub struct TextSelection {
-    block: Option<SharedString>,
-    text: SharedString,
-    anchor: usize,
-    head: usize,
+    /// Where the drag started and where the pointer is now.
+    anchor: Option<Endpoint>,
+    head: Option<Endpoint>,
     dragging: bool,
     /// Receives keyboard focus on selection, so Copy reaches the owning view.
     copy_focus: FocusHandle,
@@ -47,19 +63,21 @@ pub struct TextSelection {
     /// Find in chat: the query and the row of the current match. Blocks
     /// keyed `<row>:user` or `<row>:md…` highlight it.
     find: Option<(SharedString, Option<usize>)>,
+    /// Text of every block painted in the last frame, in document order. Copy
+    /// reads it: only painted blocks are known, and only they can be selected.
+    blocks: Vec<(Vec<u64>, SharedString)>,
 }
 
 impl TextSelection {
     pub fn new(copy_focus: FocusHandle) -> Self {
         Self {
-            block: None,
-            text: SharedString::default(),
-            anchor: 0,
-            head: 0,
+            anchor: None,
+            head: None,
             dragging: false,
             copy_focus,
             link_base: None,
             find: None,
+            blocks: Vec::new(),
         }
     }
 
@@ -76,39 +94,143 @@ impl TextSelection {
     }
 
     pub fn selected_text(&self) -> Option<String> {
-        let range = self.range();
-        (!range.is_empty())
-            .then(|| self.text.get(range).map(str::to_string))
-            .flatten()
+        let (Some(anchor), Some(head)) = (&self.anchor, &self.head) else {
+            return None;
+        };
+        picked_text(&self.blocks, anchor, head)
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
-        if self.block.take().is_some() {
+        if self.anchor.take().is_some() {
+            self.head = None;
             self.dragging = false;
             cx.notify();
         }
     }
 
-    fn range(&self) -> Range<usize> {
-        self.anchor.min(self.head)..self.anchor.max(self.head)
+    /// Records the text of a block painted this frame, for Copy.
+    fn see(&mut self, order: Vec<u64>, text: SharedString) {
+        match self.blocks.iter_mut().find(|(seen, _)| *seen == order) {
+            Some(seen) => seen.1 = text,
+            None => self.blocks.push((order, text)),
+        }
+        self.blocks.sort_by(|left, right| left.0.cmp(&right.0));
     }
 
-    fn range_in(&self, key: &SharedString) -> Option<Range<usize>> {
-        (self.block.as_ref() == Some(key)).then(|| self.range())
-    }
-
-    fn begin(&mut self, key: SharedString, text: SharedString, offset: usize, clicks: usize) {
+    fn begin(
+        &mut self,
+        order: Vec<u64>,
+        key: SharedString,
+        text: SharedString,
+        offset: usize,
+        clicks: usize,
+    ) {
         let range = match clicks {
             2 => word_range_at(&text, offset),
             3.. => paragraph_range_at(&text, offset),
             _ => offset..offset,
         };
-        self.block = Some(key);
-        self.text = text;
-        self.anchor = range.start;
-        self.head = range.end;
+        self.anchor = Some(Endpoint {
+            order: order.clone(),
+            key: key.clone(),
+            offset: range.start,
+        });
+        self.head = Some(Endpoint {
+            order,
+            key,
+            offset: range.end,
+        });
         self.dragging = clicks == 1;
     }
+
+    /// Moves the far end of the selection into `key`, at `offset`; `true` when
+    /// it moved.
+    fn extend(&mut self, order: Vec<u64>, key: SharedString, offset: usize) -> bool {
+        if !self.dragging {
+            return false;
+        }
+        let Some(head) = &mut self.head else {
+            return false;
+        };
+        if head.order == order && head.offset == offset && head.is_in(&key) {
+            return false;
+        }
+        head.order = order;
+        head.key = key;
+        head.offset = offset;
+        true
+    }
+
+    /// The part of the block at `order` the selection covers, if any.
+    fn range_in(&self, order: &[u64], len: usize) -> Option<Range<usize>> {
+        let (Some(anchor), Some(head)) = (&self.anchor, &self.head) else {
+            return None;
+        };
+        range_for(order, len, anchor, head)
+    }
+
+    fn is_empty(&self) -> bool {
+        match (&self.anchor, &self.head) {
+            (Some(anchor), Some(head)) => {
+                anchor.order == head.order && anchor.offset == head.offset
+            }
+            _ => true,
+        }
+    }
+}
+
+/// The numbers a block's key carries, in order: `7:md3.1` is `[7, 3, 1]`.
+/// Blocks sort by them, which is the order the transcript paints them in.
+fn key_order(key: &str) -> Vec<u64> {
+    key.split(|character: char| !character.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .map(|part| part.parse().unwrap_or_default())
+        .collect()
+}
+
+/// The part of one block that belongs to the selection between `anchor` and
+/// `head`: the start block up to its end, the blocks in between whole, the end
+/// block from its start.
+fn range_for(
+    order: &[u64],
+    len: usize,
+    anchor: &Endpoint,
+    head: &Endpoint,
+) -> Option<Range<usize>> {
+    let (start, end) =
+        if (anchor.order.as_slice(), anchor.offset) <= (head.order.as_slice(), head.offset) {
+            (anchor, head)
+        } else {
+            (head, anchor)
+        };
+    let first = start.order.as_slice();
+    let last = end.order.as_slice();
+    match (order == first, order == last) {
+        (true, true) => Some(start.offset.min(len)..end.offset.min(len)),
+        (true, false) => Some(start.offset.min(len)..len),
+        (false, true) => Some(0..end.offset.min(len)),
+        (false, false) if first < order && order < last => Some(0..len),
+        _ => None,
+    }
+}
+
+/// The text under the selection, one block per line, as the painted blocks
+/// hold it.
+fn picked_text(
+    blocks: &[(Vec<u64>, SharedString)],
+    anchor: &Endpoint,
+    head: &Endpoint,
+) -> Option<String> {
+    let mut picked = Vec::new();
+    for (order, text) in blocks {
+        let Some(range) = range_for(order, text.len(), anchor, head) else {
+            continue;
+        };
+        if !range.is_empty() {
+            picked.push(&text[range]);
+        }
+    }
+    (!picked.is_empty()).then(|| picked.join("\n"))
 }
 
 pub struct SelectableText {
@@ -436,6 +558,11 @@ impl Element for SelectableText {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         let wrap_width = (!self.no_wrap).then_some(bounds.size.width);
         let layout = self.shape(wrap_width, window, cx).map(Rc::new);
+        // Painted blocks are the ones a selection can cover and Copy can read.
+        let order = key_order(&self.key);
+        let text = self.text.clone();
+        self.selection
+            .update(cx, |state, _| state.see(order.clone(), text));
         let mut selections = Vec::new();
         if let Some(layout) = &layout {
             let state = self.selection.read(cx);
@@ -449,8 +576,7 @@ impl Element for SelectableText {
                     selections.extend(range_quads(layout, bounds, &self.text, range, color));
                 }
             }
-            if let Some(range) = state.range_in(&self.key) {
-                let range = range.start.min(self.text.len())..range.end.min(self.text.len());
+            if let Some(range) = state.range_in(&order, self.text.len()) {
                 let color = cx.theme().colors.info.opacity(0.3);
                 selections.extend(range_quads(layout, bounds, &self.text, range, color));
             }
@@ -510,10 +636,12 @@ impl Element for SelectableText {
         let selection = self.selection.clone();
         let key = self.key.clone();
         let text = self.text.clone();
+        let order = key_order(&self.key);
         window.on_mouse_event({
-            let layout = layout.clone();
+            let (layout, hitbox) = (layout.clone(), hitbox.clone());
             let selection = selection.clone();
             let key = key.clone();
+            let order = order.clone();
             move |event: &MouseDownEvent, phase, window, cx| {
                 if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
                     return;
@@ -521,16 +649,22 @@ impl Element for SelectableText {
                 if hitbox.is_hovered(window) {
                     let offset = layout.offset_for_position(event.position - origin);
                     let focus = selection.update(cx, |selection, cx| {
-                        selection.begin(key.clone(), text.clone(), offset, event.click_count);
+                        selection.begin(
+                            order.clone(),
+                            key.clone(),
+                            text.clone(),
+                            offset,
+                            event.click_count,
+                        );
                         cx.notify();
                         selection.copy_focus.clone()
                     });
                     window.focus(&focus, cx);
                 } else {
-                    // A click elsewhere ends this block's selection. If the click
-                    // started a selection in another block, that block owns it now.
+                    // A click elsewhere ends the selection this block holds.
                     selection.update(cx, |selection, cx| {
-                        if selection.block.as_ref() == Some(&key) {
+                        let owns = |end: &Option<Endpoint>| end.as_ref().is_some_and(|end| end.is_in(&key));
+                        if owns(&selection.anchor) || owns(&selection.head) {
                             selection.clear(cx);
                         }
                     });
@@ -541,23 +675,28 @@ impl Element for SelectableText {
             let layout = layout.clone();
             let selection = selection.clone();
             let key = key.clone();
-            move |event: &MouseMoveEvent, phase, _window, cx| {
+            let order = order.clone();
+            move |event: &MouseMoveEvent, phase, window, cx| {
                 if phase != DispatchPhase::Bubble {
                     return;
                 }
-                let dragging_here = {
+                let head_here = {
                     let selection = selection.read(cx);
-                    selection.dragging && selection.block.as_ref() == Some(&key)
+                    selection.dragging
+                        && selection.head.as_ref().is_some_and(|head| head.is_in(&key))
                 };
-                if dragging_here {
-                    let offset = layout.offset_for_position(event.position - origin);
-                    selection.update(cx, |selection, cx| {
-                        if selection.head != offset {
-                            selection.head = offset;
-                            cx.notify();
-                        }
-                    });
+                // The block under the pointer takes the far end of the
+                // selection; the block that holds it keeps following the
+                // pointer past its own edges.
+                if !head_here && !hitbox.is_hovered(window) {
+                    return;
                 }
+                let offset = layout.offset_for_position(event.position - origin);
+                selection.update(cx, |selection, cx| {
+                    if selection.extend(order.clone(), key.clone(), offset) {
+                        cx.notify();
+                    }
+                });
             }
         });
         let links: Vec<(Range<usize>, SharedString)> = self
@@ -571,8 +710,9 @@ impl Element for SelectableText {
                 return;
             }
             let clicked = selection.update(cx, |selection, _| {
-                let owned = selection.block.as_ref() == Some(&key);
-                let clicked = owned && selection.dragging && selection.range().is_empty();
+                let owns = |end: &Option<Endpoint>| end.as_ref().is_some_and(|end| end.is_in(&key));
+                let owned = owns(&selection.anchor) || owns(&selection.head);
+                let clicked = owned && selection.dragging && selection.is_empty();
                 if owned {
                     selection.dragging = false;
                 }
@@ -780,5 +920,84 @@ mod link_tests {
         assert_eq!(find_offsets("Café cafe CAFE", "cafe"), [6, 11]);
         assert_eq!(find_offsets("aaaa", "aa"), [0, 2]);
         assert!(find_offsets("abc", "").is_empty());
+    }
+}
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    fn end(order: &[u64], offset: usize) -> Endpoint {
+        Endpoint {
+            order: order.to_vec(),
+            key: SharedString::from(format!("{order:?}")),
+            offset,
+        }
+    }
+
+    fn block(order: &[u64], text: &str) -> (Vec<u64>, SharedString) {
+        (order.to_vec(), SharedString::from(text))
+    }
+
+    #[test]
+    fn keys_order_by_the_numbers_they_carry() {
+        assert_eq!(key_order("7:md3.1"), [7, 3, 1]);
+        assert_eq!(key_order("7:user"), [7]);
+        assert_eq!(key_order("dlg:plain"), Vec::<u64>::new());
+        // Row 10 comes after row 9, and `md10` after `md2`, unlike as text.
+        assert!(key_order("9:md2") < key_order("9:md10"));
+        assert!(key_order("9:md2") < key_order("10:md0"));
+    }
+
+    #[test]
+    fn a_selection_covers_the_blocks_between_its_ends() {
+        let anchor = end(&[1, 0], 4);
+        let head = end(&[1, 2], 3);
+        // The start block runs to its end, the middle one is whole, the end
+        // block starts at zero; blocks outside the range stay unselected.
+        assert_eq!(range_for(&[1, 0], 10, &anchor, &head), Some(4..10));
+        assert_eq!(range_for(&[1, 1], 7, &anchor, &head), Some(0..7));
+        assert_eq!(range_for(&[1, 2], 10, &anchor, &head), Some(0..3));
+        assert_eq!(range_for(&[1, 3], 10, &anchor, &head), None);
+        assert_eq!(range_for(&[0, 0], 10, &anchor, &head), None);
+    }
+
+    #[test]
+    fn a_drag_upwards_selects_the_same_blocks() {
+        let anchor = end(&[1, 2], 3);
+        let head = end(&[1, 0], 4);
+        assert_eq!(range_for(&[1, 0], 10, &anchor, &head), Some(4..10));
+        assert_eq!(range_for(&[1, 2], 10, &anchor, &head), Some(0..3));
+    }
+
+    #[test]
+    fn one_block_keeps_both_ends() {
+        let anchor = end(&[1, 0], 2);
+        let head = end(&[1, 0], 5);
+        assert_eq!(range_for(&[1, 0], 10, &anchor, &head), Some(2..5));
+        assert_eq!(range_for(&[1, 0], 3, &anchor, &head), Some(2..3));
+    }
+
+    #[test]
+    fn copy_joins_the_blocks_one_per_line() {
+        let blocks = [
+            block(&[1, 0], "first paragraph"),
+            block(&[1, 1], "second"),
+            block(&[1, 2], "third"),
+            block(&[1, 3], "not selected"),
+        ];
+        let anchor = end(&[1, 0], 6);
+        let head = end(&[1, 2], 5);
+        assert_eq!(
+            picked_text(&blocks, &anchor, &head).as_deref(),
+            Some("paragraph\nsecond\nthird")
+        );
+    }
+
+    #[test]
+    fn a_click_selects_nothing_and_copies_nothing() {
+        let blocks = [block(&[1, 0], "text")];
+        let anchor = end(&[1, 0], 2);
+        let head = end(&[1, 0], 2);
+        assert_eq!(picked_text(&blocks, &anchor, &head), None);
     }
 }
