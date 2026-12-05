@@ -4157,8 +4157,10 @@ impl ChatView {
                 .top(px(0.))
                 .bottom(px(0.))
                 .w(px(6.))
-                .when(left_edge, |this| this.left(px(-3.)))
-                .when(!left_edge, |this| this.right(px(-3.)))
+                // Inside the column, not across its edge: the dock's resize
+                // handle owns the border, and this one must not steal the grab.
+                .when(left_edge, |this| this.left(px(0.)))
+                .when(!left_edge, |this| this.right(px(0.)))
                 .cursor(CursorStyle::ResizeLeftRight)
                 .hover(|style| style.bg(colors.border_variant))
                 .on_mouse_down(

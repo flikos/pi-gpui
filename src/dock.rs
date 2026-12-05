@@ -106,11 +106,18 @@ pub const CHAT_MIN_SHARE: f32 = 0.40;
 /// The right dock's narrowest, as a share of the window.
 pub const RIGHT_MIN_SHARE: f32 = 0.14;
 
-/// The right dock's share of the window: a fifth beside the left dock, so the
-/// chat keeps 60%, and half alone.
-pub fn right_share(preference: f32, left_shown: bool) -> f32 {
-    let cap = if left_shown { 0.20 } else { 0.50 };
-    preference.clamp(RIGHT_MIN_SHARE, cap)
+/// The right dock's share of the window: half of what the left dock leaves,
+/// cut so the chat keeps `CHAT_MIN_SHARE` — otherwise dragging the right dock
+/// wide would trip the rule that hides the left one mid-drag. Alone it takes
+/// half the window.
+pub fn right_share(preference: f32, viewport: f32, left_shown: bool) -> f32 {
+    let cap = if left_shown {
+        let left = (LEFT_WIDTH / viewport.max(1.)).min(1.);
+        ((1. - left) / 2.).min(1. - CHAT_MIN_SHARE - left)
+    } else {
+        0.50
+    };
+    preference.min(cap).max(RIGHT_MIN_SHARE)
 }
 
 impl Dock {
@@ -207,7 +214,7 @@ impl Docks {
         if !self.right.is_shown() {
             return 0.;
         }
-        right_share(self.right.share, left_shown) * viewport
+        right_share(self.right.share, viewport, left_shown) * viewport
     }
 
     pub fn is_visible(&self, kind: PanelKind) -> bool {
@@ -341,11 +348,15 @@ mod tests {
     }
 
     #[test]
-    fn the_right_dock_takes_a_fifth_beside_the_sidebar_and_half_alone() {
+    fn the_right_dock_takes_half_of_what_the_sidebar_leaves() {
         let mut docks = Docks::default();
         docks.right.open = true;
         docks.right.share = 1.;
-        assert_eq!(docks.widths(2000.).1, 400.);
+        // 2000 px: the sidebar takes 300, and half of the rest is 850. The chat
+        // keeps 40%, which is more than the other half would leave... it does
+        // not: 2000 - 300 - 850 = 850, so the half rule and the floor agree.
+        assert_eq!(docks.widths(2000.).1, 850.);
+        // Alone, the right dock takes half the window.
         docks.left.open = false;
         assert_eq!(docks.widths(2000.).1, 1000.);
     }
@@ -357,11 +368,11 @@ mod tests {
         docks.right.open = true;
         docks.right.share = 0.5;
         assert_eq!(docks.widths(2000.).1, 1000.);
-        // The sidebar takes its room back: the right dock draws a fifth but
-        // keeps the half the user picked, and shows all of it when the sidebar
-        // goes.
+        // The sidebar takes its room back: the right dock draws half of what is
+        // left but keeps the half the user picked, and shows all of it when the
+        // sidebar goes.
         docks.left.open = true;
-        assert_eq!(docks.widths(2000.).1, 400.);
+        assert_eq!(docks.widths(2000.).1, 850.);
         assert_eq!(docks.right.share, 0.5);
         docks.left.open = false;
         assert_eq!(docks.widths(2000.).1, 1000.);
@@ -372,13 +383,14 @@ mod tests {
         let mut docks = Docks::default();
         docks.right.open = true;
         docks.right.share = 0.2;
-        // 2000 px: the chat keeps 1300, far over its 40%, so the sidebar stays.
+        // 2000 px: the chat keeps more than its 40%, so the sidebar stays.
         assert_eq!(docks.widths(2000.), (LEFT_WIDTH, 400.));
-        // 700 px: 700 - 300 - 140 leaves the chat 260, under 280 (40%).
-        assert_eq!(docks.widths(700.), (0., 140.));
-        // Widened to half: the right dock is alone and may keep its preference.
+        // 600 px: even the right dock's minimum would leave 216 px of chat,
+        // under the 240 px the chat wants, so the sidebar steps aside.
+        assert_eq!(docks.widths(600.), (0., 120.));
+        // Widened to half: alone, the right dock may take its preference.
         docks.right.share = 0.5;
-        assert_eq!(docks.widths(700.), (0., 350.));
+        assert_eq!(docks.widths(600.), (0., 300.));
     }
 
     #[test]

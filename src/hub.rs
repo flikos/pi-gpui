@@ -6240,7 +6240,7 @@ impl Render for HubView {
                     DockSide::Right => viewport - x,
                 };
                 let left_shown = this.docks.left.is_shown();
-                this.docks.right.share = right_share(width / viewport, left_shown);
+                this.docks.right.share = right_share(width / viewport, viewport, left_shown);
                 cx.notify();
             }))
             .on_mouse_up(
