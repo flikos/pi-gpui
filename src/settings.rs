@@ -21,11 +21,11 @@ const DEFAULT_BUFFER_FONT: &str = "JetBrains Mono NL";
 /// Ships with macOS; used when the configured code font is missing.
 const FALLBACK_BUFFER_FONT: &str = "Menlo";
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
-/// `chat_width` when it is not set: a bit narrower than three quarters.
-pub const DEFAULT_CHAT_WIDTH: f32 = 0.7;
-/// Narrowest the transcript column gets, as a share of the chat's pane: the
-/// composer's controls stop fitting below this.
-pub const MIN_CHAT_WIDTH: f32 = 1. / 3.;
+/// `chat_width` when it is not set, in pixels.
+pub const DEFAULT_CHAT_WIDTH: f32 = 820.;
+/// Narrowest the transcript column gets, as a share of the room the chat has:
+/// the composer's controls stop fitting below this.
+pub const MIN_CHAT_WIDTH_SHARE: f32 = 0.5;
 /// `ui_scale` when it is not set: text as it is in px settings.
 const DEFAULT_UI_SCALE: f32 = 1.;
 
@@ -51,10 +51,11 @@ const DEFAULT_FILE: &str = r#"// Pi GPUI settings.
   // Text size of messages and answers, in pixels.
   "agent_font_size": 14,
 
-  // How wide the messages and the message field get, as a share of the room
-  // the chat has: 0.5 is half of it, 1 the whole width. At least 0.33. Drag
-  // the edges of the chat or use the Settings page to change it.
-  "chat_width": 0.7,
+  // How wide the messages and the message field get, in pixels. A panel that
+  // opens beside the chat leaves the width alone, and the share of the room it
+  // takes is what changes; it is always at least half of that room. Drag the
+  // edges of the chat or use the Settings page to change it.
+  "chat_width": 820,
 
   // Font and size of code blocks, tool output and inline code. JetBrains
   // Mono NL comes with the app; another font that is not installed falls
@@ -94,8 +95,8 @@ pub struct Settings {
     /// Multiplies every text size of the interface; 1.0 is the size settings say.
     pub ui_scale: f32,
     pub agent_font_size: f32,
-    /// How wide the transcript column and the message field get, as a share of
-    /// the chat's pane: 1 is the whole width.
+    /// How wide the transcript column and the message field get, in pixels;
+    /// see [`chat_width_px`] for the range it is kept in.
     pub chat_width: f32,
     pub buffer_font_family: SharedString,
     pub buffer_font_size: f32,
@@ -179,9 +180,10 @@ impl Settings {
                 .map(|scale| (scale as f32).clamp(0.8, 1.5))
                 .unwrap_or(defaults.ui_scale),
             agent_font_size: size("agent_font_size", defaults.agent_font_size),
+            // Below the narrowest column and above ten screens are typos.
             chat_width: value["chat_width"]
                 .as_f64()
-                .map(|width| clamp_chat_width(width as f32))
+                .map(|width| (width as f32).clamp(320., 10_000.))
                 .unwrap_or(defaults.chat_width),
             buffer_font_family: text("buffer_font_family", defaults.buffer_font_family),
             buffer_font_size: size("buffer_font_size", defaults.buffer_font_size),
@@ -514,43 +516,50 @@ pub fn apply_theme_for(appearance: gpui::WindowAppearance, cx: &mut App) {
     cx.refresh_windows();
 }
 
-/// Keeps a width inside the share of the pane the transcript can have.
-pub fn clamp_chat_width(width: f32) -> f32 {
-    if width.is_nan() {
+/// The width the chat takes: the pixels it was given, but at least half the
+/// room it has and never more than all of it. A panel opening beside the chat
+/// leaves the pixels alone and moves the share.
+pub fn chat_width_px(width: f32, room: f32) -> f32 {
+    if width.is_nan() || room.is_nan() || room <= 0. {
         return DEFAULT_CHAT_WIDTH;
     }
-    width.clamp(MIN_CHAT_WIDTH, 1.)
+    width.clamp(MIN_CHAT_WIDTH_SHARE * room, room)
 }
 
-/// The widths the slider of the Settings page snaps to; the chat itself can be
-/// set to anything between [`MIN_CHAT_WIDTH`] and 1.
-pub const CHAT_WIDTH_STEPS: [f32; 3] = [MIN_CHAT_WIDTH, 0.5, 1.];
+/// That width as a share of the room, from [`MIN_CHAT_WIDTH_SHARE`] to 1.
+pub fn chat_width_share(width: f32, room: f32) -> f32 {
+    if room <= 0. {
+        return 1.;
+    }
+    chat_width_px(width, room) / room
+}
+
+/// The shares the slider of the Settings page snaps to; the chat itself can be
+/// any width between them.
+pub const CHAT_WIDTH_STEPS: [f32; 3] = [MIN_CHAT_WIDTH_SHARE, 0.75, 1.];
 
 /// The nearest preset: dragging the slider sets only presets.
-pub fn snap_chat_width(width: f32) -> f32 {
+pub fn snap_chat_share(share: f32) -> f32 {
     CHAT_WIDTH_STEPS
         .into_iter()
-        .min_by(|a, b| (a - width).abs().total_cmp(&(b - width).abs()))
-        .unwrap_or(width)
+        .min_by(|a, b| (a - share).abs().total_cmp(&(b - share).abs()))
+        .unwrap_or(share)
 }
 
-/// "70%": the width as the Settings page field shows it.
-pub fn chat_width_label(width: f32) -> String {
-    format!("{}%", (width * 100.).round() as u32)
+/// "75%": the width as the Settings page field shows it.
+pub fn chat_width_label(share: f32) -> String {
+    format!("{}%", (share * 100.).round() as u32)
 }
 
-/// A width typed into the Settings page field: "70", "70%" or "0.7".
-pub fn parse_chat_width(text: &str) -> Option<f32> {
+/// A share typed into the Settings page field: "75", "75%" or "0.75".
+pub fn parse_chat_share(text: &str) -> Option<f32> {
     let value: f32 = text.trim().trim_end_matches('%').trim().parse().ok()?;
     if !value.is_finite() || value <= 0. {
         return None;
     }
     // A whole number above 1 is a percentage, as the field shows them.
-    Some(clamp_chat_width(if value > 1. {
-        value / 100.
-    } else {
-        value
-    }))
+    let share = if value > 1. { value / 100. } else { value };
+    Some(share.clamp(MIN_CHAT_WIDTH_SHARE, 1.))
 }
 
 /// Writes one setting into the file, keeping the rest of it as it is, and
@@ -780,27 +789,31 @@ mod tests {
     }
 
     #[test]
-    fn chat_width_is_a_share_of_the_pane_between_a_third_and_all() {
+    fn chat_width_is_pixels_inside_the_room() {
         let width = |text: &str| parse(text).unwrap().chat_width;
         assert_eq!(width("{}"), DEFAULT_CHAT_WIDTH);
-        assert_eq!(width(r#"{ "chat_width": 0.5 }"#), 0.5);
-        assert_eq!(width(r#"{ "chat_width": 1 }"#), 1.);
-        assert_eq!(width(r#"{ "chat_width": 0.1 }"#), MIN_CHAT_WIDTH);
-        assert_eq!(width(r#"{ "chat_width": 4 }"#), 1.);
+        assert_eq!(width(r#"{ "chat_width": 900 }"#), 900.);
+        assert_eq!(width(r#"{ "chat_width": 10 }"#), 320.);
         assert_eq!(width(r#"{ "chat_width": "wide" }"#), DEFAULT_CHAT_WIDTH);
+        // Half the room at the least, never more than the room itself.
+        assert_eq!(chat_width_px(900., 1200.), 900.);
+        assert_eq!(chat_width_px(300., 1200.), 600.);
+        assert_eq!(chat_width_px(1600., 1200.), 1200.);
+        assert_eq!(chat_width_share(600., 1200.), 0.5);
+        assert_eq!(chat_width_share(1200., 1200.), 1.);
     }
 
     #[test]
-    fn the_slider_snaps_to_presets_and_the_field_takes_any_width() {
-        assert_eq!(snap_chat_width(0.45), 0.5);
-        assert_eq!(snap_chat_width(0.34), MIN_CHAT_WIDTH);
-        assert_eq!(snap_chat_width(0.9), 1.);
-        assert_eq!(parse_chat_width("45%"), Some(0.45));
-        assert_eq!(parse_chat_width("45"), Some(0.45));
-        assert_eq!(parse_chat_width("0.45"), Some(0.45));
-        assert_eq!(parse_chat_width("10"), Some(MIN_CHAT_WIDTH));
-        assert_eq!(parse_chat_width("wide"), None);
-        assert_eq!(chat_width_label(0.45), "45%");
+    fn the_slider_snaps_to_presets_and_the_field_takes_any_share() {
+        assert_eq!(snap_chat_share(0.6), 0.5);
+        assert_eq!(snap_chat_share(0.7), 0.75);
+        assert_eq!(snap_chat_share(0.95), 1.);
+        assert_eq!(parse_chat_share("75%"), Some(0.75));
+        assert_eq!(parse_chat_share("75"), Some(0.75));
+        assert_eq!(parse_chat_share("0.75"), Some(0.75));
+        assert_eq!(parse_chat_share("10"), Some(MIN_CHAT_WIDTH_SHARE));
+        assert_eq!(parse_chat_share("wide"), None);
+        assert_eq!(chat_width_label(0.75), "75%");
     }
 
     #[test]

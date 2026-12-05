@@ -105,17 +105,21 @@ const SETTINGS_FIELD_CONTEXT: &str = "SettingsField";
 /// diameter of its knob.
 const CHAT_WIDTH_TRACK: f32 = 180.;
 const KNOB: f32 = 14.;
+/// Room the chat is assumed to have before its pane has been measured: the
+/// window's width less the projects panel.
+const DEFAULT_CHAT_ROOM: f32 = 980.;
 /// The preset a press at `x` on the chat width slider picks: the slider has
 /// three stops, and only the field or the chat's own edges set anything else.
-fn set_preset_width(x: Pixels, track: Bounds<Pixels>, cx: &mut Context<HubView>) {
+fn set_preset_width(x: Pixels, track: Bounds<Pixels>, room: f32, cx: &mut Context<HubView>) {
     let knob = f32::from(Settings::get(cx).scaled(KNOB));
-    let share = ((f32::from(x) - f32::from(track.left()) - knob / 2.)
+    let along = ((f32::from(x) - f32::from(track.left()) - knob / 2.)
         / (f32::from(track.size.width) - knob).max(1.))
-        .clamp(0., 1.);
-    let width = settings::snap_chat_width(
-        settings::MIN_CHAT_WIDTH + share * (1. - settings::MIN_CHAT_WIDTH),
+    .clamp(0., 1.);
+    let share = settings::snap_chat_share(
+        settings::MIN_CHAT_WIDTH_SHARE + along * (1. - settings::MIN_CHAT_WIDTH_SHARE),
     );
-    if (width - Settings::get(cx).chat_width).abs() > 0.0001 {
+    let width = (share * room).round();
+    if (width - Settings::get(cx).chat_width).abs() > 0.5 {
         settings::set(cx, "chat_width", json!(width));
     }
 }
@@ -456,6 +460,9 @@ pub struct HubView {
     command_held: bool,
     /// The Settings page replaces the main area while open.
     settings_page: Option<SettingsPage>,
+    /// Width of the pane the chat sits in, from the last paint: the room the
+    /// Settings page reads its shares of.
+    chat_pane: Option<Pixels>,
     /// Model providers on the Settings page (logging pi in), once opened.
     providers: Option<login::Providers>,
     /// `/login` asked for the providers; `Some(None)` without a provider.
@@ -697,6 +704,7 @@ impl HubView {
             renaming_sessions: HashSet::new(),
             command_held: false,
             settings_page: None,
+            chat_pane: None,
             providers: None,
             pending_login: None,
             search: None,
@@ -4158,8 +4166,12 @@ impl HubView {
                 ui_font: text_field(settings.ui_font_family.clone(), ".SystemUIFont", cx),
                 code_font: text_field(settings.buffer_font_family.clone(), "JetBrains Mono NL", cx),
                 chat_width: text_field(
-                    settings::chat_width_label(settings.chat_width).into(),
-                    "70%",
+                    settings::chat_width_label(settings::chat_width_share(
+                        settings.chat_width,
+                        self.chat_room(),
+                    ))
+                    .into(),
+                    "75%",
                     cx,
                 ),
                 plugin_fields: Default::default(),
@@ -4270,22 +4282,30 @@ impl HubView {
         }
     }
 
+    /// How much room the chat has for its column: the width of the pane the
+    /// chat (or this page) sits in, measured when it was last drawn.
+    fn chat_room(&self) -> f32 {
+        self.chat_pane.map(f32::from).unwrap_or(DEFAULT_CHAT_ROOM)
+    }
+
     /// The width typed into the Settings page field: percent, or a share.
     fn commit_chat_width(&mut self, cx: &mut Context<Self>) {
         let Some(page) = &self.settings_page else {
             return;
         };
-        let typed = settings::parse_chat_width(&page.chat_width.read(cx).text());
-        let current = Settings::get(cx).chat_width;
-        if let Some(width) = typed
-            && width != current
-        {
-            settings::set(cx, "chat_width", json!(width));
-        }
-        // Show what it settled on, also when the text was not a width. The
-        // setting itself may only reach the app on its next poll, so label the
-        // width that was typed, not the one still in memory.
+        let room = self.chat_room();
+        let typed = settings::parse_chat_share(&page.chat_width.read(cx).text());
+        let current = settings::chat_width_share(Settings::get(cx).chat_width, room);
         let label = settings::chat_width_label(typed.unwrap_or(current));
+        if let Some(share) = typed {
+            let width = (share * room).round();
+            if (width - Settings::get(cx).chat_width).abs() > 0.5 {
+                settings::set(cx, "chat_width", json!(width));
+            }
+        }
+        // Show what it settled on, also when the text was not a share. The
+        // setting itself may only reach the app on its next poll, so label the
+        // share that was typed, not the one still in memory.
         page.chat_width
             .update(cx, |input, cx| input.set_text(label, cx));
     }
@@ -4300,13 +4320,15 @@ impl HubView {
     ) -> AnyElement {
         let colors = cx.theme().colors.clone();
         let current = Settings::get(cx).clone();
+        let room = self.chat_room();
         // The field follows the width, except while someone types into it.
         let focused = {
             let input = page.chat_width.read(cx);
             input.focus_handle(cx).is_focused(window)
         };
         if !focused {
-            let label = settings::chat_width_label(current.chat_width);
+            let label =
+                settings::chat_width_label(settings::chat_width_share(current.chat_width, room));
             if page.chat_width.read(cx).text().as_ref() != label {
                 page.chat_width
                     .update(cx, |input, cx| input.set_text(label, cx));
@@ -4441,9 +4463,10 @@ impl HubView {
                 Settings::get(cx).scaled(CHAT_WIDTH_TRACK),
             );
             let (knob_size, track_width) = (f32::from(knob_size), f32::from(track_width));
-            let knob =
-                (current.chat_width - settings::MIN_CHAT_WIDTH) / (1. - settings::MIN_CHAT_WIDTH);
-            let knob = knob.clamp(0., 1.);
+            let share = settings::chat_width_share(current.chat_width, room);
+            let knob = ((share - settings::MIN_CHAT_WIDTH_SHARE)
+                / (1. - settings::MIN_CHAT_WIDTH_SHARE))
+                .clamp(0., 1.);
             let travel = (track_width - knob_size).max(1.);
             let measure = track.clone();
             let slider = div()
@@ -4455,14 +4478,14 @@ impl HubView {
                 .on_mouse_down(MouseButton::Left, {
                     let track = track.clone();
                     cx.listener(move |_, event: &MouseDownEvent, _, cx| {
-                        set_preset_width(event.position.x, track.get(), cx)
+                        set_preset_width(event.position.x, track.get(), room, cx)
                     })
                 })
                 .on_mouse_move({
                     let track = track.clone();
                     cx.listener(move |_, event: &MouseMoveEvent, _, cx| {
                         if event.pressed_button == Some(MouseButton::Left) {
-                            set_preset_width(event.position.x, track.get(), cx)
+                            set_preset_width(event.position.x, track.get(), room, cx)
                         }
                     })
                 })
@@ -4853,7 +4876,7 @@ impl HubView {
                     ))
                     .child(row(
                         "Chat width".into(),
-                        "How much of its room the chat takes: the messages and the message field are centered in a column of this width. Drag the edges of the chat, type a share here, or move the slider, which jumps to a third, a half or all of it."
+                        "How wide the column of the messages and the message field is: a panel opening beside the chat leaves the width in pixels alone and changes the share of the room it takes, and the column is never less than half that room. Drag the edges of the chat, type a share here, or move the slider, which jumps to a half, three quarters or all of it."
                             .into(),
                         width_control,
                     ))
@@ -6125,15 +6148,25 @@ impl Render for HubView {
                     .flex_1()
                     .min_h(px(0.))
                     .children(self.render_dock(DockSide::Left, corners, cx))
-                    .child(
+                    .child({
+                        let view = cx.entity();
                         v_flex()
                             .flex_1()
                             .min_w(px(0.))
                             .h_full()
+                            // Every child spans the pane: its width is the room
+                            // the chat has, measured once per paint.
+                            .on_children_prepainted(move |bounds, _, cx| {
+                                if let Some(bounds) = bounds.first() {
+                                    view.update(cx, |this, _| {
+                                        this.chat_pane = Some(bounds.size.width)
+                                    });
+                                }
+                            })
                             .children(self.render_tab_bar(cx))
                             .children(notice)
-                            .child(main),
-                    )
+                            .child(main)
+                    })
                     .children(self.render_dock(DockSide::Right, corners, cx)),
             )
             .children(

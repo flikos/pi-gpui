@@ -4163,9 +4163,13 @@ impl ChatView {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                        let width = this
-                            .width_preview
-                            .unwrap_or(crate::settings::Settings::get(cx).chat_width);
+                        let room = this.pane_width.map_or(0., f32::from);
+                        let width = this.width_preview.unwrap_or_else(|| {
+                            crate::settings::chat_width_px(
+                                crate::settings::Settings::get(cx).chat_width,
+                                room,
+                            )
+                        });
                         this.width_drag = Some((event.position.x, width, left_edge));
                     }),
                 )
@@ -4174,6 +4178,7 @@ impl ChatView {
         let width = self
             .width_preview
             .unwrap_or(crate::settings::Settings::get(cx).chat_width);
+        let width = px(width);
         let view = cx.entity();
         // A plain row, not `h_flex`: its items must stretch, so the column fills
         // the pane and the transcript gets a height of its own.
@@ -4206,7 +4211,11 @@ impl ChatView {
             .child(
                 v_flex()
                     .relative()
-                    .w(gpui::relative(width))
+                    // Half the room, or the width asked for, whichever is wider;
+                    // never more than the room itself.
+                    .w(gpui::relative(crate::settings::MIN_CHAT_WIDTH_SHARE))
+                    .min_w(width)
+                    .max_w(gpui::relative(1.))
                     .min_h(px(0.))
                     .child(body)
                     .child(self.render_composer(window, cx))
@@ -4231,12 +4240,16 @@ impl ChatView {
         }
         // Both edges move with the pointer, so the width changes by twice the
         // distance the pointer travels.
-        let moved = f32::from(event.position.x - start_x) / f32::from(pane) * 2.;
-        let width = crate::settings::clamp_chat_width(if left_edge {
-            start - moved
-        } else {
-            start + moved
-        });
+        let moved = f32::from(event.position.x - start_x) * 2.;
+        let width = crate::settings::chat_width_px(
+            if left_edge {
+                start - moved
+            } else {
+                start + moved
+            },
+            f32::from(pane),
+        )
+        .round();
         if self.width_preview != Some(width) {
             self.width_preview = Some(width);
             cx.notify();

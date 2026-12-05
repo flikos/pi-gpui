@@ -126,7 +126,7 @@ On Linux `⌘` is `Ctrl` and `⌥` is `Alt`, with one exception: compact is `Ctr
   "theme": "system",              // or "Ayu Dark", "Ayu Light", or one of your themes
   "ui_font_family": ".SystemUIFont",
   "agent_font_size": 14,          // messages and answers
-  "chat_width": 0.7,              // share of the chat's room the column takes: 1 is all of it, 0.33 the least
+  "chat_width": 820,              // width of the chat column in pixels: at least half of the room it has, never more
   "buffer_font_family": "JetBrains Mono NL",  // code; bundled with the app
   "buffer_font_size": 12,
   "pi_experience": "classic",     // default for new chats: "classic", "everyday" (plan mode, /goal, task list) or "agentic" (+ subagents)
