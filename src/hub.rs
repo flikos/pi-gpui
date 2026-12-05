@@ -668,6 +668,10 @@ impl HubView {
                     this.open_file_view(path.clone(), window, cx);
                     return;
                 }
+                if let FilesEvent::EditInPx0(path) = event {
+                    this.open_in_px0(path.clone(), window, cx);
+                    return;
+                }
                 let FilesEvent::InsertPath(path) = event else {
                     return;
                 };
@@ -2973,6 +2977,10 @@ impl HubView {
         };
         let workspace = chat.read(cx).workspace().to_path_buf();
         if crate::platform::px0_program().is_none() {
+            eprintln!(
+                "pi-gpui: px0 is not installed, opening {} in the editor",
+                path.display()
+            );
             crate::platform::open_in_editor(&path);
             return;
         }

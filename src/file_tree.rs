@@ -49,6 +49,8 @@ pub enum FilesEvent {
     InsertPath(String),
     /// A file to show in the File tab.
     Open(PathBuf),
+    /// A file for px0's page, from the row menu.
+    EditInPx0(PathBuf),
 }
 
 #[derive(Clone)]
@@ -508,10 +510,10 @@ impl FilesPanel {
         let relative = self.relative_path(&menu.path);
         let open = (!is_dir).then(|| {
             let path = path.clone();
-            item("file-menu-open", IconName::File, "Open in editor").on_click(cx.listener(
+            item("file-menu-open", IconName::File, "Open in px0").on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.menu = None;
-                    crate::hub::open_in_editor(&path);
+                    cx.emit(FilesEvent::EditInPx0(path.clone()));
                     cx.notify();
                 },
             ))
