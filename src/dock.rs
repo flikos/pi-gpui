@@ -79,27 +79,33 @@ impl DockSide {
             DockSide::Right => "right",
         }
     }
-
-    pub fn min_width(self) -> f32 {
-        match self {
-            DockSide::Left => 200.,
-            DockSide::Right => 260.,
-        }
-    }
-
-    pub fn max_width(self) -> f32 {
-        match self {
-            DockSide::Left => 480.,
-            DockSide::Right => 760.,
-        }
-    }
 }
 
 pub struct Dock {
     pub panels: Vec<PanelKind>,
     pub active: Option<PanelKind>,
     pub open: bool,
-    pub width: f32,
+    /// The right dock's width as a share of the window: the user's preference,
+    /// not the width drawn. `Docks::widths` cuts it to the limits without
+    /// overwriting it. The left dock ignores this field: its width is fixed.
+    pub share: f32,
+}
+
+/// The left dock's width, the same on every window.
+pub const LEFT_WIDTH: f32 = 300.;
+
+/// The left dock steps aside when the chat would get less than this share of
+/// the window: a fixed width cannot shrink, so it leaves instead.
+pub const CHAT_MIN_SHARE: f32 = 0.40;
+
+/// The right dock's narrowest, as a share of the window.
+pub const RIGHT_MIN_SHARE: f32 = 0.14;
+
+/// The right dock's share of the window: a fifth beside the left dock, so the
+/// chat keeps 60%, and half alone.
+pub fn right_share(preference: f32, left_shown: bool) -> f32 {
+    let cap = if left_shown { 0.20 } else { 0.50 };
+    preference.clamp(RIGHT_MIN_SHARE, cap)
 }
 
 impl Dock {
@@ -129,7 +135,7 @@ impl Default for Docks {
                 panels: vec![PanelKind::Sessions],
                 active: Some(PanelKind::Sessions),
                 open: true,
-                width: 272.,
+                share: 0.14,
             },
             right: Dock {
                 panels: vec![
@@ -140,7 +146,7 @@ impl Default for Docks {
                 ],
                 active: Some(PanelKind::Files),
                 open: false,
-                width: 360.,
+                share: 0.19,
             },
         }
     }
@@ -167,6 +173,35 @@ impl Docks {
         } else {
             DockSide::Right
         }
+    }
+
+    /// Pixel widths of the docks on a window `viewport` wide. A zero means the
+    /// dock draws nothing: the left one leaves as soon as the chat would get
+    /// less than `CHAT_MIN_SHARE`, and the right one widens to half the window
+    /// once it is alone.
+    pub fn widths(&self, viewport: f32) -> (f32, f32) {
+        let viewport = viewport.max(1.);
+        let left_wanted = self.left.is_shown();
+        let right = self.right_width(viewport, left_wanted);
+        let left = if left_wanted && viewport - right - LEFT_WIDTH >= CHAT_MIN_SHARE * viewport {
+            LEFT_WIDTH
+        } else {
+            0.
+        };
+        // The sidebar stepped aside, so the right dock is on its own.
+        let right = if left_wanted && left == 0. {
+            self.right_width(viewport, false)
+        } else {
+            right
+        };
+        (left, right)
+    }
+
+    fn right_width(&self, viewport: f32, left_shown: bool) -> f32 {
+        if !self.right.is_shown() {
+            return 0.;
+        }
+        right_share(self.right.share, left_shown) * viewport
     }
 
     pub fn is_visible(&self, kind: PanelKind) -> bool {
@@ -200,7 +235,7 @@ impl Docks {
                 "panels": dock.panels.iter().map(|kind| kind.key()).collect::<Vec<_>>(),
                 "active": dock.active.map(PanelKind::key),
                 "open": dock.open,
-                "width": dock.width,
+                "width": dock.share,
             })
         };
         json!({ "left": dock(&self.left), "right": dock(&self.right) })
@@ -208,7 +243,9 @@ impl Docks {
 
     /// Reads a saved layout. Unknown panels are dropped and panels missing
     /// from it (added in a newer version) go where the default puts them.
-    pub fn from_json(value: &Value) -> Self {
+    /// `window_width` turns a width saved as pixels by an older build into a
+    /// share; the result is kept as the preference, the limits are not applied.
+    pub fn from_json(value: &Value, window_width: f32) -> Self {
         let mut docks = Docks::default();
         if !value.is_object() {
             return docks;
@@ -230,7 +267,14 @@ impl Docks {
                 dock.open = open;
             }
             if let Some(width) = saved["width"].as_f64() {
-                dock.width = (width as f32).clamp(side.min_width(), side.max_width());
+                let width = width as f32;
+                // A share is at most 1, a pixel width never is.
+                dock.share = if width > 1. {
+                    width / window_width.max(1.)
+                } else {
+                    width
+                }
+                .clamp(0., 1.);
             }
         }
         let defaults = Docks::default();
@@ -253,8 +297,8 @@ mod tests {
     fn layout_round_trips() {
         let mut docks = Docks::default();
         docks.move_panel(PanelKind::Sessions, DockSide::Right);
-        docks.right.width = 400.;
-        let restored = Docks::from_json(&docks.to_json());
+        docks.right.share = 0.29;
+        let restored = Docks::from_json(&docks.to_json(), 1440.);
         assert!(restored.left.panels.is_empty());
         assert_eq!(restored.left.active, None);
         assert_eq!(
@@ -268,7 +312,73 @@ mod tests {
             ]
         );
         assert_eq!(restored.right.active, Some(PanelKind::Sessions));
-        assert_eq!(restored.right.width, 400.);
+        assert_eq!(restored.right.share, 0.29);
+    }
+
+    #[test]
+    fn a_width_saved_in_pixels_becomes_a_share_of_the_window() {
+        let saved = json!({
+            "left": { "panels": ["sessions"], "active": "sessions", "open": true, "width": 272. },
+            "right": { "panels": ["files"], "active": "files", "open": true, "width": 720. },
+        });
+        let docks = Docks::from_json(&saved, 1440.);
+        assert_eq!(docks.left.share, 0.18888889);
+        assert_eq!(docks.right.share, 0.5);
+    }
+
+    #[test]
+    fn the_left_dock_is_the_same_width_on_every_window() {
+        let mut docks = Docks::default();
+        assert_eq!(docks.widths(1000.).0, LEFT_WIDTH);
+        assert_eq!(docks.widths(2600.).0, LEFT_WIDTH);
+    }
+
+    #[test]
+    fn the_right_dock_takes_a_fifth_beside_the_sidebar_and_half_alone() {
+        let mut docks = Docks::default();
+        docks.right.open = true;
+        docks.right.share = 1.;
+        assert_eq!(docks.widths(2000.).1, 400.);
+        docks.left.open = false;
+        assert_eq!(docks.widths(2000.).1, 1000.);
+    }
+
+    #[test]
+    fn the_saved_share_is_kept_though_the_limits_cut_it_down() {
+        let mut docks = Docks::default();
+        docks.left.open = false;
+        docks.right.open = true;
+        docks.right.share = 0.5;
+        assert_eq!(docks.widths(2000.).1, 1000.);
+        // The sidebar takes its room back: the right dock draws a fifth but
+        // keeps the half the user picked, and shows all of it when the sidebar
+        // goes.
+        docks.left.open = true;
+        assert_eq!(docks.widths(2000.).1, 400.);
+        assert_eq!(docks.right.share, 0.5);
+        docks.left.open = false;
+        assert_eq!(docks.widths(2000.).1, 1000.);
+    }
+
+    #[test]
+    fn the_left_dock_steps_aside_when_the_chat_needs_the_room() {
+        let mut docks = Docks::default();
+        docks.right.open = true;
+        docks.right.share = 0.2;
+        // 2000 px: the chat keeps 1300, far over its 40%, so the sidebar stays.
+        assert_eq!(docks.widths(2000.), (LEFT_WIDTH, 400.));
+        // 700 px: 700 - 300 - 140 leaves the chat 260, under 280 (40%).
+        assert_eq!(docks.widths(700.), (0., 140.));
+        // Widened to half: the right dock is alone and may keep its preference.
+        docks.right.share = 0.5;
+        assert_eq!(docks.widths(700.), (0., 350.));
+    }
+
+    #[test]
+    fn a_hidden_dock_draws_nothing() {
+        let mut docks = Docks::default();
+        docks.left.open = false;
+        assert_eq!(docks.widths(1440.), (0., 0.));
     }
 
     #[test]
@@ -277,7 +387,7 @@ mod tests {
             "left": { "panels": ["files", "bogus"], "active": "diff", "open": true },
             "right": { "panels": ["files"], "open": false },
         });
-        let docks = Docks::from_json(&saved);
+        let docks = Docks::from_json(&saved, 1440.);
         assert_eq!(
             docks.left.panels,
             vec![PanelKind::Files, PanelKind::Sessions]

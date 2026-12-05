@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::chat::{ChatEvent, ChatStatus, ChatView, DetailsExpanded};
 use crate::diff::DiffPanel;
-use crate::dock::{DockSide, Docks, PanelKind};
+use crate::dock::{DockSide, Docks, PanelKind, right_share};
 use crate::file_tree::{FilesEvent, FilesPanel};
 use crate::pi::{self, Installation};
 use crate::pi_updates;
@@ -618,7 +618,10 @@ impl HubView {
                 cx.notify();
             }),
         ];
-        let docks = state_path.as_deref().map(load_docks).unwrap_or_default();
+        let docks = state_path
+            .as_deref()
+            .map(|path| load_docks(path, f32::from(window.viewport_size().width)))
+            .unwrap_or_default();
         let diff_panel = cx.new(DiffPanel::new);
         // A comment on a diff line goes into the chat's next message.
         cx.subscribe(
@@ -2029,6 +2032,7 @@ impl HubView {
         &self,
         side: DockSide,
         corners: gpui::Corners<Pixels>,
+        viewport: f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let dock = self.docks.dock(side);
@@ -2036,6 +2040,15 @@ impl HubView {
             return None;
         }
         let active = dock.active?;
+        let (left_width, right_width) = self.docks.widths(viewport);
+        let width = match side {
+            DockSide::Left => left_width,
+            DockSide::Right => right_width,
+        };
+        // The left dock steps aside on a small window; the right one never does.
+        if width <= 0. {
+            return None;
+        }
         let colors = cx.theme().colors.clone();
         let content = match active {
             PanelKind::Sessions => self.render_sessions_panel(cx),
@@ -2054,32 +2067,29 @@ impl HubView {
             .size_full()
             .child(self.render_dock_header(side, cx))
             .child(v_flex().flex_1().min_h(px(0.)).child(content));
-        let handle = div()
-            .id(match side {
-                DockSide::Left => "left-dock-resize",
-                DockSide::Right => "right-dock-resize",
-            })
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .w(px(5.))
-            .map(|this| match side {
-                DockSide::Left => this.right_0(),
-                DockSide::Right => this.left_0(),
-            })
-            .cursor_col_resize()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    this.resizing_dock = Some(side);
-                    cx.stop_propagation();
-                }),
-            );
+        // The left dock's width is fixed, so only the right one has a handle.
+        let handle = (side == DockSide::Right).then(|| {
+            div()
+                .id("right-dock-resize")
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .w(px(5.))
+                .cursor_col_resize()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.resizing_dock = Some(DockSide::Right);
+                        cx.stop_propagation();
+                    }),
+                )
+        });
         Some(
             div()
                 .relative()
                 .flex_none()
-                .w(px(dock.width))
+                .w(px(width))
                 .h_full()
                 .bg(colors.panel_background)
                 .map(|this| match side {
@@ -2092,7 +2102,7 @@ impl HubView {
                     DockSide::Right => this.border_l_1(),
                 })
                 .child(body)
-                .child(handle)
+                .children(handle)
                 .into_any_element(),
         )
     }
@@ -5964,6 +5974,7 @@ impl Render for HubView {
             cx.defer_in(window, |this, _, cx| this.refresh_visible_panels(cx));
         }
         let colors = cx.theme().colors.clone();
+        let viewport = f32::from(window.viewport_size().width);
         self.animation.set_active(self.sidebar_is_animating(cx), cx);
 
         let notice = self.notice.clone().map(|(message, color)| {
@@ -6094,11 +6105,13 @@ impl Render for HubView {
                     return;
                 }
                 let x = f32::from(event.position.x);
+                let viewport = f32::from(window.viewport_size().width).max(1.);
                 let width = match side {
                     DockSide::Left => x,
-                    DockSide::Right => f32::from(window.viewport_size().width) - x,
+                    DockSide::Right => viewport - x,
                 };
-                this.docks.dock_mut(side).width = width.clamp(side.min_width(), side.max_width());
+                let left_shown = this.docks.left.is_shown();
+                this.docks.right.share = right_share(width / viewport, left_shown);
                 cx.notify();
             }))
             .on_mouse_up(
@@ -6146,7 +6159,7 @@ impl Render for HubView {
                     .flex()
                     .flex_1()
                     .min_h(px(0.))
-                    .children(self.render_dock(DockSide::Left, corners, cx))
+                    .children(self.render_dock(DockSide::Left, corners, viewport, cx))
                     .child({
                         let view = cx.entity();
                         v_flex()
@@ -6166,7 +6179,7 @@ impl Render for HubView {
                             .children(notice)
                             .child(main)
                     })
-                    .children(self.render_dock(DockSide::Right, corners, cx)),
+                    .children(self.render_dock(DockSide::Right, corners, viewport, cx)),
             )
             .children(
                 self.session_menu
@@ -6265,11 +6278,11 @@ struct BranchMenu {
     list_scroll: ScrollHandle,
 }
 
-fn load_docks(path: &Path) -> Docks {
+fn load_docks(path: &Path, window_width: f32) -> Docks {
     fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .map(|state| Docks::from_json(&state["docks"]))
+        .map(|state| Docks::from_json(&state["docks"], window_width))
         .unwrap_or_default()
 }
 
