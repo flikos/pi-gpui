@@ -4178,7 +4178,6 @@ impl ChatView {
         let width = self
             .width_preview
             .unwrap_or(crate::settings::Settings::get(cx).chat_width);
-        let width = px(width);
         let view = cx.entity();
         // A plain row, not `h_flex`: its items must stretch, so the column fills
         // the pane and the transcript gets a height of its own.
@@ -4211,10 +4210,12 @@ impl ChatView {
             .child(
                 v_flex()
                     .relative()
-                    // Half the room, or the width asked for, whichever is wider;
-                    // never more than the room itself.
-                    .w(gpui::relative(crate::settings::MIN_CHAT_WIDTH_SHARE))
-                    .min_w(width)
+                    // The width asked for, but at least half the room it has and
+                    // no more than the room itself: a panel opening beside the
+                    // chat squeezes the column instead of cutting it off, and the
+                    // pixels come back when the panel closes.
+                    .w(px(width))
+                    .min_w(gpui::relative(crate::settings::MIN_CHAT_WIDTH_SHARE))
                     .max_w(gpui::relative(1.))
                     .min_h(px(0.))
                     .child(body)

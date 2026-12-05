@@ -23,6 +23,9 @@ const FALLBACK_BUFFER_FONT: &str = "Menlo";
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// `chat_width` when it is not set, in pixels.
 pub const DEFAULT_CHAT_WIDTH: f32 = 820.;
+/// Room the chat is taken to have before its pane has been measured: the
+/// window's width less the projects panel.
+pub const DEFAULT_CHAT_ROOM: f32 = 980.;
 /// Narrowest the transcript column gets, as a share of the room the chat has:
 /// the composer's controls stop fitting below this.
 pub const MIN_CHAT_WIDTH_SHARE: f32 = 0.5;

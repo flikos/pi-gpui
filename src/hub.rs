@@ -105,9 +105,6 @@ const SETTINGS_FIELD_CONTEXT: &str = "SettingsField";
 /// diameter of its knob.
 const CHAT_WIDTH_TRACK: f32 = 180.;
 const KNOB: f32 = 14.;
-/// Room the chat is assumed to have before its pane has been measured: the
-/// window's width less the projects panel.
-const DEFAULT_CHAT_ROOM: f32 = 980.;
 /// The preset a press at `x` on the chat width slider picks: the slider has
 /// three stops, and only the field or the chat's own edges set anything else.
 fn set_preset_width(x: Pixels, track: Bounds<Pixels>, room: f32, cx: &mut Context<HubView>) {
@@ -4285,7 +4282,9 @@ impl HubView {
     /// How much room the chat has for its column: the width of the pane the
     /// chat (or this page) sits in, measured when it was last drawn.
     fn chat_room(&self) -> f32 {
-        self.chat_pane.map(f32::from).unwrap_or(DEFAULT_CHAT_ROOM)
+        self.chat_pane
+            .map(f32::from)
+            .unwrap_or(settings::DEFAULT_CHAT_ROOM)
     }
 
     /// The width typed into the Settings page field: percent, or a share.
