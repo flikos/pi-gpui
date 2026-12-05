@@ -4175,7 +4175,11 @@ impl ChatView {
             .width_preview
             .unwrap_or(crate::settings::Settings::get(cx).chat_width);
         let view = cx.entity();
-        h_flex()
+        // A plain row, not `h_flex`: its items must stretch, so the column fills
+        // the pane and the transcript gets a height of its own.
+        div()
+            .flex()
+            .flex_row()
             .flex_1()
             .min_h(px(0.))
             .w_full()
