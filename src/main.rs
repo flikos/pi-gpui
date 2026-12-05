@@ -14,6 +14,7 @@ mod keys;
 mod markdown;
 mod open_url;
 mod pi;
+mod px0;
 mod pi_auth;
 mod pi_updates;
 mod platform;

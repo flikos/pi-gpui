@@ -1,11 +1,11 @@
 //! The File tab: files of the project in a code editor with line numbers,
 //! folding and scrollbars. Open files stack as folder tabs; a button hands
-//! the active one to an external editor.
+//! the active one to px0 in the Browser panel.
 
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    AnyElement, Context, Entity, IntoElement, Render, SharedString, Window, div, px,
+    AnyElement, Context, Entity, EventEmitter, IntoElement, Render, SharedString, Window, div, px,
 };
 use gpui_kit::component::input::{Editor, EditorState, TabSize};
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -18,6 +18,12 @@ struct OpenFile {
     /// The file name, shown on the tab.
     name: SharedString,
     editor: Entity<EditorState>,
+}
+
+/// What the panel asks of the app.
+pub enum FileViewEvent {
+    /// Show this file in px0's page.
+    OpenInPx0(PathBuf),
 }
 
 /// The files open in the File tab, as folder tabs.
@@ -134,6 +140,8 @@ fn language_for(path: &Path) -> &'static str {
     }
 }
 
+impl EventEmitter<FileViewEvent> for FileView {}
+
 impl Render for FileView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.files.is_empty() {
@@ -187,8 +195,10 @@ impl Render for FileView {
                     .style(ButtonStyle::Subtle)
                     .size(ButtonSize::Compact)
                     .icon(IconName::Pencil)
-                    .tooltip(Tooltip::text("Open in the editor"))
-                    .on_click(move |_, _, _| crate::hub::open_in_editor(&path)),
+                    .tooltip(Tooltip::text("Open in px0"))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(FileViewEvent::OpenInPx0(path.clone()));
+                    })),
             );
 
         let body: AnyElement = div()

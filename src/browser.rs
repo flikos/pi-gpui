@@ -53,6 +53,11 @@ impl BrowserView {
         cx.notify();
     }
 
+    /// The address of the page shown, for the "open in the browser" button.
+    pub fn page(&self) -> Option<&str> {
+        self.page.as_deref()
+    }
+
     /// The hub reports every frame whether something is open over the panel.
     pub fn set_covered(&mut self, covered: bool) {
         if self.covered == covered {

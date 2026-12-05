@@ -15,9 +15,12 @@ window's own view, inside a Browser panel of the right dock.
 - A native subview draws above everything gpui draws, so the panel hides it
   while a menu, the palette or the shortcuts sheet is open: the hub reports
   that state every frame.
-- px0 rides the same panel: the app starts `px0 -no-open -port 0`, reads the
-  port from the `url` line it prints, and opens that address here, with the
-  file asked for as the `?path=` parameter.
+- px0 rides the same panel: the app starts `px0 -no-open -port 0 <project>`,
+  reads the address from the `url` line it prints, and opens that address here,
+  with the file asked for as the `?path=` parameter. The panel is switched to
+  before px0 starts, since px0 is killed whenever its page is not on screen,
+  and px0's output is drained after that line: a pipe nobody reads fills up and
+  stops the server.
 
 Considered: a separate panel per page kind (rejected: one web view, one panel),
 and reaching px0 only through its own panel (rejected: the same mechanism

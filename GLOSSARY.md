@@ -21,8 +21,14 @@ right one. The left dock is a fixed 300 px instead, and steps aside when the
 main area would drop below 40% of the window.
 
 **File panel** — the built-in read-only viewer with folder tabs, opened from the
-file tree. **px0 panel** — the embedded px0 page, opened with the `Edit` button
-of the File panel. Two different viewers for the same file.
+file tree.
+
+**Browser panel** — a web view in the right dock, showing a page gpui cannot
+draw: generated HTML, or px0.
+
+**px0** — a code navigator installed separately, serving its interface as a web
+page. The app starts it for the open project and shows it in the Browser panel;
+the `Edit` button of the File panel opens the file there.
 
 **Block** — one piece of selectable text: a message, a paragraph, a list item.
 Its key carries its place in the transcript (`12:md3.1`), which is how a

@@ -482,6 +482,8 @@ pub struct HubView {
     /// The File tab: one file of the project, highlighted.
     file_view: Entity<file_view::FileView>,
     browser: Entity<BrowserView>,
+    /// px0 for the open project, while its page is shown.
+    px0: Option<crate::px0::Px0>,
     /// Right-click menu of a side panel.
     panel_menu: Option<PanelMenu>,
     /// Branch menu of the title bar.
@@ -648,6 +650,16 @@ impl HubView {
         let files_panel = cx.new(FilesPanel::new);
         let file_view = cx.new(file_view::FileView::new);
         let browser = cx.new(BrowserView::new);
+        // The File panel's Edit button hands its file to px0.
+        cx.subscribe_in(
+            &file_view,
+            window,
+            |this: &mut Self, _, event: &file_view::FileViewEvent, window, cx| {
+                let file_view::FileViewEvent::OpenInPx0(path) = event;
+                this.open_in_px0(path.clone(), window, cx);
+            },
+        )
+        .detach();
         cx.subscribe_in(
             &files_panel,
             window,
@@ -721,6 +733,7 @@ impl HubView {
             files_panel,
             file_view,
             browser,
+            px0: None,
             panel_menu: None,
             branch_menu: None,
             branch_chip_left: Rc::new(Cell::new(TRAFFIC_LIGHT_PADDING)),
@@ -2395,7 +2408,18 @@ impl HubView {
                     .weight(FontWeight::MEDIUM)
                     .into_any_element()
             };
-        let actions = (active == Some(PanelKind::Sessions)).then(|| {
+        let page = (active == Some(PanelKind::Browser))
+            .then(|| self.browser.read(cx).page().map(str::to_string))
+            .flatten();
+        let actions = (active == Some(PanelKind::Browser) && page.is_some()).then(|| {
+            let url = page.clone().unwrap_or_default();
+            h_flex().gap(px(2.)).child(
+                IconButton::new("browser-open", IconName::FolderOpen)
+                    .tooltip(Tooltip::text("Open in the browser"))
+                    .on_click(move |_, _, cx| cx.open_url(&url)),
+            )
+        });
+        let actions = actions.or_else(|| (active == Some(PanelKind::Sessions)).then(|| {
             h_flex()
                 .gap(px(2.))
                 .child(
@@ -2412,7 +2436,8 @@ impl HubView {
                             this.prompt_add_workspace(&AddWorkspace, window, cx)
                         })),
                 )
-        });
+        }));
+        let _ = page;
         h_flex()
             .id(match side {
                 DockSide::Left => "left-dock-header",
@@ -2932,6 +2957,76 @@ impl HubView {
         self.file_view
             .update(cx, |view, cx| view.open(&workspace, path, window, cx));
         self.show_panel(PanelKind::File, cx);
+    }
+
+    /// Shows `path` in px0's page, starting px0 for the project when it is not
+    /// running yet. Without px0 installed the file goes to the external editor,
+    /// which is what the Edit button did before.
+    fn open_in_px0(
+        &mut self,
+        path: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chat) = self.active_chat.clone() else {
+            return;
+        };
+        let workspace = chat.read(cx).workspace().to_path_buf();
+        if crate::platform::px0_program().is_none() {
+            crate::platform::open_in_editor(&path);
+            return;
+        }
+        // The panel has to be on screen first: px0 is killed whenever it is not.
+        self.show_panel(PanelKind::Browser, cx);
+        // Another project needs another px0: the page is served per folder.
+        if self
+            .px0
+            .as_ref()
+            .is_some_and(|px0| px0.workspace() != workspace)
+        {
+            self.px0 = None;
+        }
+        if self.px0.is_none() {
+            let Some(px0) = crate::px0::Px0::start(&workspace) else {
+                self.notice = Some(("px0 did not start".into(), Color::Warning));
+                cx.notify();
+                return;
+            };
+            self.px0 = Some(px0);
+        }
+        let Some(px0) = self.px0.as_mut() else {
+            return;
+        };
+        if let Some(address) = px0.address().map(str::to_string) {
+            let url = crate::px0::file_address(&address, &workspace, &path);
+            self.browser
+                .update(cx, |browser, cx| browser.open(&url, window, cx));
+            return;
+        }
+        // The address comes with the first line px0 prints: wait for it off the
+        // foreground thread.
+        let Some(ready) = px0.ready() else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let address = ready.await.ok().flatten();
+            this.update_in(cx, move |hub, window, cx| {
+                let Some(address) = address else {
+                    hub.notice = Some(("px0 did not start".into(), Color::Warning));
+                    cx.notify();
+                    return;
+                };
+                if let Some(px0) = hub.px0.as_mut() {
+                    px0.set_address(address.clone());
+                }
+                let url = crate::px0::file_address(&address, &workspace, &path);
+                hub.show_panel(PanelKind::Browser, cx);
+                hub.browser
+                    .update(cx, |browser, cx| browser.open(&url, window, cx));
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn refresh_files(&mut self, cx: &mut Context<Self>) {
@@ -5991,9 +6086,16 @@ impl Render for HubView {
             || self.app_menu.is_some()
             || self.open_in_menu.is_some()
             || self.palette.is_some()
-            || self.shortcuts_open;
+            || self.shortcuts_open
+            // Another panel in front of the page hides it too: a native view
+            // knows nothing about the dock.
+            || !self.docks.is_visible(PanelKind::Browser);
         self.browser
             .update(cx, |browser, _| browser.set_covered(covered));
+        // px0 lives only while its page is on screen.
+        if self.px0.is_some() && !self.docks.is_visible(PanelKind::Browser) {
+            self.px0 = None;
+        }
         self.animation.set_active(self.sidebar_is_animating(cx), cx);
 
         let notice = self.notice.clone().map(|(message, color)| {

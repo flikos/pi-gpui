@@ -220,6 +220,12 @@ pub fn open_in_editor(path: &std::path::Path) {
     }
 }
 
+/// The px0 binary, when it is installed: a code navigator the app shows in its
+/// Browser panel. It has no bundle, so it lives on PATH alone.
+pub fn px0_program() -> Option<std::path::PathBuf> {
+    program_path(&crate::pi::standard_path(), "px0")
+}
+
 /// Whether `program` is on PATH. Uses the augmented PATH, not the app's own:
 /// an app opened from Finder has launchd's bare one, without ~/.local/bin.
 fn on_path(program: &str) -> bool {
