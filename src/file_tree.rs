@@ -15,6 +15,7 @@ use gpui::{
 
 use crate::diff::FileStatus;
 use crate::ui::prelude::*;
+use gpui_kit::component::scroll::Scrollbar;
 
 actions!(
     files,
@@ -608,16 +609,23 @@ impl Render for FilesPanel {
         } else if self.rows.is_empty() {
             self.render_message("This folder is empty.".into())
         } else {
-            uniform_list(
-                "file-tree",
-                self.rows.len(),
-                cx.processor(|this, range, _, cx| this.render_rows(range, cx)),
-            )
-            .track_scroll(&self.scroll)
-            .flex_1()
-            .px(px(6.))
-            .pb(px(10.))
-            .into_any_element()
+            div()
+                .relative()
+                .flex_1()
+                .min_h(px(0.))
+                .child(
+                    uniform_list(
+                        "file-tree",
+                        self.rows.len(),
+                        cx.processor(|this, range, _, cx| this.render_rows(range, cx)),
+                    )
+                    .track_scroll(&self.scroll)
+                    .size_full()
+                    .px(px(6.))
+                    .pb(px(10.)),
+                )
+                .child(Scrollbar::vertical(&self.scroll))
+                .into_any_element()
         };
         let project = self.workspace.as_ref().map(|workspace| {
             let name = workspace

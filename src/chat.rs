@@ -45,6 +45,7 @@ use crate::sessions;
 use crate::text_input::{self, TextInput};
 use crate::ui::AnimationTicker;
 use crate::ui::prelude::*;
+use gpui_kit::component::scroll::Scrollbar;
 
 actions!(
     chat,
@@ -4324,6 +4325,7 @@ impl Render for ChatView {
             div()
                 .flex_1()
                 .min_h(px(0.))
+                .relative()
                 .child(
                     list(
                         self.list_state.clone(),
@@ -4331,6 +4333,7 @@ impl Render for ChatView {
                     )
                     .size_full(),
                 )
+                .child(Scrollbar::vertical(&self.list_state))
                 .into_any_element()
         };
 

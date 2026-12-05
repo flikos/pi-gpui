@@ -17,6 +17,7 @@ use crate::sessions;
 use crate::text_input::TextInput;
 use crate::settings::Settings;
 use crate::ui::prelude::*;
+use gpui_kit::component::scroll::ScrollableElement;
 use crate::ui::{AnimationTicker, SyntaxColors};
 
 /// Lines drawn per file; the rest is summarized. Keeps a huge generated
@@ -1125,7 +1126,7 @@ impl Render for DiffPanel {
                     .id("diff-files")
                     .flex_1()
                     .min_h(px(0.))
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
                     .px(px(6.))
                     .pb(px(10.))
                     .children(files)

@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use crate::chat::{ChatEvent, ChatStatus, ChatView, DetailsExpanded};
 use crate::diff::DiffPanel;
 use crate::dock::{DockSide, Docks, PanelKind, right_share};
+use gpui_kit::component::scroll::ScrollableElement;
 use crate::file_tree::{FilesEvent, FilesPanel};
 use crate::pi::{self, Installation};
 use crate::pi_updates;
@@ -2018,7 +2019,7 @@ impl HubView {
                     )
                     .flex_1()
                     .min_h(px(0.))
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
                     .px(px(6.))
                     .pb(px(10.))
                     .children(workspaces),

@@ -8,6 +8,7 @@ use gpui::{AnyElement, Context, ElementId, FontWeight, div, px};
 
 use super::{HubView, PanelKind};
 use crate::ui::prelude::*;
+use gpui_kit::component::scroll::ScrollableElement;
 
 impl HubView {
     pub(super) fn render_overview(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -183,7 +184,7 @@ impl HubView {
         v_flex()
             .id("overview")
             .size_full()
-            .overflow_y_scroll()
+            .overflow_y_scrollbar()
             .child(
                 v_flex()
                     .w_full()
