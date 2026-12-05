@@ -47,6 +47,7 @@ actions!(
         ToggleDetails,
         CancelRename,
         OpenSettings,
+        CloseSettings,
         Minimize,
         Zoom,
         ToggleFullScreen,
@@ -139,6 +140,8 @@ pub fn bind_keys(cx: &mut App) {
             OpenSettings,
             Some(KEY_CONTEXT),
         ),
+        // Esc closes the settings page; the page lives at the hub's context.
+        KeyBinding::new("escape", CloseSettings, Some(KEY_CONTEXT)),
         KeyBinding::new(
             crate::keys::binding("cmd-b"),
             ToggleLeftDock,
@@ -5630,6 +5633,18 @@ impl HubView {
                                     },
                                 ))
                             })
+                            .child(
+                                IconButton::new("open-settings", IconName::Settings)
+                                    .toggle_state(self.settings_page.is_some())
+                                    .tooltip(Tooltip::with_keys("Settings", "⌘,"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if this.settings_page.is_some() {
+                                            this.close_settings(cx);
+                                        } else {
+                                            this.open_settings(&OpenSettings, window, cx);
+                                        }
+                                    })),
+                            )
                             .children(self.render_dock_toggle(DockSide::Right, cx))
                             .when(!cfg!(target_os = "macos"), |this| {
                                 this.child(
@@ -5878,6 +5893,14 @@ impl Render for HubView {
             .on_action(cx.listener(Self::toggle_details))
             .on_action(cx.listener(Self::select_session))
             .on_action(cx.listener(Self::open_settings))
+            // Esc closes the shortcuts overlay first, then the settings page.
+            .on_action(cx.listener(|this, _: &CloseSettings, window, cx| {
+                if this.shortcuts_open {
+                    this.toggle_shortcuts(window, cx);
+                } else {
+                    this.close_settings(cx);
+                }
+            }))
             .on_action(cx.listener(Self::open_session_search))
             .on_action(cx.listener(Self::toggle_left_dock))
             .on_action(cx.listener(Self::toggle_right_dock))
