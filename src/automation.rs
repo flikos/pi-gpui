@@ -107,6 +107,38 @@ async fn run(line: &str, window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<(
                 settle(window, cx).await?;
             }
         }
+        "drag" => {
+            let numbers: Vec<f64> = rest
+                .split_whitespace()
+                .map(str::parse::<f64>)
+                .collect::<Result<_, _>>()
+                .map_err(|_| "expected `x1 y1 x2 y2`")?;
+            let [x1, y1, x2, y2] = numbers[..] else {
+                return Err("expected `x1 y1 x2 y2`".into());
+            };
+            let target =
+                update(window, cx, |window, _| native_window(window))?.ok_or("no native window")?;
+            // Down, a few moves so the view sees a drag, then up.
+            // SAFETY: as in `settle`.
+            unsafe { send_mouse(target, MouseEvent::Move, x1, y1) };
+            settle(window, cx).await?;
+            unsafe { send_mouse(target, MouseEvent::Down, x1, y1) };
+            settle(window, cx).await?;
+            for step in 1..=4 {
+                let share = step as f64 / 4.;
+                unsafe {
+                    send_mouse(
+                        target,
+                        MouseEvent::Drag,
+                        x1 + (x2 - x1) * share,
+                        y1 + (y2 - y1) * share,
+                    )
+                };
+                settle(window, cx).await?;
+            }
+            unsafe { send_mouse(target, MouseEvent::Up, x2, y2) };
+            settle(window, cx).await?;
+        }
         "scroll" => {
             let mut numbers = rest.split_whitespace().map(str::parse::<f64>);
             let (Some(Ok(x)), Some(Ok(y)), Some(Ok(dx)), Some(Ok(dy))) = (
@@ -215,6 +247,8 @@ struct NativeWindow {
 #[derive(Clone, Copy)]
 enum MouseEvent {
     Move,
+    /// A move with the left button held: a drag, not a hover.
+    Drag,
     Down,
     Up,
 }
@@ -229,9 +263,11 @@ struct NSPoint {
 /// corner, as AppKit would. The event never passes through the system, so the
 /// real pointer stays where it is.
 unsafe fn send_mouse(target: NativeWindow, event: MouseEvent, x: f64, y: f64) {
-    // NSEventTypeMouseMoved, NSEventTypeLeftMouseDown, NSEventTypeLeftMouseUp.
+    // NSEventTypeMouseMoved, NSEventTypeLeftMouseDragged, NSEventTypeLeftMouseDown,
+    // NSEventTypeLeftMouseUp.
     let (kind, clicks): (usize, isize) = match event {
         MouseEvent::Move => (5, 0),
+        MouseEvent::Drag => (6, 1),
         MouseEvent::Down => (1, 1),
         MouseEvent::Up => (2, 1),
     };
@@ -259,6 +295,7 @@ unsafe fn send_mouse(target: NativeWindow, event: MouseEvent, x: f64, y: f64) {
         }
         let _: () = match event {
             MouseEvent::Move => msg_send![target.view, mouseMoved: native],
+            MouseEvent::Drag => msg_send![target.view, mouseDragged: native],
             MouseEvent::Down => msg_send![target.view, mouseDown: native],
             MouseEvent::Up => msg_send![target.view, mouseUp: native],
         };

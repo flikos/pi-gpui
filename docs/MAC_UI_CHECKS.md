@@ -35,6 +35,7 @@ Write the commands, one per line, to a temporary file and rename it to `command`
 | `type some text` | typed character by character |
 | `click 640 400` | press and release the left button |
 | `move 640 400` | move the pointer (hover) |
+| `drag 640 400 900 400` | press at one point, move to another with the button held, release |
 | `scroll 640 400 -200 0` | scroll at a point by `dx dy` points, like a trackpad: negative moves the content left or up |
 | `wait 500` | milliseconds |
 | `shot /tmp/window.png` | PNG of the window, one pixel per point. `shot /tmp/window.png 2x` saves full resolution |
@@ -57,5 +58,5 @@ ui 'click 520 731' 'type hello' 'key enter' 'wait 3000' 'shot /tmp/window.png'
 ## Limits
 
 - The app draws a frame after every command, because macOS stops the display link of a hidden window. Animations between commands are not captured.
-- Clicks are plain left clicks: no drags, right clicks or held modifiers.
+- Clicks and drags are plain left button presses: no right clicks or held modifiers.
 - Native dialogs (the folder picker, confirmation prompts) are separate windows and are not in the picture.
