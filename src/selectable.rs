@@ -16,9 +16,9 @@ use std::rc::Rc;
 use gpui::{
     App, AvailableSpace, Bounds, Context, CursorStyle, DispatchPhase, ElementId, Entity,
     FocusHandle, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, SharedString,
-    StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle, Window, fill, point, prelude::*,
-    px, relative, size,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
+    SharedString, StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle, Window, fill,
+    point, prelude::*, px, relative, size,
 };
 
 use crate::text_input::{TextLayout, paragraph_range_at, word_range_at};
@@ -66,6 +66,9 @@ pub struct TextSelection {
     /// Text of every block painted in the last frame, in document order. Copy
     /// reads it: only painted blocks are known, and only they can be selected.
     blocks: Vec<(Vec<u64>, SharedString)>,
+    /// Right-click menu: where it opened and the text to copy. The text is a
+    /// snapshot, so the menu still works if the click clears the selection.
+    menu: Option<(Point<Pixels>, SharedString)>,
 }
 
 impl TextSelection {
@@ -78,7 +81,36 @@ impl TextSelection {
             link_base: None,
             find: None,
             blocks: Vec::new(),
+            menu: None,
         }
+    }
+
+    pub fn menu(&self) -> Option<(Point<Pixels>, SharedString)> {
+        self.menu.clone()
+    }
+
+    pub fn has_menu(&self) -> bool {
+        self.menu.is_some()
+    }
+
+    pub fn open_menu(
+        &mut self,
+        position: Point<Pixels>,
+        text: SharedString,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu = Some((position, text));
+        cx.notify();
+    }
+
+    pub fn close_menu(&mut self, cx: &mut Context<Self>) {
+        if self.menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn copy_focus_handle(&self) -> FocusHandle {
+        self.copy_focus.clone()
     }
 
     pub fn set_find(
@@ -682,6 +714,7 @@ impl Element for SelectableText {
             let selection = selection.clone();
             let key = key.clone();
             let order = order.clone();
+            let hitbox = hitbox.clone();
             move |event: &MouseMoveEvent, phase, window, cx| {
                 if phase != DispatchPhase::Bubble {
                     return;
@@ -703,6 +736,27 @@ impl Element for SelectableText {
                         cx.notify();
                     }
                 });
+            }
+        });
+        window.on_mouse_event({
+            let hitbox = hitbox.clone();
+            let selection = selection.clone();
+            move |event: &MouseDownEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble
+                    || event.button != MouseButton::Right
+                    || !hitbox.is_hovered(window)
+                {
+                    return;
+                }
+                let Some(text) = selection.read(cx).selected_text() else {
+                    return;
+                };
+                let focus = selection.read(cx).copy_focus_handle();
+                window.focus(&focus, cx);
+                selection.update(cx, |selection, cx| {
+                    selection.open_menu(event.position, text.into(), cx)
+                });
+                cx.stop_propagation();
             }
         });
         let links: Vec<(Range<usize>, SharedString)> = self

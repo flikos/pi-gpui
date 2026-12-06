@@ -1603,6 +1603,12 @@ impl Render for ChatView {
             .on_action(cx.listener(Self::stash_draft))
             // Esc closes the stash and mention menus before it stops the run.
             .capture_action(cx.listener(|this, _: &CancelRun, _, cx| {
+                if this.selection.read(cx).has_menu() {
+                    this.selection
+                        .update(cx, |selection, cx| selection.close_menu(cx));
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.stash_open {
                     this.stash_open = false;
                     cx.notify();
@@ -1644,5 +1650,60 @@ impl Render for ChatView {
             .children(log_overlay)
             .children(find_bar)
             .children(stash_menu)
+            .children(self.render_selection_menu(cx))
+    }
+}
+
+impl ChatView {
+    /// Copy for a right click on selected text in the transcript.
+    fn render_selection_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (position, text) = self.selection.read(cx).menu()?;
+        let colors = cx.theme().colors.clone();
+        let copy = h_flex()
+            .id("selection-copy")
+            .h(px(28.))
+            .px(px(8.))
+            .gap(px(16.))
+            .rounded(px(5.))
+            .cursor_pointer()
+            .hover(|style| style.bg(colors.element_hover))
+            .child(Label::new("Copy").size(LabelSize::Small))
+            .child(div().flex_1())
+            .child(
+                Label::new(crate::keys::label("⌘C"))
+                    .size(LabelSize::XSmall)
+                    .color(Color::Placeholder),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.to_string()));
+                this.selection
+                    .update(cx, |selection, cx| selection.close_menu(cx));
+            }));
+        Some(
+            deferred(
+                anchored()
+                    .position(position)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(
+                        v_flex()
+                            .id("selection-menu")
+                            .w(px(160.))
+                            .p(px(4.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(colors.border)
+                            .bg(colors.elevated_surface_background)
+                            .shadow_lg()
+                            .occlude()
+                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                this.selection
+                                    .update(cx, |selection, cx| selection.close_menu(cx));
+                            }))
+                            .child(copy),
+                    ),
+            )
+            .with_priority(2)
+            .into_any_element(),
+        )
     }
 }
