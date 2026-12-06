@@ -307,6 +307,7 @@ impl HubView {
         self.search_open = false;
         if self.settings_page.is_none() {
             self.settings_page = Some(SettingsPage {
+                section: SettingsSection::default(),
                 ui_font: text_field(settings.ui_font_family.clone(), ".SystemUIFont", cx),
                 code_font: text_field(settings.buffer_font_family.clone(), "JetBrains Mono NL", cx),
                 chat_width: text_field(
@@ -325,6 +326,87 @@ impl HubView {
         self.ensure_providers(cx);
         window.focus(&self.focus_handle, cx);
         cx.notify();
+    }
+
+    /// The Settings page's left panel: one row per section, then pi's state.
+    pub(super) fn render_settings_nav(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(page) = &self.settings_page else {
+            return div().into_any_element();
+        };
+        let plugin_sections = self.plugins.read(cx).settings_sections();
+        let current = effective_settings_section(&page.section, &plugin_sections);
+        let item = |section: SettingsSection, cx: &mut Context<Self>| {
+            let selected = section == current;
+            let id = format!("settings-section:{}", section.key());
+            let icon = section.icon();
+            let title = section.title();
+            ListItem::new(ElementId::Name(id.into()))
+                .toggle_state(selected)
+                .start_slot(Icon::new(icon).size(IconSize::Small).color(if selected {
+                    Color::Default
+                } else {
+                    Color::Muted
+                }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let Some(page) = &mut this.settings_page else {
+                        return;
+                    };
+                    if page.section != section {
+                        page.section = section.clone();
+                        cx.notify();
+                    }
+                }))
+                .child(Label::new(title).size(LabelSize::Small).color(if selected {
+                    Color::Default
+                } else {
+                    Color::Muted
+                }))
+                .into_any_element()
+        };
+        let mut rows = vec![
+            item(SettingsSection::Providers, cx),
+            item(SettingsSection::Appearance, cx),
+            item(SettingsSection::Notifications, cx),
+            item(SettingsSection::Fonts, cx),
+        ];
+        rows.extend(
+            plugin_sections
+                .iter()
+                .map(|(name, _)| item(SettingsSection::Plugin(name.clone()), cx)),
+        );
+        v_flex()
+            .size_full()
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scrollbar()
+                    .px(px(6.))
+                    .py(px(4.))
+                    .children(rows),
+            )
+            .child(self.render_installation_status(cx))
+            .into_any_element()
+    }
+
+    pub(super) fn render_settings_nav_header(&self) -> AnyElement {
+        h_flex()
+            .flex_none()
+            .h(px(40.))
+            .pl(px(12.))
+            .pr(px(8.))
+            .gap(px(6.))
+            .child(
+                Icon::new(IconName::Settings)
+                    .size(IconSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(
+                Label::new("Settings")
+                    .size(LabelSize::Small)
+                    .weight(FontWeight::MEDIUM),
+            )
+            .into_any_element()
     }
 
     /// A text field for every text or number plugin setting on the page.
@@ -511,14 +593,6 @@ impl HubView {
                 // Not shrinkable: its real width decides whether it wraps below.
                 .child(div().flex_none().child(control))
                 .into_any_element()
-        };
-        let group = |title: SharedString| {
-            div().pt(px(24.)).pb(px(4.)).child(
-                Label::new(title)
-                    .size(LabelSize::Small)
-                    .color(Color::Placeholder)
-                    .weight(FontWeight::MEDIUM),
-            )
         };
 
         // A segmented control, as in Zed's settings.
@@ -917,17 +991,117 @@ impl HubView {
                 .into_any_element()
         };
 
-        // Each plugin with settings gets its own group after the app's own.
-        let mut plugin_rows: Vec<AnyElement> = Vec::new();
-        for (name, settings) in self.plugins.read(cx).settings_sections() {
-            plugin_rows.push(group(name).into_any_element());
-            for setting in settings {
-                let control = self.render_plugin_setting(page, &setting, &current, cx);
-                plugin_rows.push(row(
-                    setting.title.clone(),
-                    setting.description.clone().unwrap_or_default(),
-                    control,
+        let plugin_sections = self.plugins.read(cx).settings_sections();
+        let section = effective_settings_section(&page.section, &plugin_sections);
+        let (section_title, section_description): (SharedString, SharedString) = match &section {
+            SettingsSection::Providers => (
+                "Model providers".into(),
+                "Log pi in to a provider with an account or an API key, like /login in pi's terminal. pi does the sign-in and keeps the credentials in ~/.pi/agent/auth.json; the app never reads them.".into(),
+            ),
+            SettingsSection::Appearance => (
+                "Appearance".into(),
+                "The theme, how much of pi's work the transcript shows, and how wide the chat column is.".into(),
+            ),
+            SettingsSection::Notifications => (
+                "Notifications".into(),
+                "When the app tells you that a run finished or pi needs an answer.".into(),
+            ),
+            SettingsSection::Fonts => (
+                "Fonts".into(),
+                "Font families and text sizes for the interface, the conversation and code.".into(),
+            ),
+            SettingsSection::Plugin(name) => (
+                name.clone(),
+                format!("Settings that {name} declares in its plugin manifest.").into(),
+            ),
+        };
+
+        // Only the selected section's rows are built: a theme problem or a
+        // provider login lives on its own page, not under every section.
+        let mut rows: Vec<AnyElement> = Vec::new();
+        match &section {
+            SettingsSection::Providers => rows.extend(self.render_providers(cx)),
+            SettingsSection::Appearance => {
+                rows.push(row(
+                    "Theme".into(),
+                    "System follows the system light or dark mode and switches between the two Ayu themes.".into(),
+                    theme_control,
                 ));
+                rows.push(row(
+                    "More themes".into(),
+                    format!(
+                        "Themes that ship with the app, plus JSON files in {themes_label}. Six colors are enough; Zed themes work too. Edits apply on save."
+                    )
+                    .into(),
+                    custom_control,
+                ));
+                rows.extend(theme_banner.map(IntoElement::into_any_element));
+                rows.push(row(
+                    "Detail level".into(),
+                    "How much of pi's work the transcript shows: every tool call open, one quiet line per step, or only the conversation (failed steps stay).".into(),
+                    verbosity_control,
+                ));
+                rows.push(row(
+                    "Permissions, experience and autopilot are per chat".into(),
+                    "The modes below are the default for chats you open from now on. An open chat keeps its own, changed with the chips in its composer."
+                        .into(),
+                    permission_control,
+                ));
+                rows.push(row(
+                    "Chat width".into(),
+                    "How wide the column of the messages and the message field is: a panel opening beside the chat leaves the width in pixels alone and changes the share of the room it takes, and the column is never less than half that room. Drag the edges of the chat, type a share here, or move the slider, which jumps to a half, three quarters or all of it."
+                        .into(),
+                    width_control,
+                ));
+            }
+            SettingsSection::Notifications => rows.push(row(
+                "Desktop notifications".into(),
+                "A notification when a run finishes or pi asks a question: always, only while the window is in the background, or never. macOS asks for permission the first time."
+                    .into(),
+                notifications_control,
+            )),
+            SettingsSection::Fonts => {
+                rows.push(row(
+                    "Interface font".into(),
+                    "Font family of the whole interface. \".SystemUIFont\" is the system font.".into(),
+                    field("ui_font_family", &page.ui_font, cx),
+                ));
+                rows.push(row(
+                    "Interface scale".into(),
+                    "All text of the interface at once, like zooming a page. Also ui_scale in settings.json."
+                        .into(),
+                    scale_stepper,
+                ));
+                rows.push(row(
+                    "Message size".into(),
+                    "Text size of your messages and the agent's answers.".into(),
+                    stepper("agent_font_size", current.agent_font_size, cx),
+                ));
+                rows.push(row(
+                    "Code font".into(),
+                    "Font family of code blocks, tool output and inline code.".into(),
+                    field("buffer_font_family", &page.code_font, cx),
+                ));
+                rows.push(row(
+                    "Code size".into(),
+                    "Text size of code blocks and tool output.".into(),
+                    stepper("buffer_font_size", current.buffer_font_size, cx),
+                ));
+            }
+            SettingsSection::Plugin(name) => {
+                if let Some((_, settings)) = plugin_sections
+                    .iter()
+                    .find(|(plugin, _)| plugin == name)
+                {
+                    for setting in settings {
+                        let control = self.render_plugin_setting(page, setting, &current, cx);
+                        rows.push(row(
+                            setting.title.clone(),
+                            setting.description.clone().unwrap_or_default(),
+                            control,
+                        ));
+                    }
+                }
             }
         }
 
@@ -944,14 +1118,19 @@ impl HubView {
                             .text_size(crate::settings::Settings::get(cx).scaled(20.))
                             .line_height(crate::settings::Settings::get(cx).scaled(28.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Settings"),
+                            .child(section_title),
+                    )
+                    .child(
+                        Label::new(section_description)
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
                     )
                     .child(
                         Label::new(format!(
-                            "Saved in {path_label}. The file is the source of truth: edit it by hand or let an agent change it, and the app applies it on save."
+                            "Saved in {path_label}. The file is the source of truth; edits apply on save."
                         ))
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
+                        .size(LabelSize::XSmall)
+                        .color(Color::Placeholder),
                     ),
             )
             .child(
@@ -989,7 +1168,9 @@ impl HubView {
         });
 
         div()
-            .id("settings-page")
+            .id(ElementId::Name(
+                format!("settings-page:{}", section.key()).into(),
+            ))
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
@@ -1002,75 +1183,7 @@ impl HubView {
                     .py(px(28.))
                     .child(header)
                     .children(error_banner)
-                    .child(group("Model providers".into()))
-                    .children(self.render_providers(cx))
-                    .child(group("Appearance".into()))
-                    .child(row(
-                        "Theme".into(),
-                        "System follows the system light or dark mode and switches between the two Ayu themes.".into(),
-                        theme_control,
-                    ))
-                    .child(row(
-                        "More themes".into(),
-                        format!(
-                            "Themes that ship with the app, plus JSON files in {themes_label}. Six colors are enough; Zed themes work too. Edits apply on save."
-                        )
-                        .into(),
-                        custom_control,
-                    ))
-                    .children(theme_banner)
-                    .child(row(
-                        "Detail level".into(),
-                        "How much of pi's work the transcript shows: every tool call open, one quiet line per step, or only the conversation (failed steps stay).".into(),
-                        verbosity_control,
-                    ))
-                    .child(row(
-                        "Permissions, experience and autopilot are per chat".into(),
-                        "The modes below are the default for chats you open from now on. An open chat keeps its own, changed with the chips in its composer."
-                            .into(),
-                        permission_control,
-                    ))
-                    .child(row(
-                        "Chat width".into(),
-                        "How wide the column of the messages and the message field is: a panel opening beside the chat leaves the width in pixels alone and changes the share of the room it takes, and the column is never less than half that room. Drag the edges of the chat, type a share here, or move the slider, which jumps to a half, three quarters or all of it."
-                            .into(),
-                        width_control,
-                    ))
-                    .child(group("Notifications".into()))
-                    .child(row(
-                        "Desktop notifications".into(),
-                        "A notification when a run finishes or pi asks a question: always, only while the window is in the background, or never. macOS asks for permission the first time."
-                            .into(),
-                        notifications_control,
-                    ))
-                    .child(group("Fonts".into()))
-                    .child(row(
-                        "Interface font".into(),
-                        "Font family of the whole interface. \".SystemUIFont\" is the system font.".into(),
-                        field("ui_font_family", &page.ui_font, cx),
-                    ))
-                    .child(row(
-                        "Interface scale".into(),
-                        "All text of the interface at once, like zooming a page. Also ui_scale in settings.json."
-                            .into(),
-                        scale_stepper,
-                    ))
-                    .child(row(
-                        "Message size".into(),
-                        "Text size of your messages and the agent's answers.".into(),
-                        stepper("agent_font_size", current.agent_font_size, cx),
-                    ))
-                    .child(row(
-                        "Code font".into(),
-                        "Font family of code blocks, tool output and inline code.".into(),
-                        field("buffer_font_family", &page.code_font, cx),
-                    ))
-                    .child(row(
-                        "Code size".into(),
-                        "Text size of code blocks and tool output.".into(),
-                        stepper("buffer_font_size", current.buffer_font_size, cx),
-                    ))
-                    .children(plugin_rows),
+                    .children(rows),
             )
             .into_any_element()
     }
@@ -1190,5 +1303,21 @@ impl HubView {
                     .into_any_element()
             }
         }
+    }
+}
+
+/// What the page shows: the selected section, or Appearance when the plugin
+/// that owned it is no longer loaded.
+fn effective_settings_section(
+    section: &SettingsSection,
+    plugin_sections: &[(SharedString, Vec<PluginSetting>)],
+) -> SettingsSection {
+    match section {
+        SettingsSection::Plugin(name)
+            if !plugin_sections.iter().any(|(plugin, _)| plugin == name) =>
+        {
+            SettingsSection::Appearance
+        }
+        other => other.clone(),
     }
 }

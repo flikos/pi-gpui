@@ -331,18 +331,6 @@ impl HubView {
         };
         let colors = cx.theme().colors.clone();
         let mut rows = Vec::new();
-        rows.push(
-            div()
-                .pb(px(10.))
-                .child(
-                    Label::new(
-                        "Log pi in to a provider with an account or an API key, like /login in pi's terminal. pi does the sign-in and keeps the credentials in ~/.pi/agent/auth.json; the app never reads them.",
-                    )
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
-                )
-                .into_any_element(),
-        );
 
         if let Some(login) = &providers.login {
             rows.push(self.render_login(login, cx));

@@ -310,12 +310,60 @@ enum UpdatePopover {
 
 /// Text fields of the open Settings page (the other controls need no state).
 struct SettingsPage {
+    /// The section the left panel highlights and the main area shows.
+    section: SettingsSection,
     ui_font: Entity<TextInput>,
     code_font: Entity<TextInput>,
     /// The chat width as the field shows it, e.g. "70%".
     chat_width: Entity<TextInput>,
     /// Text and number fields of plugin settings, by settings.json key.
     plugin_fields: std::collections::HashMap<String, Entity<TextInput>>,
+}
+
+/// Sections of the Settings page: the left panel lists them and the main
+/// area shows one at a time.
+#[derive(Clone, Default, PartialEq, Eq)]
+enum SettingsSection {
+    #[default]
+    Providers,
+    Appearance,
+    Notifications,
+    Fonts,
+    /// A plugin's own settings, named after the plugin.
+    Plugin(SharedString),
+}
+
+impl SettingsSection {
+    /// Stable id for the navigation row and the scroll position.
+    fn key(&self) -> SharedString {
+        match self {
+            Self::Providers => "providers".into(),
+            Self::Appearance => "appearance".into(),
+            Self::Notifications => "notifications".into(),
+            Self::Fonts => "fonts".into(),
+            Self::Plugin(name) => format!("plugin:{name}").into(),
+        }
+    }
+
+    fn title(&self) -> SharedString {
+        match self {
+            Self::Providers => "Model providers".into(),
+            Self::Appearance => "Appearance".into(),
+            Self::Notifications => "Notifications".into(),
+            Self::Fonts => "Fonts".into(),
+            Self::Plugin(name) => name.clone(),
+        }
+    }
+
+    fn icon(&self) -> IconName {
+        match self {
+            Self::Providers => IconName::Sparkle,
+            Self::Appearance => IconName::Eye,
+            Self::Notifications => IconName::Info,
+            Self::Fonts => IconName::File,
+            Self::Plugin(_) => IconName::Tool,
+        }
+    }
 }
 
 struct OpenChat {
@@ -1112,11 +1160,19 @@ impl HubView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let dock = self.docks.dock(side);
-        if !dock.is_shown() {
+        // While Settings is open, the left dock holds its section list even if
+        // the user closed the Sessions dock.
+        let settings_nav = side == DockSide::Left && self.settings_page.is_some();
+        if !settings_nav && !dock.is_shown() {
             return None;
         }
-        let active = dock.active?;
-        let (left_width, right_width) = self.docks.widths(viewport);
+        let (left_width, right_width) = if self.settings_page.is_some() {
+            // The section list stands in for the Sessions dock, so the right
+            // dock is capped as if the left one were open.
+            self.docks.widths_for(viewport, true)
+        } else {
+            self.docks.widths(viewport)
+        };
         let width = match side {
             DockSide::Left => left_width,
             DockSide::Right => right_width,
@@ -1126,25 +1182,34 @@ impl HubView {
             return None;
         }
         let colors = cx.theme().colors.clone();
-        let content = match active {
-            PanelKind::Sessions => self.render_sessions_panel(cx),
-            PanelKind::Files => AnyView::from(self.files_panel.clone())
-                .cached(StyleRefinement::default().size_full())
-                .into_any_element(),
-            PanelKind::File => AnyView::from(self.file_view.clone())
-                .cached(StyleRefinement::default().size_full())
-                .into_any_element(),
-            PanelKind::Diff => AnyView::from(self.diff_panel.clone())
-                .cached(StyleRefinement::default().size_full())
-                .into_any_element(),
-            PanelKind::Overview => self.render_overview(cx),
-            PanelKind::Browser => AnyView::from(self.browser.clone())
-                .cached(StyleRefinement::default().size_full())
-                .into_any_element(),
+        let (header, content) = if settings_nav {
+            (
+                self.render_settings_nav_header(),
+                self.render_settings_nav(cx),
+            )
+        } else {
+            let active = dock.active?;
+            let content = match active {
+                PanelKind::Sessions => self.render_sessions_panel(cx),
+                PanelKind::Files => AnyView::from(self.files_panel.clone())
+                    .cached(StyleRefinement::default().size_full())
+                    .into_any_element(),
+                PanelKind::File => AnyView::from(self.file_view.clone())
+                    .cached(StyleRefinement::default().size_full())
+                    .into_any_element(),
+                PanelKind::Diff => AnyView::from(self.diff_panel.clone())
+                    .cached(StyleRefinement::default().size_full())
+                    .into_any_element(),
+                PanelKind::Overview => self.render_overview(cx),
+                PanelKind::Browser => AnyView::from(self.browser.clone())
+                    .cached(StyleRefinement::default().size_full())
+                    .into_any_element(),
+            };
+            (self.render_dock_header(side, cx), content)
         };
         let body = v_flex()
             .size_full()
-            .child(self.render_dock_header(side, cx))
+            .child(header)
             .child(v_flex().flex_1().min_h(px(0.)).child(content));
         // The left dock's width is fixed, so only the right one has a handle.
         let handle = (side == DockSide::Right).then(|| {

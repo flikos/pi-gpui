@@ -193,16 +193,22 @@ impl Docks {
     /// less than `CHAT_MIN_SHARE`, and the right one widens to half the window
     /// once it is alone.
     pub fn widths(&self, viewport: f32) -> (f32, f32) {
+        self.widths_for(viewport, self.left.is_shown())
+    }
+
+    /// Like `widths`, with the left dock's visibility chosen by the caller:
+    /// the Settings page keeps its section list on the left even while the
+    /// Sessions dock is closed.
+    pub fn widths_for(&self, viewport: f32, left_shown: bool) -> (f32, f32) {
         let viewport = viewport.max(1.);
-        let left_wanted = self.left.is_shown();
-        let right = self.right_width(viewport, left_wanted);
-        let left = if left_wanted && viewport - right - LEFT_WIDTH >= CHAT_MIN_SHARE * viewport {
+        let right = self.right_width(viewport, left_shown);
+        let left = if left_shown && viewport - right - LEFT_WIDTH >= CHAT_MIN_SHARE * viewport {
             LEFT_WIDTH
         } else {
             0.
         };
         // The sidebar stepped aside, so the right dock is on its own.
-        let right = if left_wanted && left == 0. {
+        let right = if left_shown && left == 0. {
             self.right_width(viewport, false)
         } else {
             right
