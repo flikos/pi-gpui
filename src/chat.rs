@@ -35,6 +35,7 @@ use gpui::{
 use serde_json::{Value, json};
 
 use crate::attachments::{self, Picture};
+use crate::file_tree::DraggedFile;
 use crate::jsonl::{JsonlMessage, JsonlProcess};
 use crate::markdown::{self, Node};
 use crate::pi::{self, Installation};
@@ -785,6 +786,22 @@ impl ChatView {
             }
             PluginEvent::Notify { .. } | PluginEvent::Request(_) => {}
         }
+    }
+
+    /// Attaches dropped files as chips and puts the caret back in the composer.
+    fn attach_files(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        self.composer
+            .update(cx, |composer, cx| composer.attach_paths(&paths, cx));
+        let focus = self.composer.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
     }
 
     fn run_plugin_command(&mut self, command: &str, cx: &mut Context<Self>) {
@@ -4060,16 +4077,11 @@ impl ChatView {
                             .relative()
                             .when(slash_menu.is_some(), |this| this.key_context(SLASH_CONTEXT))
                             // Files dropped from Finder become chips, like pasted ones.
-                            .on_drop(cx.listener(
-                                |this, paths: &gpui::ExternalPaths, window, cx| {
-                                    let paths = paths.paths().to_vec();
-                                    this.composer.update(cx, |composer, cx| {
-                                        composer.attach_paths(&paths, cx)
-                                    });
-                                    window.focus(&this.composer.read(cx).focus_handle(cx), cx);
-                                },
-                            ))
                             .drag_over::<gpui::ExternalPaths>({
+                                let border = colors.text_accent;
+                                move |style, _, _, _| style.border_color(border)
+                            })
+                            .drag_over::<DraggedFile>({
                                 let border = colors.text_accent;
                                 move |style, _, _, _| style.border_color(border)
                             })
@@ -4376,6 +4388,16 @@ impl Render for ChatView {
             .relative()
             .key_context(key_context.as_str())
             .track_focus(&self.focus_handle)
+            // A file from Finder or from the Files panel lands wherever the
+            // chat is, not only on the composer.
+            .on_drop(cx.listener(
+                |this, paths: &gpui::ExternalPaths, window, cx| {
+                    this.attach_files(paths.paths().to_vec(), window, cx)
+                },
+            ))
+            .on_drop(cx.listener(|this, file: &DraggedFile, window, cx| {
+                this.attach_files(vec![file.path.clone()], window, cx)
+            }))
             .on_action(cx.listener(Self::dialog_up))
             .on_action(cx.listener(Self::dialog_down))
             .on_action(cx.listener(Self::dialog_confirm))

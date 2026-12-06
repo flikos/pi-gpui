@@ -44,6 +44,32 @@ pub fn bind_keys(cx: &mut gpui::App) {
     ]);
 }
 
+/// A row on its way to the chat: the file it points at, drawn as a chip while
+/// the cursor carries it.
+#[derive(Clone)]
+pub struct DraggedFile {
+    pub path: PathBuf,
+    pub name: SharedString,
+}
+
+impl Render for DraggedFile {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors.clone();
+        h_flex()
+            .h(px(26.))
+            .max_w(px(220.))
+            .px(px(10.))
+            .gap(px(6.))
+            .rounded(px(5.))
+            .bg(colors.elevated_surface_background)
+            .border_1()
+            .border_color(colors.border)
+            .shadow_md()
+            .child(Icon::new(IconName::File).size(IconSize::XSmall).color(Color::Muted))
+            .child(Label::new(self.name.clone()).size(LabelSize::Small).truncate())
+    }
+}
+
 pub enum FilesEvent {
     /// "Add to message": a path relative to the project.
     InsertPath(String),
@@ -435,6 +461,10 @@ impl FilesPanel {
                         .unwrap_or_default()
                 };
                 let menu_path = entry.path.clone();
+                let drag_file = DraggedFile {
+                    path: entry.path.clone(),
+                    name: name.clone().into(),
+                };
                 Some(
                     h_flex()
                         .id(("file-row", index))
@@ -449,6 +479,7 @@ impl FilesPanel {
                         .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                             this.click_row(&entry, event, window, cx)
                         }))
+                        .on_drag(drag_file, |file, _, _, cx| cx.new(|_| file.clone()))
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
