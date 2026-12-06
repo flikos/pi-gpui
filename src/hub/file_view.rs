@@ -84,11 +84,7 @@ impl FileView {
             .to_string_lossy()
             .to_string()
             .into();
-        self.files.push(OpenFile {
-            path,
-            name,
-            editor,
-        });
+        self.files.push(OpenFile { path, name, editor });
         self.active = self.files.len() - 1;
         cx.notify();
     }
@@ -150,9 +146,13 @@ impl Render for FileView {
                 .items_center()
                 .justify_center()
                 .child(
-                    Label::new(self.error.clone().unwrap_or_else(|| "Pick a file in Files".into()))
-                        .size(LabelSize::XSmall)
-                        .color(Color::Placeholder),
+                    Label::new(
+                        self.error
+                            .clone()
+                            .unwrap_or_else(|| "Pick a file in Files".into()),
+                    )
+                    .size(LabelSize::XSmall)
+                    .color(Color::Placeholder),
                 )
                 .into_any_element();
         }
@@ -166,17 +166,15 @@ impl Render for FileView {
                 cx.notify();
             }))
             .children(self.files.iter().enumerate().map(|(index, file)| {
-                Tab::new()
-                    .label(file.name.clone())
-                    .suffix(
-                        IconButton::new(("file-tab-close", index), IconName::Close)
-                            .icon_size(IconSize::XSmall)
-                            .tooltip(Tooltip::text("Close"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.close(index, cx);
-                            })),
-                    )
+                Tab::new().label(file.name.clone()).suffix(
+                    IconButton::new(("file-tab-close", index), IconName::Close)
+                        .icon_size(IconSize::XSmall)
+                        .tooltip(Tooltip::text("Close"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.close(index, cx);
+                        })),
+                )
             }));
 
         let path = self.files[active].path.clone();

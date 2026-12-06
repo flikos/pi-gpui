@@ -19,24 +19,23 @@ impl ChatView {
     /// this call if a plugin draws the tool.
     pub(super) fn open_plugin_view(
         &mut self,
-        record: &Value,
+        tool: &str,
+        args: &Value,
         call_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let tool = record["toolName"].as_str().unwrap_or_default();
         if self.plugins.read(cx).tool_view(tool).is_none() {
             return;
         }
-        if let Some(Row::Tool { view, .. }) = self.rows.last_mut() {
+        if let Some(Row::Tool { view, .. }) = self.transcript.rows.last_mut() {
             *view = Some(SharedString::from(call_id.to_string()));
         }
         let context = CommandContext {
             workspace: Some(self.workspace.clone()),
             session: self.session_file.clone(),
         };
-        let args = record["args"].clone();
         self.plugins.update(cx, |registry, cx| {
-            registry.open_view(tool, call_id, &args, context, cx)
+            registry.open_view(tool, call_id, args, context, cx)
         });
     }
 

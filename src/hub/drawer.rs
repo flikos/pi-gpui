@@ -31,7 +31,13 @@ impl TerminalTabs {
 
 impl HubView {
     fn terminal_workspace(&self, cx: &Context<Self>) -> Option<PathBuf> {
-        Some(self.active_chat.as_ref()?.read(cx).workspace().to_path_buf())
+        Some(
+            self.active_chat
+                .as_ref()?
+                .read(cx)
+                .workspace()
+                .to_path_buf(),
+        )
     }
 
     fn active_terminal(&self, cx: &Context<Self>) -> Option<Entity<TerminalView>> {
@@ -83,7 +89,12 @@ impl HubView {
         self.add_terminal(&workspace, window, cx);
     }
 
-    pub(super) fn add_terminal(&mut self, workspace: &Path, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn add_terminal(
+        &mut self,
+        workspace: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match TerminalView::new(workspace, cx) {
             Ok(view) => {
                 let path = workspace.to_path_buf();
@@ -108,7 +119,10 @@ impl HubView {
             }
             Err(error) => {
                 self.terminal_open = false;
-                self.notice = Some((format!("Could not start a terminal: {error}"), Color::Warning));
+                self.notice = Some((
+                    format!("Could not start a terminal: {error}"),
+                    Color::Warning,
+                ));
             }
         }
         cx.notify();
@@ -197,59 +211,61 @@ impl HubView {
         let several = tabs.tabs.len() > 1;
         // shortcut: chips don't scroll, so a project with a dozen shells clips
         // them; upgrade when someone keeps that many open.
-        let chips = tabs.tabs.iter().enumerate().map(|(index, (view, _))| {
-            let is_active = index == tabs.active;
-            let id = view.entity_id();
-            let name = view.read(cx).name.clone();
-            let label = if several {
-                format!("{name} {}", index + 1)
-            } else {
-                name.to_string()
-            };
-            let close_workspace = workspace.clone();
-            h_flex()
-                .id(("terminal-tab", index))
-                .flex_none()
-                .max_w(px(200.))
-                .h(px(24.))
-                .pl(px(8.))
-                .pr(px(2.))
-                .gap(px(6.))
-                .rounded(px(6.))
-                .cursor_pointer()
-                .when(is_active, |this| this.bg(colors.ghost_element_selected))
-                .when(!is_active, |this| {
-                    this.hover(|style| style.bg(colors.ghost_element_hover))
-                })
-                .on_click(cx.listener({
-                    let view = view.clone();
-                    let workspace = workspace.clone();
-                    move |this, _, window, cx| {
-                        if let Some(tabs) = this.terminals.get_mut(&workspace) {
-                            tabs.active = index;
+        let chips =
+            tabs.tabs.iter().enumerate().map(|(index, (view, _))| {
+                let is_active = index == tabs.active;
+                let id = view.entity_id();
+                let name = view.read(cx).name.clone();
+                let label = if several {
+                    format!("{name} {}", index + 1)
+                } else {
+                    name.to_string()
+                };
+                let close_workspace = workspace.clone();
+                h_flex()
+                    .id(("terminal-tab", index))
+                    .flex_none()
+                    .max_w(px(200.))
+                    .h(px(24.))
+                    .pl(px(8.))
+                    .pr(px(2.))
+                    .gap(px(6.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .when(is_active, |this| this.bg(colors.ghost_element_selected))
+                    .when(!is_active, |this| {
+                        this.hover(|style| style.bg(colors.ghost_element_hover))
+                    })
+                    .on_click(cx.listener({
+                        let view = view.clone();
+                        let workspace = workspace.clone();
+                        move |this, _, window, cx| {
+                            if let Some(tabs) = this.terminals.get_mut(&workspace) {
+                                tabs.active = index;
+                            }
+                            window.focus(&view.focus_handle(cx), cx);
+                            cx.notify();
                         }
-                        window.focus(&view.focus_handle(cx), cx);
-                        cx.notify();
-                    }
-                }))
-                .child(
-                    Label::new(label)
-                        .size(LabelSize::Small)
-                        .truncate()
-                        .color(if is_active { Color::Default } else { Color::Muted }),
-                )
-                .child(
-                    IconButton::new(("terminal-close", index), IconName::Close)
-                        .size(ButtonSize::Compact)
-                        .icon_size(IconSize::XSmall)
-                        .tooltip(Tooltip::text("Close terminal"))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.close_terminal(&close_workspace, id, window, cx);
-                        })),
-                )
-                .into_any_element()
-        });
+                    }))
+                    .child(Label::new(label).size(LabelSize::Small).truncate().color(
+                        if is_active {
+                            Color::Default
+                        } else {
+                            Color::Muted
+                        },
+                    ))
+                    .child(
+                        IconButton::new(("terminal-close", index), IconName::Close)
+                            .size(ButtonSize::Compact)
+                            .icon_size(IconSize::XSmall)
+                            .tooltip(Tooltip::text("Close terminal"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.close_terminal(&close_workspace, id, window, cx);
+                            })),
+                    )
+                    .into_any_element()
+            });
         let header = h_flex()
             .flex_none()
             .h(px(TERMINAL_HEADER_HEIGHT))
@@ -297,9 +313,12 @@ impl HubView {
                     })),
             );
         // Leave the chat some room however tall the drawer was dragged.
-        let max_height =
-            (f32::from(window.viewport_size().height) * TERMINAL_MAX_SHARE).max(TERMINAL_MIN_HEIGHT);
-        let height = self.terminal_height.max(TERMINAL_MIN_HEIGHT).min(max_height);
+        let max_height = (f32::from(window.viewport_size().height) * TERMINAL_MAX_SHARE)
+            .max(TERMINAL_MIN_HEIGHT);
+        let height = self
+            .terminal_height
+            .max(TERMINAL_MIN_HEIGHT)
+            .min(max_height);
         Some(
             v_flex()
                 .id("terminal-drawer")

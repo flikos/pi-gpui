@@ -17,7 +17,6 @@ use super::{
     ToggleSearchWord,
 };
 use crate::session_search::{self, Query, Results, Role};
-use crate::sessions;
 use crate::text_input::{self, TextInput};
 use crate::ui::prelude::*;
 
@@ -450,7 +449,7 @@ impl HubView {
                                 1 => "1 match".to_string(),
                                 matches => format!("{} matches", thousands(matches)),
                             },
-                            sessions::relative_age(found.modified)
+                            crate::sessions::relative_age(found.modified)
                         ))
                         .size(LabelSize::XSmall)
                         .color(Color::Placeholder),

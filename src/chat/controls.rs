@@ -126,7 +126,10 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         let current = self.permission_mode.clone();
-        let values: Vec<&str> = available_modes(cx).iter().map(|(value, ..)| *value).collect();
+        let values: Vec<&str> = available_modes(cx)
+            .iter()
+            .map(|(value, ..)| *value)
+            .collect();
         let next = next_mode(&current, &values).to_string();
         self.set_permission_mode(&next, cx);
     }
@@ -223,7 +226,9 @@ impl ChatView {
             .px(px(6.))
             .rounded(px(5.))
             .cursor_pointer()
-            .when(self.permission_menu, |this| this.bg(colors.ghost_element_selected))
+            .when(self.permission_menu, |this| {
+                this.bg(colors.ghost_element_selected)
+            })
             .hover(|style| style.bg(colors.ghost_element_hover))
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_click(cx.listener(|this, _, _, cx| this.toggle_permission_menu(cx)))
@@ -231,12 +236,20 @@ impl ChatView {
                 format!("When pi may act on its own: {label}"),
                 "Shift+Tab",
             ))
-            .child(Icon::new(*icon).size(IconSize::XSmall).color(if current == "full" {
-                Color::Muted
-            } else {
-                Color::Accent
-            }))
-            .child(Label::new(*label).size(LabelSize::XSmall).color(Color::Muted));
+            .child(
+                Icon::new(*icon)
+                    .size(IconSize::XSmall)
+                    .color(if current == "full" {
+                        Color::Muted
+                    } else {
+                        Color::Accent
+                    }),
+            )
+            .child(
+                Label::new(*label)
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted),
+            );
 
         let menu = self.permission_menu.then(|| {
             let mut list = v_flex()
@@ -275,7 +288,11 @@ impl ChatView {
                             this.permission_menu = false;
                             this.set_permission_mode(value, cx);
                         }))
-                        .child(div().pt(px(2.)).child(Icon::new(*icon).size(IconSize::Small)))
+                        .child(
+                            div()
+                                .pt(px(2.))
+                                .child(Icon::new(*icon).size(IconSize::Small)),
+                        )
                         .child(
                             v_flex()
                                 .flex_1()
@@ -331,17 +348,19 @@ impl ChatView {
             .px(px(6.))
             .rounded(px(5.))
             .cursor_pointer()
-            .when(self.experience_menu, |this| this.bg(colors.ghost_element_selected))
+            .when(self.experience_menu, |this| {
+                this.bg(colors.ghost_element_selected)
+            })
             .hover(|style| style.bg(colors.ghost_element_hover))
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_click(cx.listener(|this, _, _, cx| this.toggle_experience_menu(cx)))
             .tooltip(Tooltip::text(format!("Pi experience: {label}")))
+            .child(Icon::new(*icon).size(IconSize::XSmall).color(Color::Muted))
             .child(
-                Icon::new(*icon)
-                    .size(IconSize::XSmall)
+                Label::new(*label)
+                    .size(LabelSize::XSmall)
                     .color(Color::Muted),
-            )
-            .child(Label::new(*label).size(LabelSize::XSmall).color(Color::Muted));
+            );
 
         let menu = self.experience_menu.then(|| {
             let mut list = v_flex()
@@ -435,13 +454,11 @@ impl ChatView {
                             );
                             cx.notify();
                         }))
-                        .child(Icon::new(IconName::Sparkle).size(IconSize::Small).color(
-                            if on {
-                                Color::Accent
-                            } else {
-                                Color::Muted
-                            },
-                        ))
+                        .child(
+                            Icon::new(IconName::Sparkle)
+                                .size(IconSize::Small)
+                                .color(if on { Color::Accent } else { Color::Muted }),
+                        )
                         .child(
                             v_flex()
                                 .flex_1()
@@ -512,43 +529,43 @@ impl ChatView {
                 .gap(px(2.))
                 .rounded(px(5.))
                 .bg(colors.text.opacity(0.06))
-                .children(segments.into_iter().map(
-                    |(id, label, icon, on, tooltip)| {
-                        let selected = on == plan;
-                        h_flex()
-                            .id(id)
-                            .h(px(20.))
-                            .px(px(6.))
-                            .gap(px(4.))
-                            .rounded(px(4.))
-                            .cursor_pointer()
-                            .when(selected, |this| this.bg(colors.ghost_element_selected))
-                            .when(!selected, |this| {
-                                this.hover(|style| style.bg(colors.ghost_element_hover))
-                            })
-                            .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                window.prevent_default()
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| this.set_plan_mode(on, cx)))
-                            .tooltip(Tooltip::with_keys(tooltip, "Shift+Tab"))
-                            .child(Icon::new(icon).size(IconSize::XSmall).color(
-                                if selected && on {
+                .children(segments.into_iter().map(|(id, label, icon, on, tooltip)| {
+                    let selected = on == plan;
+                    h_flex()
+                        .id(id)
+                        .h(px(20.))
+                        .px(px(6.))
+                        .gap(px(4.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .when(selected, |this| this.bg(colors.ghost_element_selected))
+                        .when(!selected, |this| {
+                            this.hover(|style| style.bg(colors.ghost_element_hover))
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_plan_mode(on, cx)))
+                        .tooltip(Tooltip::with_keys(tooltip, "Shift+Tab"))
+                        .child(
+                            Icon::new(icon)
+                                .size(IconSize::XSmall)
+                                .color(if selected && on {
                                     Color::Accent
                                 } else if selected {
                                     Color::Default
                                 } else {
                                     Color::Muted
-                                },
-                            ))
-                            .child(Label::new(label).size(LabelSize::XSmall).color(
-                                if selected {
+                                }),
+                        )
+                        .child(
+                            Label::new(label)
+                                .size(LabelSize::XSmall)
+                                .color(if selected {
                                     Color::Default
                                 } else {
                                     Color::Muted
-                                },
-                            ))
-                    },
-                ))
+                                }),
+                        )
+                }))
                 .into_any_element(),
         )
     }
@@ -573,98 +590,101 @@ impl ChatView {
             .iter()
             .find(|task| task.status == "in_progress")
             .map(|task| task.content.clone());
-        let strip = h_flex()
-            .id("pinned-strip")
-            .w_full()
-            .h(px(30.))
-            .pl(px(10.))
-            .pr(px(4.))
-            .gap(px(6.))
-            .when(has_tasks, |this| {
-                this.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
-                    this.tasks_open = !this.tasks_open;
-                    cx.notify();
-                }))
-            })
-            .when(!self.goal.is_empty(), |this| {
-                this.child(
-                    Icon::new(IconName::Sparkle)
-                        .size(IconSize::XSmall)
-                        .color(Color::Accent),
-                )
-                .child(
-                    Label::new("Goal")
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
-                )
-                .child(
-                    div().flex_1().min_w(px(0.)).child(
-                        Label::new(self.goal.clone())
-                            .size(LabelSize::Small)
-                            .truncate(),
-                    ),
-                )
-                .when(autopilot, |this| {
+        let strip =
+            h_flex()
+                .id("pinned-strip")
+                .w_full()
+                .h(px(30.))
+                .pl(px(10.))
+                .pr(px(4.))
+                .gap(px(6.))
+                .when(has_tasks, |this| {
+                    this.cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.tasks_open = !this.tasks_open;
+                            cx.notify();
+                        }))
+                })
+                .when(!self.goal.is_empty(), |this| {
                     this.child(
-                        div()
-                            .px(px(6.))
-                            .rounded(px(6.))
-                            .bg(colors.text_accent.opacity(0.16))
-                            .child(
-                                Label::new("Autopilot")
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Accent),
-                            ),
+                        Icon::new(IconName::Sparkle)
+                            .size(IconSize::XSmall)
+                            .color(Color::Accent),
+                    )
+                    .child(
+                        Label::new("Goal")
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        div().flex_1().min_w(px(0.)).child(
+                            Label::new(self.goal.clone())
+                                .size(LabelSize::Small)
+                                .truncate(),
+                        ),
+                    )
+                    .when(autopilot, |this| {
+                        this.child(
+                            div()
+                                .px(px(6.))
+                                .rounded(px(6.))
+                                .bg(colors.text_accent.opacity(0.16))
+                                .child(
+                                    Label::new("Autopilot")
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Accent),
+                                ),
+                        )
+                    })
+                    .child(
+                        IconButton::new("clear-goal", IconName::Close)
+                            .size(ButtonSize::Compact)
+                            .icon_size(IconSize::XSmall)
+                            .tooltip(Tooltip::text("Clear goal"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.clear_goal(cx)
+                            })),
                     )
                 })
-                .child(
-                    IconButton::new("clear-goal", IconName::Close)
-                        .size(ButtonSize::Compact)
-                        .icon_size(IconSize::XSmall)
-                        .tooltip(Tooltip::text("Clear goal"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.clear_goal(cx)
-                        })),
-                )
-            })
-            .when(has_tasks, |this| {
-                this.when(self.goal.is_empty(), |this| {
-                    this.child(div().flex_1().min_w(px(0.)).children(
-                        step.map(|step| {
+                .when(has_tasks, |this| {
+                    this.when(self.goal.is_empty(), |this| {
+                        this.child(div().flex_1().min_w(px(0.)).children(step.map(|step| {
                             Label::new(step)
                                 .size(LabelSize::Small)
                                 .color(Color::Muted)
                                 .truncate()
-                        }),
-                    ))
-                })
-                .child(
-                    Icon::new(IconName::ListTree)
-                        .size(IconSize::XSmall)
-                        .color(if all_done {
+                        })))
+                    })
+                    .child(Icon::new(IconName::ListTree).size(IconSize::XSmall).color(
+                        if all_done {
                             Color::Success
                         } else {
                             Color::Muted
-                        }),
-                )
-                .child(
-                    Label::new(format!("{done}/{}", self.tasks.len()))
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
-                )
-                .child(
-                    div().size(px(20.)).flex().items_center().justify_center().child(
-                        Icon::new(if self.tasks_open {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        })
-                        .size(IconSize::XSmall)
-                        .color(Color::Muted),
-                    ),
-                )
-            });
+                        },
+                    ))
+                    .child(
+                        Label::new(format!("{done}/{}", self.tasks.len()))
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        div()
+                            .size(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(if self.tasks_open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .size(IconSize::XSmall)
+                                .color(Color::Muted),
+                            ),
+                    )
+                });
         let mut card = v_flex()
             .w_full()
             .rounded(px(8.))
@@ -724,7 +744,7 @@ impl ChatView {
     /// `/goal clear` through pi, so the extension forgets the goal too.
     fn clear_goal(&mut self, cx: &mut Context<Self>) {
         let mut command = json!({ "type": "prompt", "message": "/goal clear" });
-        if self.running {
+        if self.transcript.running {
             command["streamingBehavior"] = json!("steer");
         }
         if self.send(command).is_ok() {

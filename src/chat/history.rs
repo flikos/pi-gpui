@@ -19,7 +19,7 @@ impl ChatView {
     /// The user's prompts, newest first, without repeats in a row.
     fn sent_prompts(&self) -> Vec<SharedString> {
         let mut prompts: Vec<SharedString> = Vec::new();
-        for row in self.rows.iter().rev() {
+        for row in self.transcript.rows.iter().rev() {
             if let Row::User { text, .. } = row
                 && !text.trim().is_empty()
                 && prompts.last() != Some(text)

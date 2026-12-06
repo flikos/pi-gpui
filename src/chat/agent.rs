@@ -249,7 +249,10 @@ pub(super) fn live_runs(status: &Value) -> Vec<Subagent> {
 pub(super) fn session_files(details: &Value) -> Vec<PathBuf> {
     let external = external_subagents_of(details);
     if !external.is_empty() {
-        return external.into_iter().filter_map(|run| run.session_file).collect();
+        return external
+            .into_iter()
+            .filter_map(|run| run.session_file)
+            .collect();
     }
     subagents_of(details)
         .into_iter()
@@ -260,7 +263,7 @@ pub(super) fn session_files(details: &Value) -> Vec<PathBuf> {
 impl ChatView {
     /// Whether any subagent card on screen still says it is running.
     pub(super) fn subagents_running(&self) -> bool {
-        self.rows.iter().any(|row| match row {
+        self.transcript.rows.iter().any(|row| match row {
             Row::Tool { name, details, .. } => {
                 let runs = if name == "pi_gpui_subagent" {
                     subagents_of(details)
@@ -292,7 +295,7 @@ impl ChatView {
             expanded,
             dismissed,
             ..
-        }) = self.rows.get(index)
+        }) = self.transcript.rows.get(index)
         else {
             return None;
         };
@@ -304,7 +307,7 @@ impl ChatView {
                 }
                 let plan = plan_of(details)?;
                 // Actions stay until the user answers the plan or a newer one comes.
-                let latest = !self.rows[index + 1..].iter().any(|row| {
+                let latest = !self.transcript.rows[index + 1..].iter().any(|row| {
                     matches!(row, Row::User { .. })
                         || matches!(row, Row::Tool { name, .. } if name == "propose_plan")
                 });
@@ -319,20 +322,18 @@ impl ChatView {
             }
             "pi_gpui_subagent" => {
                 let runs = subagents_of(details);
-                (!runs.is_empty())
-                    .then(|| self.render_subagents(index, &runs, *status, false, cx))
+                (!runs.is_empty()).then(|| self.render_subagents(index, &runs, *status, false, cx))
             }
             // The pi-subagents plugin's own tool: its runs get the same cards,
             // kept live from the run's own status file while it works.
             "subagent" => {
-                let live = external_run(details)
-                    .and_then(|(id, _)| self.external_runs.get(&id).cloned());
+                let live =
+                    external_run(details).and_then(|(id, _)| self.external_runs.get(&id).cloned());
                 let runs = match live {
                     Some(runs) if !runs.is_empty() => runs,
                     _ => external_subagents_of(details),
                 };
-                (!runs.is_empty())
-                    .then(|| self.render_subagents(index, &runs, *status, true, cx))
+                (!runs.is_empty()).then(|| self.render_subagents(index, &runs, *status, true, cx))
             }
             _ => None,
         }
@@ -434,7 +435,9 @@ impl ChatView {
                         .size(ButtonSize::Compact)
                         .icon(IconName::ChevronDown)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(Row::Tool { expanded, .. }) = this.rows.get_mut(index) {
+                            if let Some(Row::Tool { expanded, .. }) =
+                                this.transcript.rows.get_mut(index)
+                            {
                                 *expanded = Some(!expanded.unwrap_or(false));
                                 this.list_state.splice(index..index + 1, 1);
                                 cx.notify();
@@ -469,13 +472,13 @@ impl ChatView {
     }
 
     fn save_plan_row(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(Row::Tool { details, .. }) = self.rows.get(index) else {
+        let Some(Row::Tool { details, .. }) = self.transcript.rows.get(index) else {
             return;
         };
         let Some(plan) = plan_of(details) else {
             return;
         };
-        let previous_len = self.rows.len();
+        let previous_len = self.transcript.rows.len();
         match save_plan(&self.workspace, &plan) {
             Ok(file) => {
                 let shown = file
@@ -494,7 +497,7 @@ impl ChatView {
 
     /// "Keep planning": drops the card and puts the cursor back in the composer.
     fn keep_planning(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(Row::Tool { dismissed, .. }) = self.rows.get_mut(index) {
+        if let Some(Row::Tool { dismissed, .. }) = self.transcript.rows.get_mut(index) {
             *dismissed = true;
         }
         self.list_state.splice(index..index + 1, 1);
@@ -738,7 +741,7 @@ impl ChatView {
     pub(super) fn running_subagents(&self) -> Option<(usize, usize)> {
         let mut count = 0;
         let mut last = None;
-        for (index, row) in self.rows.iter().enumerate() {
+        for (index, row) in self.transcript.rows.iter().enumerate() {
             let Row::Tool { name, details, .. } = row else {
                 continue;
             };
@@ -885,7 +888,10 @@ mod tests {
         assert_eq!(runs[0].name, "explorer");
         assert_eq!(runs[0].status, "done");
         assert_eq!(runs[0].tokens, 1200);
-        assert_eq!(runs[0].session_file.as_deref(), Some(Path::new("/tmp/a.jsonl")));
+        assert_eq!(
+            runs[0].session_file.as_deref(),
+            Some(Path::new("/tmp/a.jsonl"))
+        );
 
         // Launch: only the async ids, one card, still running.
         let started = json!({ "mode": "single", "runId": "r1", "asyncId": "r1",

@@ -80,7 +80,7 @@ impl ChatView {
                 ChatStatus::Stopped => "stopped",
             },
             "running": self.is_running(),
-            "compacting": self.compacting,
+            "compacting": self.transcript.compacting,
             "model": self.model.as_ref().map(|model| json!({
                 "provider": model.provider,
                 "id": model.id,
@@ -97,7 +97,7 @@ impl ChatView {
         let message = params["message"].as_str().unwrap_or_default().trim();
         let error = if message.is_empty() {
             Some("message is empty")
-        } else if self.compacting {
+        } else if self.transcript.compacting {
             Some("pi is compacting the context; try again when it is done")
         } else if self.navigating.is_some() || self.forking.is_some() {
             Some("the session is switching branches; try again in a moment")
@@ -110,7 +110,7 @@ impl ChatView {
             reply.finish(&self.plugins, Err(error.to_string()), cx);
             return;
         }
-        let queued = self.running || self.pending_prompt;
+        let queued = self.transcript.running || self.transcript.pending_prompt;
         let mut command = json!({ "type": "prompt", "message": message });
         if queued {
             command["streamingBehavior"] = match params["mode"].as_str() {
@@ -118,10 +118,10 @@ impl ChatView {
                 _ => json!("steer"),
             };
         }
-        let previous_len = self.rows.len();
+        let previous_len = self.transcript.rows.len();
         match self.send(command) {
             Ok(id) => {
-                self.rows.push(Row::User {
+                self.transcript.rows.push(Row::User {
                     at: Some(now_ms()),
                     text: SharedString::from(message.to_string()),
                     steering: queued,
@@ -130,7 +130,7 @@ impl ChatView {
                         .map(Picture::File)
                         .collect(),
                 });
-                self.pending_prompt = true;
+                self.transcript.pending_prompt = true;
                 self.plugin_calls.insert(
                     id,
                     PluginCall {
@@ -150,7 +150,10 @@ impl ChatView {
     }
 
     pub fn plugin_abort(&mut self, reply: PluginReply, cx: &mut Context<Self>) {
-        if !self.running && !self.compacting && !self.pending_prompt {
+        if !self.transcript.running
+            && !self.transcript.compacting
+            && !self.transcript.pending_prompt
+        {
             reply.finish(&self.plugins, Ok(json!({ "aborted": false })), cx);
             return;
         }

@@ -62,7 +62,12 @@ fn push(entries: &mut Vec<StashEntry>, entry: StashEntry) {
 
 impl ChatView {
     /// ⌘S in the composer.
-    pub(super) fn stash_draft(&mut self, _: &StashDraft, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn stash_draft(
+        &mut self,
+        _: &StashDraft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let composer = self.composer.read(cx);
         if !composer.focus_handle(cx).is_focused(window) {
             cx.propagate();
@@ -88,7 +93,7 @@ impl ChatView {
                 true
             }
             Err(error) => {
-                let previous_len = self.rows.len();
+                let previous_len = self.transcript.rows.len();
                 self.push_notice(Tone::Error, format!("Could not save the stash: {error}"));
                 self.sync_list(previous_len, Vec::new());
                 cx.notify();
@@ -112,7 +117,13 @@ impl ChatView {
         let entry = entries.remove(index);
         let draft = self.composer.read(cx).submit_text();
         if !draft.trim().is_empty() {
-            push(&mut entries, StashEntry { text: draft, at: now_ms() });
+            push(
+                &mut entries,
+                StashEntry {
+                    text: draft,
+                    at: now_ms(),
+                },
+            );
         }
         if self.write_stash(entries, cx) {
             self.stash_open = false;
@@ -140,19 +151,19 @@ impl ChatView {
         }
         Some(
             IconButton::new("stash", IconName::Archive)
-            .icon_size(IconSize::Medium)
-            .toggle_state(self.stash_open)
-            .tooltip(Tooltip::with_keys(
-                format!("Stashed drafts ({})", self.stash.len()),
-                "⌘S",
-            ))
-            .on_click(cx.listener(|this, _, _, cx| {
-                // Other chats may have stashed since.
-                this.stash = load();
-                this.stash_open = !this.stash_open && !this.stash.is_empty();
-                cx.notify();
-            }))
-            .into_any_element(),
+                .icon_size(IconSize::Medium)
+                .toggle_state(self.stash_open)
+                .tooltip(Tooltip::with_keys(
+                    format!("Stashed drafts ({})", self.stash.len()),
+                    "⌘S",
+                ))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    // Other chats may have stashed since.
+                    this.stash = load();
+                    this.stash_open = !this.stash_open && !this.stash.is_empty();
+                    cx.notify();
+                }))
+                .into_any_element(),
         )
     }
 
@@ -241,7 +252,10 @@ mod tests {
 
     #[test]
     fn newest_first_without_duplicates_and_capped() {
-        let entry = |text: &str| StashEntry { text: text.into(), at: 0 };
+        let entry = |text: &str| StashEntry {
+            text: text.into(),
+            at: 0,
+        };
         let mut entries = vec![entry("a"), entry("b")];
         push(&mut entries, entry("b"));
         assert_eq!(entries, [entry("b"), entry("a")]);
@@ -251,6 +265,12 @@ mod tests {
         assert_eq!(entries.len(), MAX_ENTRIES);
         assert_eq!(entries[0].text, "59");
         let saved = json!([{ "text": "x", "at": 5 }, { "nope": 1 }]);
-        assert_eq!(parse(&saved), [StashEntry { text: "x".into(), at: 5 }]);
+        assert_eq!(
+            parse(&saved),
+            [StashEntry {
+                text: "x".into(),
+                at: 5
+            }]
+        );
     }
 }

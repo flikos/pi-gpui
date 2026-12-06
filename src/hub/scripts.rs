@@ -29,7 +29,9 @@ fn script(name: impl Into<String>, command: impl Into<String>) -> Script {
 /// on demand.
 pub(super) fn detect(root: &Path) -> Vec<Script> {
     let read = |name: &str| fs::read_to_string(root.join(name)).ok();
-    let mut scripts = read(".pi-gpui/actions.json").map(|text| custom(&text)).unwrap_or_default();
+    let mut scripts = read(".pi-gpui/actions.json")
+        .map(|text| custom(&text))
+        .unwrap_or_default();
     if let Some(text) = read("package.json") {
         let manager = if root.join("bun.lockb").exists() || root.join("bun.lock").exists() {
             "bun"
@@ -103,7 +105,9 @@ fn make_targets(text: &str) -> Vec<String> {
             continue;
         }
         for target in head.split_whitespace() {
-            if target.chars().all(|c| c.is_ascii_alphanumeric() || "-_/".contains(c))
+            if target
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_/".contains(c))
                 && !targets.iter().any(|known| known == target)
             {
                 targets.push(target.to_string());
@@ -157,7 +161,11 @@ impl HubView {
         let workspace = chat.read(cx).workspace().to_path_buf();
         self.terminal_open = true;
         self.add_terminal(&workspace, window, cx);
-        if let Some(terminal) = self.terminals.get(&workspace).and_then(TerminalTabs::active) {
+        if let Some(terminal) = self
+            .terminals
+            .get(&workspace)
+            .and_then(TerminalTabs::active)
+        {
             terminal.read(cx).run(command);
         }
     }
@@ -172,12 +180,18 @@ mod tests {
         let scripts = package_scripts(r#"{"scripts":{"dev":"vite","test":"vitest"}}"#, "pnpm");
         assert_eq!(
             scripts,
-            [script("dev", "pnpm run dev"), script("test", "pnpm run test")]
+            [
+                script("dev", "pnpm run dev"),
+                script("test", "pnpm run test")
+            ]
         );
         assert!(package_scripts("{ broken", "npm").is_empty());
         assert!(
-            package_scripts(r#"{"scripts":{"x; rm -rf ~":"a","a&b":"b","$(id)":"c"}}"#, "npm")
-                .is_empty()
+            package_scripts(
+                r#"{"scripts":{"x; rm -rf ~":"a","a&b":"b","$(id)":"c"}}"#,
+                "npm"
+            )
+            .is_empty()
         );
         assert!(package_scripts(r#"{"name":"x"}"#, "npm").is_empty());
     }
@@ -227,7 +241,13 @@ mod tests {
         assert_eq!(commands, ["bun run dev", "make lint"]);
         assert_eq!(
             with_cargo,
-            ["./deploy.sh", "bun run dev", "cargo run", "cargo test", "make lint"]
+            [
+                "./deploy.sh",
+                "bun run dev",
+                "cargo run",
+                "cargo test",
+                "make lint"
+            ]
         );
     }
 }

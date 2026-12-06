@@ -138,7 +138,7 @@ impl ChatView {
                         if this.dialog.as_ref().is_some_and(|d| d.id == dialog_id) {
                             let mut changed = Vec::new();
                             this.close_dialog(DialogState::Closed, &mut changed, cx);
-                            this.sync_list(this.rows.len(), changed);
+                            this.sync_list(this.transcript.rows.len(), changed);
                             cx.notify();
                         }
                     })
@@ -169,16 +169,16 @@ impl ChatView {
         changed: &mut Vec<usize>,
     ) -> usize {
         let dialog = DialogRow { title, kind, state };
-        if let Some(Row::Dialog(last)) = self.rows.last_mut()
+        if let Some(Row::Dialog(last)) = self.transcript.rows.last_mut()
             && matches!(last.state, DialogState::Answered(_))
         {
             *last = dialog;
-            let index = self.rows.len() - 1;
+            let index = self.transcript.rows.len() - 1;
             changed.push(index);
             return index;
         }
-        self.rows.push(Row::Dialog(dialog));
-        self.rows.len() - 1
+        self.transcript.rows.push(Row::Dialog(dialog));
+        self.transcript.rows.len() - 1
     }
 
     /// Ends the pending dialog's card in `state` without answering pi.
@@ -191,7 +191,7 @@ impl ChatView {
         let Some(dialog) = self.dialog.take() else {
             return;
         };
-        if let Some(Row::Dialog(row)) = self.rows.get_mut(dialog.row) {
+        if let Some(Row::Dialog(row)) = self.transcript.rows.get_mut(dialog.row) {
             if row.kind.uses_composer() {
                 self.composer.update(cx, |composer, cx| {
                     composer.set_placeholder(COMPOSER_PLACEHOLDER, cx)
@@ -214,7 +214,7 @@ impl ChatView {
         self.respond_dialog(&id, response);
         let mut changed = Vec::new();
         self.close_dialog(state, &mut changed, cx);
-        self.sync_list(self.rows.len(), changed);
+        self.sync_list(self.transcript.rows.len(), changed);
         cx.emit(ChatEvent::Changed);
         cx.notify();
     }
@@ -238,7 +238,7 @@ impl ChatView {
         let Some(dialog) = &self.dialog else {
             return Value::Null;
         };
-        let Some(Row::Dialog(row)) = self.rows.get(dialog.row) else {
+        let Some(Row::Dialog(row)) = self.transcript.rows.get(dialog.row) else {
             return Value::Null;
         };
         let (kind, message) = match &row.kind {
@@ -270,7 +270,7 @@ impl ChatView {
         if dialog.id != id {
             return Err(format!("pi is not waiting on question {id}"));
         }
-        let Some(Row::Dialog(row)) = self.rows.get(dialog.row) else {
+        let Some(Row::Dialog(row)) = self.transcript.rows.get(dialog.row) else {
             return Err("the question is gone".into());
         };
         if params["cancel"].as_bool() == Some(true) {
@@ -336,7 +336,7 @@ impl ChatView {
         let Some(dialog) = &self.dialog else {
             return;
         };
-        let Some(Row::Dialog(row)) = self.rows.get(dialog.row) else {
+        let Some(Row::Dialog(row)) = self.transcript.rows.get(dialog.row) else {
             return;
         };
         let choices = row.kind.choices();
@@ -360,7 +360,7 @@ impl ChatView {
     /// The pending dialog's choices when it shows them in the card.
     fn pending_choices(&self) -> Option<Vec<String>> {
         let dialog = self.dialog.as_ref()?;
-        match self.rows.get(dialog.row) {
+        match self.transcript.rows.get(dialog.row) {
             Some(Row::Dialog(row)) if !row.kind.uses_composer() => Some(row.kind.choices()),
             _ => None,
         }
@@ -377,7 +377,7 @@ impl ChatView {
         let Some(dialog) = &self.dialog else {
             return false;
         };
-        let Some(Row::Dialog(row)) = self.rows.get(dialog.row) else {
+        let Some(Row::Dialog(row)) = self.transcript.rows.get(dialog.row) else {
             return false;
         };
         match &row.kind {

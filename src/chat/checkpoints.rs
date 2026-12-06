@@ -8,10 +8,10 @@ use super::*;
 impl ChatView {
     /// The checkpoint ref of a user row, whether or not it exists.
     fn checkpoint_ref(&self, row: usize) -> Option<String> {
-        let Some(Row::User { text, .. }) = self.rows.get(row) else {
+        let Some(Row::User { text, .. }) = self.transcript.rows.get(row) else {
             return None;
         };
-        let occurrence = self.rows[..row]
+        let occurrence = self.transcript.rows[..row]
             .iter()
             .filter(|earlier| matches!(earlier, Row::User { text: other, .. } if other == text))
             .count();
@@ -21,12 +21,14 @@ impl ChatView {
 
     /// The saved checkpoint of a user row.
     pub(super) fn saved_checkpoint(&self, row: usize) -> Option<String> {
-        self.checkpoint_ref(row).filter(|refname| self.checkpoints.contains(refname))
+        self.checkpoint_ref(row)
+            .filter(|refname| self.checkpoints.contains(refname))
     }
 
     /// The checkpoint taken before the latest prompt, for the Changes panel.
     pub fn latest_checkpoint(&self) -> Option<String> {
         let last = self
+            .transcript
             .rows
             .iter()
             .rposition(|row| matches!(row, Row::User { .. }))?;
@@ -64,13 +66,15 @@ impl ChatView {
                 Err(error) => return eprintln!("crust: checkpoint failed: {error}"),
             };
             // Named now: a new session learns its file shortly after the first prompt.
-            let Ok(Some((workspace, refname))) =
-                this.update(cx, |this, _| Some((this.workspace.clone(), this.checkpoint_ref(row)?)))
-            else {
+            let Ok(Some((workspace, refname))) = this.update(cx, |this, _| {
+                Some((this.workspace.clone(), this.checkpoint_ref(row)?))
+            }) else {
                 return;
             };
             let saved = cx
-                .background_spawn(async move { checkpoint::save(&workspace, &refname, &commit).map(|()| refname) })
+                .background_spawn(async move {
+                    checkpoint::save(&workspace, &refname, &commit).map(|()| refname)
+                })
                 .await;
             match saved {
                 Ok(refname) => {
@@ -88,12 +92,21 @@ impl ChatView {
     }
 
     /// Counts what would change, then asks before restoring.
-    pub(super) fn confirm_restore(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn confirm_restore(
+        &mut self,
+        row: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(target) = self.saved_checkpoint(row) else {
             return;
         };
         if self.is_running() {
-            self.add_notice(Tone::Warning, "Stop pi before restoring files; it may be writing them.".into(), cx);
+            self.add_notice(
+                Tone::Warning,
+                "Stop pi before restoring files; it may be writing them.".into(),
+                cx,
+            );
             return;
         }
         let workspace = self.workspace.clone();
@@ -147,13 +160,23 @@ impl ChatView {
 
     fn restore_to(&mut self, row: usize, target: &str, fork: bool, cx: &mut Context<Self>) {
         // The transcript may have reloaded while the dialog was open: never restore another message's files.
-        let (Some(target), Some(file)) = (self.saved_checkpoint(row).filter(|now| now == target), self.session_file.clone())
-        else {
-            self.add_notice(Tone::Warning, "The chat changed meanwhile; nothing was restored.".into(), cx);
+        let (Some(target), Some(file)) = (
+            self.saved_checkpoint(row).filter(|now| now == target),
+            self.session_file.clone(),
+        ) else {
+            self.add_notice(
+                Tone::Warning,
+                "The chat changed meanwhile; nothing was restored.".into(),
+                cx,
+            );
             return;
         };
         if self.is_running() {
-            self.add_notice(Tone::Warning, "Stop pi before restoring files; it may be writing them.".into(), cx);
+            self.add_notice(
+                Tone::Warning,
+                "Stop pi before restoring files; it may be writing them.".into(),
+                cx,
+            );
             return;
         }
         self.run_restore(target, file, false, cx);
@@ -163,30 +186,54 @@ impl ChatView {
     }
 
     pub(super) fn undo_restore(&mut self, cx: &mut Context<Self>) {
-        let (Some((_, before)), Some(file)) = (self.restore_undo.take(), self.session_file.clone()) else {
+        let (Some((_, before)), Some(file)) = (self.restore_undo.take(), self.session_file.clone())
+        else {
             return;
         };
         self.run_restore(before, file, true, cx);
     }
 
-    fn run_restore(&mut self, target: String, session_file: PathBuf, undoing: bool, cx: &mut Context<Self>) {
+    fn run_restore(
+        &mut self,
+        target: String,
+        session_file: PathBuf,
+        undoing: bool,
+        cx: &mut Context<Self>,
+    ) {
         let workspace = self.workspace.clone();
         let undo_ref = checkpoint::session_prefix(&session_file) + "undo";
-        let restore = cx.background_spawn(async move { checkpoint::restore(&workspace, &target, &undo_ref) });
+        let restore =
+            cx.background_spawn(async move { checkpoint::restore(&workspace, &target, &undo_ref) });
         cx.spawn(async move |this, cx| {
             let result = restore.await;
             this.update(cx, |this, cx| {
                 match result {
                     Ok((count, before)) => {
-                        let files = if count == 1 { "1 file".to_string() } else { format!("{count} files") };
-                        if undoing {
-                            this.add_notice(Tone::Info, format!("Undid the restore ({files})."), cx);
+                        let files = if count == 1 {
+                            "1 file".to_string()
                         } else {
-                            this.add_notice(Tone::Info, format!("Restored {files} to before that message."), cx);
-                            this.restore_undo = Some((this.rows.len() - 1, before));
+                            format!("{count} files")
+                        };
+                        if undoing {
+                            this.add_notice(
+                                Tone::Info,
+                                format!("Undid the restore ({files})."),
+                                cx,
+                            );
+                        } else {
+                            this.add_notice(
+                                Tone::Info,
+                                format!("Restored {files} to before that message."),
+                                cx,
+                            );
+                            this.restore_undo = Some((this.transcript.rows.len() - 1, before));
                         }
                     }
-                    Err(error) => this.add_notice(Tone::Error, format!("Could not restore the files: {error}"), cx),
+                    Err(error) => this.add_notice(
+                        Tone::Error,
+                        format!("Could not restore the files: {error}"),
+                        cx,
+                    ),
                 }
                 cx.emit(ChatEvent::FilesChanged);
             })
@@ -196,7 +243,7 @@ impl ChatView {
     }
 
     fn add_notice(&mut self, tone: Tone, text: String, cx: &mut Context<Self>) {
-        let previous_len = self.rows.len();
+        let previous_len = self.transcript.rows.len();
         self.push_notice(tone, text);
         self.sync_list(previous_len, Vec::new());
         cx.notify();

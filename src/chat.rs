@@ -2,10 +2,12 @@
 
 mod agent;
 mod checkpoints;
+mod composer;
 mod controls;
 mod dialog;
 mod find;
 mod history;
+mod input;
 mod log_viewer;
 mod mentions;
 mod overlays;
@@ -13,8 +15,10 @@ mod plugin_form;
 mod plugin_prompt;
 mod plugin_view;
 mod remote;
+mod render;
 mod slash;
 mod stash;
+mod transcript;
 mod tree;
 mod usage;
 
@@ -27,7 +31,7 @@ use std::time::{Duration, Instant};
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use gpui::{
-    AnyElement, App, AsyncApp, Context, Anchor, CursorStyle, ElementId, Entity, EventEmitter,
+    Anchor, AnyElement, App, AsyncApp, Context, CursorStyle, ElementId, Entity, EventEmitter,
     FocusHandle, Focusable, FontWeight, Global, KeyBinding, ListAlignment, ListState, MouseButton,
     MouseDownEvent, MouseMoveEvent, Pixels, ScrollHandle, SharedString, Subscription, Task,
     WeakEntity, Window, actions, anchored, deferred, div, list, px,
@@ -47,6 +51,8 @@ use crate::text_input::{self, TextInput};
 use crate::ui::AnimationTicker;
 use crate::ui::prelude::*;
 use gpui_kit::component::scroll::Scrollbar;
+
+use transcript::{Effect, Transcript};
 
 actions!(
     chat,
@@ -107,7 +113,11 @@ const TOOL_OUTPUT_PREVIEW_CHARS: usize = 2_000;
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("enter", Submit, Some(text_input::KEY_CONTEXT)),
-        KeyBinding::new(crate::keys::binding("cmd-enter"), SubmitSteer, Some(KEY_CONTEXT)),
+        KeyBinding::new(
+            crate::keys::binding("cmd-enter"),
+            SubmitSteer,
+            Some(KEY_CONTEXT),
+        ),
         KeyBinding::new("escape", CancelRun, Some(KEY_CONTEXT)),
         KeyBinding::new(crate::keys::binding("cmd-f"), FindInChat, Some(KEY_CONTEXT)),
         KeyBinding::new("escape", FindClose, Some(find::FIND_CONTEXT)),
@@ -425,8 +435,6 @@ pub struct ChatView {
     installation: Installation,
     connection: Connection,
     loading_history: bool,
-    /// A prompt was sent and pi has not started (or rejected) it yet.
-    pending_prompt: bool,
     /// Set when rows were replaced wholesale; the list must be reset, not spliced.
     needs_list_reset: bool,
     /// The history from `get_messages` is in `rows`.
@@ -459,7 +467,6 @@ pub struct ChatView {
     /// Composer text at which the user closed the menu with Esc.
     slash_dismissed: Option<SharedString>,
     slash_scroll: ScrollHandle,
-    compacting: bool,
     tree: Option<TreeView>,
     /// The full output of one tool call (the row's log button).
     log_viewer: Option<log_viewer::LogViewer>,
@@ -479,13 +486,9 @@ pub struct ChatView {
     /// Re-renders the open popover every second for the cache countdown.
     _usage_tick: Task<()>,
     picker_closed_at: Option<Instant>,
-    running: bool,
-    /// Runs started so far (`agent_start`), to announce each finished one once.
-    runs: u64,
-    rows: Vec<Row>,
+    /// pi's records turned into rows; the reducer itself is `transcript`.
+    transcript: Transcript,
     list_state: ListState,
-    active_assistant: Option<usize>,
-    tool_rows: HashMap<String, usize>,
     next_request_id: u64,
     composer: Entity<TextInput>,
     focus_handle: FocusHandle,
@@ -586,12 +589,7 @@ impl ChatView {
         let experience = settings.pi_experience.clone();
         let autopilot = settings.autopilot;
         let permission_file = permission_file_path();
-        write_modes(
-            &permission_file,
-            &permission_mode,
-            &experience,
-            autopilot,
-        );
+        write_modes(&permission_file, &permission_mode, &experience, autopilot);
         let composer = cx.new(|cx| TextInput::new(COMPOSER_PLACEHOLDER, cx).with_attachments());
         // The send button's state depends on the composer text.
         let composer_subscription = cx.observe(&composer, |this, composer, cx| {
@@ -619,7 +617,7 @@ impl ChatView {
         let frames_subscription = cx.observe(&frames, |_, _, cx| cx.notify());
         // The global default wins again: forget per-item choices. Heights change.
         let details_subscription = cx.observe_global::<DetailsExpanded>(|this, cx| {
-            for row in &mut this.rows {
+            for row in &mut this.transcript.rows {
                 match row {
                     Row::Assistant {
                         thought_overrides, ..
@@ -628,16 +626,16 @@ impl ChatView {
                     _ => {}
                 }
             }
-            this.list_state.reset(this.rows.len());
+            this.list_state.reset(this.transcript.rows.len());
             cx.notify();
         });
         let appearance_subscriptions = [
             cx.observe_global::<crate::settings::Settings>(|this, cx| {
-                this.list_state.reset(this.rows.len());
+                this.list_state.reset(this.transcript.rows.len());
                 cx.notify();
             }),
             cx.observe_global::<crate::ui::Theme>(|this, cx| {
-                this.list_state.reset(this.rows.len());
+                this.list_state.reset(this.transcript.rows.len());
                 cx.notify();
             }),
         ];
@@ -665,7 +663,6 @@ impl ChatView {
             slash_highlight: 0,
             slash_dismissed: None,
             slash_scroll: ScrollHandle::new(),
-            compacting: false,
             tree: None,
             log_viewer: None,
             log_finished: None,
@@ -677,7 +674,6 @@ impl ChatView {
             usage_closed_at: None,
             stats_notice: false,
             _usage_tick: Task::ready(()),
-            pending_prompt: false,
             needs_list_reset: false,
             history_loaded: false,
             reveal: None,
@@ -692,12 +688,8 @@ impl ChatView {
             model_picker: None,
             switching_model: false,
             picker_closed_at: None,
-            running: false,
-            runs: 0,
-            rows: Vec::new(),
+            transcript: Transcript::default(),
             list_state: ListState::new(0, ListAlignment::Bottom, px(LIST_OVERDRAW)),
-            active_assistant: None,
-            tool_rows: HashMap::new(),
             next_request_id: 0,
             composer,
             focus_handle,
@@ -756,7 +748,11 @@ impl ChatView {
         this
     }
 
-    pub fn add_review_comment(&mut self, comment: crate::diff::ReviewComment, cx: &mut Context<Self>) {
+    pub fn add_review_comment(
+        &mut self,
+        comment: crate::diff::ReviewComment,
+        cx: &mut Context<Self>,
+    ) {
         self.review_comments.push(comment);
         cx.notify();
     }
@@ -876,6 +872,7 @@ impl ChatView {
     /// Starts reading the header of every linked session file not seen yet.
     fn inspect_new_links(&mut self, cx: &mut Context<Self>) {
         let new: Vec<PathBuf> = self
+            .transcript
             .rows
             .iter()
             .filter_map(|row| match row {
@@ -1043,15 +1040,21 @@ impl ChatView {
         let Some(line) = self.reveal.take() else {
             return;
         };
-        let found = self.rows.iter().enumerate().rev().find_map(|(index, row)| {
-            let text: &str = match row {
-                Row::User { text, .. } => text,
-                Row::Assistant { text, .. } => text,
-                _ => return None,
-            };
-            let at = text.find(line.as_str())?;
-            Some((index, at as f32 / text.len().max(1) as f32))
-        });
+        let found = self
+            .transcript
+            .rows
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, row)| {
+                let text: &str = match row {
+                    Row::User { text, .. } => text,
+                    Row::Assistant { text, .. } => text,
+                    _ => return None,
+                };
+                let at = text.find(line.as_str())?;
+                Some((index, at as f32 / text.len().max(1) as f32))
+            });
         if let Some((item_ix, share)) = found {
             self.list_state.scroll_to(gpui::ListOffset {
                 item_ix,
@@ -1068,19 +1071,20 @@ impl ChatView {
     /// Runs started so far: the hub announces each finished one once, however
     /// often pi settles again for the title.
     pub fn runs(&self) -> u64 {
-        self.runs
+        self.transcript.runs
     }
 
     /// True from the moment a prompt is sent, so the sidebar reacts immediately.
     pub fn is_running(&self) -> bool {
-        self.running || self.pending_prompt
+        self.transcript.running || self.transcript.pending_prompt
     }
 
     pub fn title(&self) -> String {
         if let Some(name) = &self.session_name {
             return name.clone();
         }
-        self.rows
+        self.transcript
+            .rows
             .iter()
             .find_map(|row| match row {
                 Row::User { text, .. } => {
@@ -1104,32 +1108,30 @@ impl ChatView {
         self.close_dialog(dialog::DialogState::Closed, &mut Vec::new(), cx);
         self.queued_dialog_answer = None;
         self.focused_view = None;
-        self.running = false;
-        self.pending_prompt = false;
+        self.transcript.running = false;
+        self.transcript.pending_prompt = false;
         self.switching_model = false;
         self.forking = None;
         self.jumping = None;
         self.forked = false;
-        self.compacting = false;
+        self.transcript.compacting = false;
         self.navigating = None;
         self.tree = None;
         self.log_viewer = None;
         self.model_picker = None;
-        self.rows.clear();
-        self.tool_rows.clear();
-        self.active_assistant = None;
+        self.transcript.clear_rows();
         self.markdown_cache.clear();
         self.selection
             .update(cx, |selection, cx| selection.clear(cx));
         self.list_state.reset(0);
         self.start_process(cx);
-        self.list_state.reset(self.rows.len());
+        self.list_state.reset(self.transcript.rows.len());
     }
 
     fn start_process(&mut self, cx: &mut Context<Self>) {
         // Replacing the task drops the previous pump before a new process starts.
         self._events_task = Task::ready(());
-        self.running = false;
+        self.transcript.running = false;
         let extensions = self.plugins.read(cx).pi_extensions().to_vec();
         let spawned = pi::spawn_pi(
             &self.installation,
@@ -1156,7 +1158,7 @@ impl ChatView {
                     json!({ "type": "get_state" }),
                     json!({ "type": "get_commands" }),
                 ];
-                if self.rows.is_empty() && self.session_file.is_some() {
+                if self.transcript.rows.is_empty() && self.session_file.is_some() {
                     self.loading_history = true;
                     commands.push(json!({ "type": "get_messages" }));
                     self.load_checkpoints(cx);
@@ -1193,121 +1195,8 @@ impl ChatView {
         process.send(command).map(|()| id)
     }
 
-    fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
-        self.submit_with(false, window, cx);
-    }
-
-    /// Sends the composer. While pi works the message waits in the queue
-    /// unless `steer`, which hands it to the running turn.
-    fn submit_with(&mut self, steer: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog.is_some() {
-            let text = self.composer.read(cx).submit_text();
-            if self.submit_to_dialog(&text, cx) {
-                return;
-            }
-        }
-        if let Some(file) = self
-            .mention_matches(cx)
-            .and_then(|(_, files)| files.get(self.mention_highlight).copied())
-        {
-            self.accept_mention(file, cx);
-            return;
-        }
-        if let Some(&index) = self.slash_matches(cx).get(self.slash_highlight) {
-            self.accept_slash(index, true, window, cx);
-            return;
-        }
-        // Chips for pasted files and images become their paths here.
-        let text = self.composer.read(cx).submit_text();
-        let message = text.trim();
-        if (message.is_empty() && self.review_comments.is_empty())
-            || !matches!(self.connection, Connection::Ready(_))
-        {
-            return;
-        }
-        if self.compacting || self.navigating.is_some() {
-            return;
-        }
-        if let Some((name, arguments)) = slash::parse(message).filter(|_| self.review_comments.is_empty()) {
-            let (name, arguments) = (name.to_string(), arguments.to_string());
-            if self.run_builtin(&name, &arguments, window, cx) {
-                self.composer.update(cx, |composer, cx| composer.clear(cx));
-                cx.notify();
-                return;
-            }
-        }
-
-        let message = crate::diff::with_review(&self.review_comments, message);
-        if self.is_running() && !steer {
-            self.queued.push(message);
-            self.review_comments.clear();
-            self.composer.update(cx, |composer, cx| composer.clear(cx));
-            cx.notify();
-            return;
-        }
-        if self.send_prompt(&message, steer, cx) {
-            self.review_comments.clear();
-            self.composer.update(cx, |composer, cx| composer.clear(cx));
-        }
-        cx.notify();
-    }
-
-    /// Hands one message to pi; false when the write failed (the notice says why).
-    fn send_prompt(&mut self, message: &str, steer: bool, cx: &mut Context<Self>) -> bool {
-        let mut command = json!({ "type": "prompt", "message": message });
-        if steer {
-            command["streamingBehavior"] = json!("steer");
-        }
-        let previous_len = self.rows.len();
-        match self.send(command) {
-            Ok(_) => {
-                self.rows.push(Row::User {
-                    at: Some(now_ms()),
-                    text: SharedString::from(message.to_string()),
-                    steering: steer,
-                    images: attachments::image_paths_in(message)
-                        .into_iter()
-                        .map(Picture::File)
-                        .collect(),
-                });
-                self.pending_prompt = true;
-                // Sending is an explicit "show me the latest": re-enter follow mode.
-                self.list_state.reset(self.rows.len());
-                self.take_checkpoint(self.rows.len() - 1, cx);
-                cx.emit(ChatEvent::Changed);
-                true
-            }
-            Err(error) => {
-                self.push_notice(Tone::Error, error);
-                self.sync_list(previous_len, Vec::new());
-                false
-            }
-        }
-    }
-
-    fn cancel_run(&mut self, _: &CancelRun, _window: &mut Window, cx: &mut Context<Self>) {
-        // Esc first dismisses the question pi waits on, then stops the run.
-        if self.dialog.is_some() {
-            self.cancel_dialog(cx);
-            return;
-        }
-        self.request_abort(cx);
-    }
-
-    fn request_abort(&mut self, cx: &mut Context<Self>) {
-        if !self.running && !self.compacting {
-            return;
-        }
-        if let Err(error) = self.send(json!({ "type": "abort" })) {
-            let previous_len = self.rows.len();
-            self.push_notice(Tone::Error, error);
-            self.sync_list(previous_len, Vec::new());
-            cx.notify();
-        }
-    }
-
     fn apply_batch(&mut self, batch: Vec<JsonlMessage>, cx: &mut Context<Self>) {
-        let previous_len = self.rows.len();
+        let previous_len = self.transcript.rows.len();
         let summary_before = (self.is_running(), self.title(), self.session_file.clone());
         let mut changed = Vec::new();
         let mut settled = false;
@@ -1333,7 +1222,7 @@ impl ChatView {
         }
         self.inspect_new_links(cx);
         if std::mem::take(&mut self.needs_list_reset) {
-            self.list_state.reset(self.rows.len());
+            self.list_state.reset(self.transcript.rows.len());
             self.apply_reveal();
         } else {
             self.sync_list(previous_len, changed);
@@ -1367,223 +1256,78 @@ impl ChatView {
         for index in changed.into_iter().filter(|index| *index < previous_len) {
             self.list_state.splice(index..index + 1, 1);
         }
-        if self.rows.len() > previous_len {
-            self.list_state
-                .splice(previous_len..previous_len, self.rows.len() - previous_len);
+        if self.transcript.rows.len() > previous_len {
+            self.list_state.splice(
+                previous_len..previous_len,
+                self.transcript.rows.len() - previous_len,
+            );
         }
     }
 
     fn apply_record(&mut self, record: &Value, changed: &mut Vec<usize>, cx: &mut Context<Self>) {
         let record_type = record["type"].as_str().unwrap_or_default();
-        match record_type {
-            "response" => self.apply_response(record, cx),
-            "agent_start" => {
-                self.running = true;
-                self.runs += 1;
-                self.pending_prompt = false;
-            }
-            "agent_settled" => {
-                self.running = false;
-                self.pending_prompt = false;
-                self.close_dialog(dialog::DialogState::Closed, changed, cx);
-                self.queued_dialog_answer = None;
-                self.finish_streaming(changed);
-                self.request_stats();
-                if record["aborted"].as_bool() == Some(true) {
-                    self.push_notice(Tone::Warning, "Run stopped.".into());
-                }
-            }
-            "message_start" if record["message"]["role"] == "assistant" => {
-                self.finish_streaming(changed);
-                self.rows.push(Row::Assistant {
-                    at: record["message"]["timestamp"].as_i64().or(Some(now_ms())),
-                    text: String::new(),
-                    thinking: Vec::new(),
-                    streaming: true,
-                    error: None,
-                    thought_overrides: BTreeMap::new(),
-                });
-                self.active_assistant = Some(self.rows.len() - 1);
-            }
-            "message_update" => {
-                self.apply_message_update(&record["assistantMessageEvent"], changed)
-            }
-            "message_end" if record["message"]["role"] == "assistant" => {
-                self.apply_assistant_end(&record["message"], changed);
-            }
-            "tool_execution_start" => {
-                let name = record["toolName"].as_str().unwrap_or("tool").to_string();
-                let detail = tool_detail(&record["args"]);
-                self.rows.push(Row::Tool {
-                    name,
-                    detail,
-                    status: ToolStatus::Running,
-                    output: String::new(),
-                    images: Vec::new(),
-                    expanded: None,
-                    view: None,
-                    log: ToolLog {
-                        started: Some(Instant::now()),
-                        ..ToolLog::default()
-                    },
-                    links: session_links::collect(
-                        self.plugins.read(cx).session_link_rules(),
-                        record["toolName"].as_str().unwrap_or_default(),
-                        &record["args"],
-                        &Value::Null,
-                    ),
-                    details: Value::Null,
-                    dismissed: false,
-                });
-                if let Some(call_id) = record["toolCallId"].as_str() {
-                    self.tool_rows
-                        .insert(call_id.to_string(), self.rows.len() - 1);
-                    self.open_plugin_view(record, call_id, cx);
-                    let context = CommandContext {
-                        workspace: Some(self.workspace.clone()),
-                        session: self.session_file.clone(),
-                    };
-                    let tool = record["toolName"].as_str().unwrap_or_default();
-                    self.plugins.update(cx, |registry, cx| {
-                        registry.tool_started(tool, call_id, &record["args"], &context, cx)
-                    });
-                }
-            }
-            "tool_execution_update" | "tool_execution_end" => {
-                let finished = record_type == "tool_execution_end";
-                let result = if finished {
-                    &record["result"]
-                } else {
-                    &record["partialResult"]
+        if record_type == "response" {
+            self.apply_response(record, cx);
+            return;
+        }
+        if record_type == "extension_ui_request" {
+            self.apply_extension_request(record, changed, cx);
+            return;
+        }
+        // Only tool records read link rules; streaming deltas must not copy them.
+        let effects = if matches!(
+            record_type,
+            "tool_execution_start" | "tool_execution_update" | "tool_execution_end"
+        ) {
+            let rules = self.plugins.read(cx).session_link_rules();
+            self.transcript.apply_record(
+                record,
+                rules,
+                self.log_viewer.as_ref().map(|viewer| viewer.row),
+                changed,
+            )
+        } else {
+            self.transcript.apply_record(
+                record,
+                &[],
+                self.log_viewer.as_ref().map(|viewer| viewer.row),
+                changed,
+            )
+        };
+        for effect in effects {
+            self.apply_effect(effect, changed, cx);
+        }
+        if record_type == "agent_settled" {
+            self.queued_dialog_answer = None;
+        }
+    }
+
+    /// Does the window-side work a record asked for, in the reducer's order.
+    fn apply_effect(&mut self, effect: Effect, changed: &mut Vec<usize>, cx: &mut Context<Self>) {
+        match effect {
+            Effect::RequestStats => self.request_stats(),
+            Effect::DialogClosed => self.close_dialog(dialog::DialogState::Closed, changed, cx),
+            Effect::Notice(tone, text) => self.push_notice(tone, text),
+            Effect::LogFinished(index) => self.log_finished = Some(index),
+            Effect::OpenPluginView {
+                tool,
+                args,
+                call_id,
+            } => self.open_plugin_view(&tool, &args, &call_id, cx),
+            Effect::PluginToolStarted {
+                tool,
+                call_id,
+                args,
+            } => {
+                let context = CommandContext {
+                    workspace: Some(self.workspace.clone()),
+                    session: self.session_file.clone(),
                 };
-                let index = record["toolCallId"]
-                    .as_str()
-                    .and_then(|call_id| self.tool_rows.get(call_id).copied());
-                let rules = self.plugins.read(cx).session_link_rules().to_vec();
-                if let Some(index) = index
-                    && let Some(Row::Tool {
-                        name,
-                        status,
-                        output,
-                        images,
-                        log,
-                        links,
-                        details,
-                        ..
-                    }) = self.rows.get_mut(index)
-                {
-                    for link in
-                        session_links::collect(&rules, name, &record["args"], &result["details"])
-                    {
-                        if !links.contains(&link) {
-                            links.push(link);
-                        }
-                    }
-                    // Partial results carry the runs of a subagent card too.
-                    if !result["details"].is_null() {
-                        *details = result["details"].clone();
-                    }
-                    let text = content_text(result);
-                    // Live output shows its newest lines; a finished bash
-                    // too, since the end (errors, exit code) matters most.
-                    *output = if !finished || is_shell(name) {
-                        tail_lines(&text)
-                    } else {
-                        preview_lines(&text)
-                    };
-                    log.text = Arc::from(text);
-                    if let Some(file) = result["details"]["fullOutputPath"].as_str() {
-                        log.file = Some(PathBuf::from(file));
-                    }
-                    if finished {
-                        log.duration_ms = record["durationMs"].as_u64().or_else(|| {
-                            log.started
-                                .map(|started| started.elapsed().as_millis() as u64)
-                        });
-                        if self
-                            .log_viewer
-                            .as_ref()
-                            .is_some_and(|viewer| viewer.row == index)
-                        {
-                            self.log_finished = Some(index);
-                        }
-                    }
-                    // Partial results may carry images too (a live preview, frames).
-                    let pictures = Picture::from_content(&result["content"]);
-                    if finished || !pictures.is_empty() {
-                        *images = pictures;
-                    }
-                    if finished {
-                        *status = if record["isError"].as_bool() == Some(true) {
-                            ToolStatus::Failed
-                        } else {
-                            ToolStatus::Done
-                        };
-                    }
-                    changed.push(index);
-                }
-                if finished && let Some(call_id) = record["toolCallId"].as_str() {
-                    self.close_call_prompts(call_id, cx);
-                }
+                self.plugins.update(cx, |registry, cx| {
+                    registry.tool_started(&tool, &call_id, &args, &context, cx)
+                });
             }
-            "auto_retry_start" => self.push_notice(
-                Tone::Warning,
-                format!(
-                    "Retry {}/{}: {}",
-                    record["attempt"],
-                    record["maxAttempts"],
-                    record["errorMessage"].as_str().unwrap_or("provider error")
-                ),
-            ),
-            "auto_retry_end" if record["success"].as_bool() == Some(false) => self.push_notice(
-                Tone::Error,
-                record["finalError"]
-                    .as_str()
-                    .unwrap_or("Retries did not help")
-                    .to_string(),
-            ),
-            "compaction_start" => {
-                self.compacting = true;
-                if self.running_summary().is_none() {
-                    self.rows.push(Row::Summary {
-                        kind: SummaryKind::Compaction,
-                        state: SummaryState::Running,
-                        summary: String::new(),
-                        tokens_before: None,
-                        tokens_after: None,
-                        expanded: false,
-                    });
-                }
-            }
-            "compaction_end" => {
-                self.compacting = false;
-                self.request_stats();
-                let state = if record["result"].is_object() {
-                    SummaryState::Done
-                } else if record["aborted"].as_bool() == Some(true) {
-                    SummaryState::Aborted
-                } else {
-                    SummaryState::Failed(
-                        record["errorMessage"]
-                            .as_str()
-                            .unwrap_or("Compaction failed")
-                            .to_string(),
-                    )
-                };
-                if let Some(index) = self.finish_summary(state, &record["result"]) {
-                    changed.push(index);
-                }
-            }
-            "extension_error" => self.push_notice(
-                Tone::Error,
-                format!(
-                    "Extension error in {}: {}",
-                    record["extensionPath"].as_str().unwrap_or("?"),
-                    record["error"].as_str().unwrap_or("?")
-                ),
-            ),
-            "extension_ui_request" => self.apply_extension_request(record, changed, cx),
-            _ => {}
+            Effect::CloseCallPrompts(call_id) => self.close_call_prompts(&call_id, cx),
         }
     }
 
@@ -1594,7 +1338,7 @@ impl ChatView {
         let command = record["command"].as_str().unwrap_or("?");
         // Only "started" leads to agent_start; anything else ends the wait here.
         if command == "prompt" && record["data"]["disposition"] != "started" {
-            self.pending_prompt = false;
+            self.transcript.pending_prompt = false;
         }
         if command == "set_model" {
             self.switching_model = false;
@@ -1614,7 +1358,7 @@ impl ChatView {
                 self.navigating = None;
             }
             if command == "compact" {
-                self.compacting = false;
+                self.transcript.compacting = false;
                 let error = record["error"]
                     .as_str()
                     .unwrap_or("unknown error")
@@ -1631,7 +1375,7 @@ impl ChatView {
             "get_state" => {
                 self.model = ModelInfo::from_value(&data["model"]);
                 self.thinking_level = data["thinkingLevel"].as_str().map(str::to_string);
-                self.running = data["isStreaming"].as_bool().unwrap_or(false);
+                self.transcript.running = data["isStreaming"].as_bool().unwrap_or(false);
                 self.session_name = data["sessionName"].as_str().map(str::to_string);
                 if let Some(file) = data["sessionFile"].as_str() {
                     self.session_file = Some(PathBuf::from(file));
@@ -1646,8 +1390,8 @@ impl ChatView {
                 // Notices that arrived during startup stay after the history.
                 let rules = self.plugins.read(cx).session_link_rules().to_vec();
                 let mut rows = history_rows(messages, &rules);
-                rows.append(&mut self.rows);
-                self.rows = rows;
+                rows.append(&mut self.transcript.rows);
+                self.transcript.rows = rows;
                 self.needs_list_reset = true;
                 self.history_loaded = true;
                 self.request_stats();
@@ -1702,7 +1446,7 @@ impl ChatView {
             }
             "get_entries" => {
                 if let Some(jump) = self.jumping.take() {
-                    let previous_len = self.rows.len();
+                    let previous_len = self.transcript.rows.len();
                     match tree::jump_target(data, jump.kind, jump.from_end, &jump.text) {
                         Some(line) => self.navigate_to(&line, false),
                         None => self.push_notice(
@@ -1721,7 +1465,7 @@ impl ChatView {
                 }
             }
             "compact" => {
-                self.compacting = false;
+                self.transcript.compacting = false;
                 self.finish_summary(SummaryState::Done, data);
             }
             "set_session_name" => self.send_all([json!({ "type": "get_state" })]),
@@ -1831,276 +1575,10 @@ impl ChatView {
         }
     }
 
-    /// Matching commands while a `/name` is being typed in the composer.
-    fn slash_matches(&self, cx: &App) -> Vec<usize> {
-        if self.tree.is_some() || self.model_picker.is_some() {
-            return Vec::new();
-        }
-        let text = self.composer.read(cx).text();
-        if self.slash_dismissed.as_ref() == Some(&text) {
-            return Vec::new();
-        }
-        slash::typed_query(&text)
-            .map(|query| slash::matching(&self.slash_commands, query))
-            .unwrap_or_default()
-    }
-
-    fn move_slash_highlight(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let count = self.slash_matches(cx).len();
-        if count == 0 {
-            cx.propagate();
-            return;
-        }
-        self.slash_highlight =
-            (self.slash_highlight as isize + delta).rem_euclid(count as isize) as usize;
-        self.slash_scroll.scroll_to_item(self.slash_highlight);
-        cx.notify();
-    }
-
-    fn move_mention_highlight(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let count = self
-            .mention_matches(cx)
-            .map_or(0, |(_, matches)| matches.len());
-        if count == 0 {
-            return;
-        }
-        self.mention_highlight =
-            (self.mention_highlight as isize + delta).rem_euclid(count as isize) as usize;
-        self.mention_scroll.scroll_to_item(self.mention_highlight);
-        cx.notify();
-    }
-
-    fn slash_up(&mut self, _: &SlashUp, _: &mut Window, cx: &mut Context<Self>) {
-        if self.slash_matches(cx).is_empty() {
-            cx.propagate();
-            return;
-        }
-        self.move_slash_highlight(-1, cx);
-    }
-
-    fn slash_down(&mut self, _: &SlashDown, _: &mut Window, cx: &mut Context<Self>) {
-        if self.slash_matches(cx).is_empty() {
-            cx.propagate();
-            return;
-        }
-        self.move_slash_highlight(1, cx);
-    }
-
-    fn slash_complete(&mut self, _: &SlashComplete, window: &mut Window, cx: &mut Context<Self>) {
-        match self.slash_matches(cx).get(self.slash_highlight) {
-            Some(&index) => self.accept_slash(index, false, window, cx),
-            None => cx.propagate(),
-        }
-    }
-
-    fn slash_dismiss(&mut self, _: &SlashDismiss, _: &mut Window, cx: &mut Context<Self>) {
-        if self.slash_matches(cx).is_empty() {
-            cx.propagate();
-            return;
-        }
-        self.slash_dismissed = Some(self.composer.read(cx).text());
-        self.composer
-            .update(cx, |composer, _| composer.set_vertical_passthrough(false));
-        cx.notify();
-    }
-
-    fn mention_up(&mut self, _: &text_input::Up, _: &mut Window, cx: &mut Context<Self>) {
-        if self.mention_matches(cx).is_none() {
-            cx.propagate();
-            return;
-        }
-        self.move_mention_highlight(-1, cx);
-    }
-
-    fn mention_down(&mut self, _: &text_input::Down, _: &mut Window, cx: &mut Context<Self>) {
-        if self.mention_matches(cx).is_none() {
-            cx.propagate();
-            return;
-        }
-        self.move_mention_highlight(1, cx);
-    }
-
-    /// Enter on a menu entry runs app commands whose arguments are optional;
-    /// Tab, and every other command, completes the name so arguments can follow.
-    fn accept_slash(
-        &mut self,
-        index: usize,
-        run: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(command) = self.slash_commands.get(index).cloned() else {
-            return;
-        };
-        let runs_now = run
-            && command.source == slash::Source::App
-            && command
-                .arguments
-                .is_none_or(|arguments| arguments.starts_with('['));
-        if runs_now {
-            self.composer.update(cx, |composer, cx| composer.clear(cx));
-            self.run_builtin(&command.name, "", window, cx);
-        } else {
-            let text = format!("/{} ", command.name);
-            self.composer
-                .update(cx, |composer, cx| composer.set_text(text, cx));
-        }
-        cx.notify();
-    }
-
-    /// Runs one of the app's commands. `false` when `name` is not one of
-    /// them: the text then goes to pi, which knows its own commands.
-    fn run_builtin(
-        &mut self,
-        name: &str,
-        arguments: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let previous_len = self.rows.len();
-        match name {
-            "compact" => self.start_compaction(arguments),
-            "tree" | "fork" => self.open_tree(window, cx),
-            "btw" if arguments.trim().is_empty() => {
-                self.push_notice(Tone::Info, "Usage: /btw <question>".to_string())
-            }
-            "btw" if self.session_file.is_none() => self.push_notice(
-                Tone::Info,
-                "Send a message first: /btw copies this session, and a new one has nothing to copy yet."
-                    .to_string(),
-            ),
-            "btw" => cx.emit(ChatEvent::SideChat(arguments.to_string())),
-            "clone" => {
-                if self.can_fork() {
-                    self.forking = Some(Forking::Switching { edit: false });
-                    if let Err(error) = self.send(json!({ "type": "clone" })) {
-                        self.forking = None;
-                        self.push_notice(Tone::Error, error);
-                    }
-                } else {
-                    self.push_notice(Tone::Info, "Wait until pi is idle, then clone.".to_string());
-                }
-            }
-            "model" => self.toggle_model_picker(&ToggleModelPicker, window, cx),
-            "login" => cx.emit(ChatEvent::Login {
-                provider: Some(arguments.to_string())
-                    .filter(|provider| !provider.trim().is_empty()),
-            }),
-            "logout" => cx.emit(ChatEvent::Login { provider: None }),
-            "new" => cx.emit(ChatEvent::NewSession),
-            "name" if arguments.is_empty() => {
-                self.push_notice(Tone::Info, "Usage: /name <new session name>".to_string())
-            }
-            "name" => self.send_all([json!({ "type": "set_session_name", "name": arguments })]),
-            "session" => {
-                self.stats_notice = true;
-                self.send_all([json!({ "type": "get_session_stats" })]);
-            }
-            "copy" => self.send_all([json!({ "type": "get_last_assistant_text" })]),
-            "export" => self.send_all([json!({ "type": "export_html" })]),
-            _ => return false,
-        }
-        self.sync_list(previous_len, Vec::new());
-        true
-    }
-
-    /// ⌘⇧C and the composer button: `/compact` without instructions.
-    fn compact(&mut self, _: &Compact, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_compact() {
-            return;
-        }
-        let previous_len = self.rows.len();
-        self.start_compaction("");
-        self.sync_list(previous_len, Vec::new());
-        cx.notify();
-    }
-
-    fn can_compact(&self) -> bool {
-        matches!(self.connection, Connection::Ready(_))
-            && !self.compacting
-            && !self.is_running()
-            && !self.loading_history
-            && !self.rows.is_empty()
-    }
-
-    fn start_compaction(&mut self, instructions: &str) {
-        if self.compacting {
-            return;
-        }
-        if self.is_running() || self.loading_history {
-            self.push_notice(
-                Tone::Info,
-                "Wait until pi finishes, then compact.".to_string(),
-            );
-            return;
-        }
-        let mut command = json!({ "type": "compact" });
-        if !instructions.is_empty() {
-            command["customInstructions"] = json!(instructions);
-        }
-        match self.send(command) {
-            Ok(_) => {
-                self.compacting = true;
-                self.rows.push(Row::Summary {
-                    kind: SummaryKind::Compaction,
-                    state: SummaryState::Running,
-                    summary: String::new(),
-                    tokens_before: None,
-                    tokens_after: None,
-                    expanded: false,
-                });
-            }
-            Err(error) => self.push_notice(Tone::Error, error),
-        }
-    }
-
-    fn running_summary(&self) -> Option<usize> {
-        self.rows.iter().rposition(|row| {
-            matches!(
-                row,
-                Row::Summary {
-                    state: SummaryState::Running,
-                    ..
-                }
-            )
-        })
-    }
-
-    /// Completes the running compaction row from a `compaction_end` result
-    /// or the `compact` response, whichever comes first.
-    fn finish_summary(&mut self, new_state: SummaryState, result: &Value) -> Option<usize> {
-        let index = self.running_summary()?;
-        if let Some(Row::Summary {
-            state,
-            summary,
-            tokens_before,
-            tokens_after,
-            ..
-        }) = self.rows.get_mut(index)
-        {
-            *state = new_state;
-            *summary = result["summary"].as_str().unwrap_or_default().to_string();
-            *tokens_before = result["tokensBefore"].as_u64();
-            *tokens_after = result["estimatedTokensAfter"].as_u64();
-        }
-        self.list_state.splice(index..index + 1, 1);
-        Some(index)
-    }
-
-    fn toggle_summary(&mut self, row: usize, cx: &mut Context<Self>) {
-        if let Some(Row::Summary { expanded, .. }) = self.rows.get_mut(row) {
-            *expanded = !*expanded;
-            self.list_state.splice(row..row + 1, 1);
-            cx.notify();
-        }
-    }
-
     /// Reloads the transcript after pi moved to another point or session.
     fn reload_transcript(&mut self, cx: &mut Context<Self>) {
         self.log_viewer = None;
-        self.rows.clear();
-        self.tool_rows.clear();
-        self.active_assistant = None;
+        self.transcript.clear_rows();
         self.markdown_cache.clear();
         self.selection
             .update(cx, |selection, cx| selection.clear(cx));
@@ -2111,429 +1589,6 @@ impl ChatView {
             json!({ "type": "get_state" }),
             json!({ "type": "get_messages" }),
         ]);
-    }
-
-    /// Opens or closes the session tree (also from the title bar).
-    pub fn toggle_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tree.is_some() {
-            self.close_tree(window, cx);
-        } else {
-            self.open_tree(window, cx);
-        }
-    }
-
-    fn toggle_tree_action(&mut self, _: &ToggleTree, window: &mut Window, cx: &mut Context<Self>) {
-        self.toggle_tree(window, cx);
-    }
-
-    fn open_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.connection, Connection::Ready(_)) || self.tree.is_some() {
-            return;
-        }
-        let focus = cx.focus_handle();
-        window.focus(&focus, cx);
-        self.tree = Some(TreeView {
-            lines: None,
-            selected: 0,
-            scroll: ScrollHandle::new(),
-            scroll_to_selected: false,
-            focus,
-        });
-        self.send_all([json!({ "type": "get_entries" })]);
-        cx.notify();
-    }
-
-    fn close_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tree.take().is_some() {
-            window.focus(&self.composer.read(cx).focus_handle(cx), cx);
-            cx.notify();
-        }
-    }
-
-    fn tree_close(&mut self, _: &TreeClose, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_tree(window, cx);
-    }
-
-    fn select_tree_line(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(view) = &mut self.tree
-            && let Some(lines) = &view.lines
-            && index < lines.len()
-        {
-            view.selected = index;
-            view.scroll_to_selected = true;
-            cx.notify();
-        }
-    }
-
-    fn tree_target(
-        &self,
-        step: impl Fn(&[tree::TreeLine], usize) -> Option<usize>,
-    ) -> Option<usize> {
-        let view = self.tree.as_ref()?;
-        step(view.lines.as_deref()?, view.selected)
-    }
-
-    fn tree_up(&mut self, _: &TreeUp, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(index) = self.tree_target(|_, selected| selected.checked_sub(1)) {
-            self.select_tree_line(index, cx);
-        }
-    }
-
-    fn tree_down(&mut self, _: &TreeDown, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(index) = self.tree_target(|_, selected| Some(selected + 1)) {
-            self.select_tree_line(index, cx);
-        }
-    }
-
-    fn tree_first(&mut self, _: &TreeFirst, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_tree_line(0, cx);
-    }
-
-    fn tree_last(&mut self, _: &TreeLast, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(index) = self.tree_target(|lines, _| lines.len().checked_sub(1)) {
-            self.select_tree_line(index, cx);
-        }
-    }
-
-    fn tree_previous_branch(
-        &mut self,
-        _: &TreePreviousBranch,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(index) =
-            self.tree_target(|lines, selected| Some(tree::branch_start(lines, selected)))
-        {
-            self.select_tree_line(index, cx);
-        }
-    }
-
-    fn tree_next_branch(&mut self, _: &TreeNextBranch, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(index) = self.tree_target(tree::next_branch) {
-            self.select_tree_line(index, cx);
-        }
-    }
-
-    fn selected_tree_line(&self) -> Option<tree::TreeLine> {
-        let view = self.tree.as_ref()?;
-        view.lines.as_ref()?.get(view.selected).cloned()
-    }
-
-    fn tree_go(&mut self, _: &TreeGo, window: &mut Window, cx: &mut Context<Self>) {
-        self.navigate_to_selected(false, window, cx);
-    }
-
-    fn tree_go_with_summary(
-        &mut self,
-        _: &TreeGoWithSummary,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.navigate_to_selected(true, window, cx);
-    }
-
-    /// Moves the session to the selected entry, as pi's `/tree` does: on a
-    /// user message the session continues from before it and the message
-    /// returns to the composer; on anything else it continues after it.
-    fn navigate_to_selected(
-        &mut self,
-        summarize: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(line) = self.selected_tree_line() else {
-            return;
-        };
-        let previous_len = self.rows.len();
-        self.navigate_to(&line, summarize);
-        self.sync_list(previous_len, Vec::new());
-        self.close_tree(window, cx);
-    }
-
-    /// Sends the move to `line`; the caller syncs the list for the notices.
-    fn navigate_to(&mut self, line: &tree::TreeLine, summarize: bool) {
-        // Already there. A user message still moves: to before it.
-        if line.current && line.kind != tree::NodeKind::User {
-            return;
-        }
-        if !self.can_fork() {
-            self.push_notice(
-                Tone::Info,
-                "Wait until pi is idle, then move in the tree.".to_string(),
-            );
-        } else if pi::bridge_extension().is_none() {
-            self.push_notice(
-                Tone::Error,
-                "Moving in the tree needs the app's pi extension, which could not be written to the app data folder.".to_string(),
-            );
-        } else {
-            let mut message = format!("/{} {}", pi::NAVIGATE_COMMAND, line.id);
-            if summarize {
-                message.push_str(" summarize");
-            }
-            match self.send(json!({ "type": "prompt", "message": message })) {
-                Ok(id) => {
-                    let text = (line.kind == tree::NodeKind::User).then(|| line.text.clone());
-                    self.navigating = Some((id, text));
-                }
-                Err(error) => self.push_notice(Tone::Error, error),
-            }
-        }
-    }
-
-    /// What the "go back here" button of `row` moves to: your messages and
-    /// pi's answers with text, the entries the tree shows. The last answer
-    /// is where the session already is.
-    fn jump_kind(&self, row: usize) -> Option<tree::NodeKind> {
-        match self.rows.get(row)? {
-            Row::User { .. } => Some(tree::NodeKind::User),
-            Row::Assistant { text, .. } if !text.trim().is_empty() => self.rows[row + 1..]
-                .iter()
-                .any(|later| {
-                    matches!(
-                        later,
-                        Row::User { .. } | Row::Assistant { .. } | Row::Tool { .. }
-                    )
-                })
-                .then_some(tree::NodeKind::Assistant),
-            _ => None,
-        }
-    }
-
-    /// Moves the session to the message in `row`, as picking it in the tree
-    /// does: a user message returns to the composer and the session
-    /// continues from before it; after an answer it continues from there.
-    /// The branch that is left stays in the tree.
-    fn jump_to_row(&mut self, row: usize, cx: &mut Context<Self>) {
-        let Some(kind) = self.jump_kind(row) else {
-            return;
-        };
-        if !self.can_fork() {
-            return;
-        }
-        let same_kind = |row: &Row| match (kind, row) {
-            (tree::NodeKind::User, Row::User { .. }) => true,
-            (tree::NodeKind::Assistant, Row::Assistant { text, .. }) => !text.trim().is_empty(),
-            _ => false,
-        };
-        let text = match &self.rows[row] {
-            Row::User { text, .. } => text.to_string(),
-            Row::Assistant { text, .. } => text.clone(),
-            _ => return,
-        };
-        self.jumping = Some(Jumping {
-            kind,
-            from_end: self.rows[row + 1..]
-                .iter()
-                .filter(|row| same_kind(row))
-                .count(),
-            text,
-        });
-        if let Err(error) = self.send(json!({ "type": "get_entries" })) {
-            self.jumping = None;
-            let previous_len = self.rows.len();
-            self.push_notice(Tone::Error, error);
-            self.sync_list(previous_len, Vec::new());
-        }
-        cx.notify();
-    }
-
-    /// Forks a new session from the selected user message.
-    fn tree_fork(&mut self, _: &TreeFork, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(line) = self.selected_tree_line() else {
-            return;
-        };
-        if line.kind != tree::NodeKind::User || !self.can_fork() {
-            return;
-        }
-        self.forking = Some(Forking::Switching { edit: true });
-        if let Err(error) = self.send(json!({ "type": "fork", "entryId": line.id })) {
-            self.forking = None;
-            let previous_len = self.rows.len();
-            self.push_notice(Tone::Error, error);
-            self.sync_list(previous_len, Vec::new());
-        }
-        self.close_tree(window, cx);
-    }
-
-    /// Forks are possible only while pi is idle and the transcript is final.
-    fn can_fork(&self) -> bool {
-        matches!(self.connection, Connection::Ready(_))
-            && !self.is_running()
-            && !self.loading_history
-            && self.forking.is_none()
-            && self.jumping.is_none()
-            && !self.compacting
-            && self.navigating.is_none()
-    }
-
-    /// Starts a fork at `row`: from a user message, the new session ends just
-    /// before it and the message returns to the composer, like pi's `/fork`.
-    /// From any other item, the new session keeps everything up to the end of
-    /// that item's turn.
-    fn fork_from_row(&mut self, row: usize, cx: &mut Context<Self>) {
-        if !self.can_fork() {
-            return;
-        }
-        let user_rows: Vec<usize> = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| matches!(row, Row::User { .. }))
-            .map(|(index, _)| index)
-            .collect();
-        let (target, edit) = if matches!(self.rows.get(row), Some(Row::User { .. })) {
-            (Some(row), true)
-        } else {
-            (user_rows.iter().copied().find(|index| *index > row), false)
-        };
-        let command = match target {
-            Some(target) => {
-                let Some(Row::User { text, .. }) = self.rows.get(target) else {
-                    return;
-                };
-                let position = user_rows.iter().position(|index| *index == target);
-                self.forking = Some(Forking::Resolving {
-                    from_end: user_rows.len() - 1 - position.unwrap_or_default(),
-                    text: text.to_string(),
-                    edit,
-                });
-                json!({ "type": "get_fork_messages" })
-            }
-            // The last turn: the fork is a copy of the whole branch.
-            None => {
-                self.forking = Some(Forking::Switching { edit: false });
-                json!({ "type": "clone" })
-            }
-        };
-        if let Err(error) = self.send(command) {
-            self.forking = None;
-            let previous_len = self.rows.len();
-            self.push_notice(Tone::Error, error);
-            self.sync_list(previous_len, Vec::new());
-        }
-        cx.notify();
-    }
-
-    /// Maps the chosen user row to pi's entry id and sends `fork`. Rows are
-    /// matched from the end (history before a compaction is not in the
-    /// transcript) and checked by text.
-    fn continue_fork(&mut self, data: &Value) {
-        let Some(Forking::Resolving {
-            from_end,
-            text,
-            edit,
-        }) = self.forking.take()
-        else {
-            return;
-        };
-        let messages: Vec<(&str, &str)> = data["messages"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|message| {
-                Some((
-                    message["entryId"].as_str()?,
-                    message["text"].as_str().unwrap_or_default(),
-                ))
-            })
-            .collect();
-        let same = |candidate: &str| candidate.trim() == text.trim();
-        let expected = messages
-            .len()
-            .checked_sub(from_end + 1)
-            .and_then(|index| messages.get(index))
-            .filter(|(_, candidate)| same(candidate));
-        let entry = expected
-            .or_else(|| messages.iter().rev().find(|(_, candidate)| same(candidate)))
-            .map(|(entry, _)| entry.to_string());
-        let Some(entry) = entry else {
-            self.push_notice(
-                Tone::Error,
-                "Could not fork: pi does not list this message as a fork point.".to_string(),
-            );
-            return;
-        };
-        self.forking = Some(Forking::Switching { edit });
-        if let Err(error) = self.send(json!({ "type": "fork", "entryId": entry })) {
-            self.forking = None;
-            self.push_notice(Tone::Error, error);
-        }
-    }
-
-    /// pi now runs the new session: reload its transcript and state.
-    fn finish_fork(&mut self, data: &Value, cx: &mut Context<Self>) {
-        let Some(Forking::Switching { edit }) = self.forking.take() else {
-            return;
-        };
-        if data["cancelled"].as_bool() == Some(true) {
-            self.push_notice(
-                Tone::Warning,
-                "An extension cancelled the fork.".to_string(),
-            );
-            return;
-        }
-        let text = data["text"].as_str().unwrap_or_default().to_string();
-        self.composer.update(cx, |composer, cx| {
-            if edit && !text.is_empty() {
-                composer.set_text(text, cx);
-            } else {
-                composer.clear(cx);
-            }
-        });
-        let side_question = self.side_question.take();
-        if let Some(question) = &side_question {
-            // Named before the reload, so its get_state already reports the name.
-            let name = format!("btw: {}", sessions::one_line(question, 40));
-            self.rename(&name);
-            self.session_name = Some(name);
-        }
-        self.reload_transcript(cx);
-        if let Some(question) = side_question {
-            self.send_prompt(&question, false, cx);
-        }
-    }
-
-    /// Turns this freshly opened copy of a session into a side chat: pi clones
-    /// the session (the original file is left alone), then `question` is asked
-    /// in the clone.
-    pub fn start_side_chat(&mut self, question: String, cx: &mut Context<Self>) {
-        self.forking = Some(Forking::Switching { edit: false });
-        self.side_question = Some(question);
-        if let Err(error) = self.send(json!({ "type": "clone" })) {
-            self.forking = None;
-            self.side_question = None;
-            self.push_notice(Tone::Error, error);
-        }
-        cx.notify();
-    }
-
-    fn toggle_thought(&mut self, row: usize, thought: usize, cx: &mut Context<Self>) {
-        let default = details_expanded(cx);
-        if let Some(Row::Assistant {
-            thought_overrides, ..
-        }) = self.rows.get_mut(row)
-        {
-            let open = thought_overrides.get(&thought).copied().unwrap_or(default);
-            thought_overrides.insert(thought, !open);
-            self.list_state.splice(row..row + 1, 1);
-            cx.notify();
-        }
-    }
-
-    fn toggle_tool(&mut self, row: usize, cx: &mut Context<Self>) {
-        let default = details_expanded(cx);
-        if let Some(Row::Tool { expanded, .. }) = self.rows.get_mut(row) {
-            *expanded = Some(!expanded.unwrap_or(default));
-            self.list_state.splice(row..row + 1, 1);
-            cx.notify();
-        }
-    }
-
-    fn copy_selection(&mut self, _: &CopySelection, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = self.selection.read(cx).selected_text() {
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-        }
     }
 
     fn toggle_model_picker(
@@ -2657,59 +1712,8 @@ impl ChatView {
         cx.notify();
     }
 
-    fn apply_message_update(&mut self, event: &Value, changed: &mut Vec<usize>) {
-        let Some(index) = self.active_assistant else {
-            return;
-        };
-        let Some(Row::Assistant { text, thinking, .. }) = self.rows.get_mut(index) else {
-            return;
-        };
-        let delta = event["delta"].as_str().unwrap_or_default();
-        match event["type"].as_str() {
-            Some("text_delta") => text.push_str(delta),
-            Some("thinking_start") => thinking.push(String::new()),
-            Some("thinking_delta") => match thinking.last_mut() {
-                Some(block) => block.push_str(delta),
-                None => thinking.push(delta.to_string()),
-            },
-            _ => return,
-        }
-        changed.push(index);
-    }
-
-    /// `message_end` carries the authoritative message; it replaces whatever
-    /// was reconstructed from deltas.
-    fn apply_assistant_end(&mut self, message: &Value, changed: &mut Vec<usize>) {
-        let Some(index) = self.active_assistant.take() else {
-            return;
-        };
-        let Some(Row::Assistant {
-            text,
-            thinking,
-            streaming,
-            error,
-            ..
-        }) = self.rows.get_mut(index)
-        else {
-            return;
-        };
-        let (final_text, final_thinking) = assistant_blocks(message);
-        if !final_text.is_empty() || message["content"].is_array() {
-            *text = final_text;
-        }
-        if !final_thinking.is_empty() {
-            *thinking = final_thinking;
-        }
-        *streaming = false;
-        *error = stop_error(message);
-        changed.push(index);
-    }
-
     fn finish_streaming(&mut self, changed: &mut Vec<usize>) {
-        if let Some(index) = self.active_assistant.take()
-            && let Some(Row::Assistant { streaming, .. }) = self.rows.get_mut(index)
-        {
-            *streaming = false;
+        if let Some(index) = self.transcript.finish_streaming() {
             changed.push(index);
         }
     }
@@ -2747,9 +1751,10 @@ impl ChatView {
                 }
             }
             "setStatus" if record["statusKey"] == controls::TODOS_KEY => {
-                self.tasks = controls::parse_tasks(record["statusText"].as_str().unwrap_or_default());
+                self.tasks =
+                    controls::parse_tasks(record["statusText"].as_str().unwrap_or_default());
                 // Open while pi works through it; folds away once all is done.
-                self.tasks_open = self.running
+                self.tasks_open = self.transcript.running
                     && !self.tasks.iter().all(|task| task.status == "completed");
                 cx.notify();
             }
@@ -2773,8 +1778,8 @@ impl ChatView {
         changed: &mut Vec<usize>,
         cx: &mut Context<Self>,
     ) {
-        self.running = false;
-        self.pending_prompt = false;
+        self.transcript.running = false;
+        self.transcript.pending_prompt = false;
         self.finish_streaming(changed);
         self.close_dialog(dialog::DialogState::Closed, changed, cx);
         self.queued_dialog_answer = None;
@@ -2795,9 +1800,7 @@ impl ChatView {
         if tone != Tone::Info {
             eprintln!("pi-gpui: {text}");
         }
-        if !text.trim().is_empty() {
-            self.rows.push(Row::Notice { tone, text });
-        }
+        self.transcript.notice(tone, text);
     }
 
     /// What pi is doing right now, shown above the composer.
@@ -2808,30 +1811,42 @@ impl ChatView {
         if self.navigating.is_some() || self.jumping.is_some() {
             return Some("Moving in the session tree…".to_string());
         }
-        if self.compacting {
+        if self.transcript.compacting {
             return Some("Compacting context…".to_string());
         }
         if self.loading_history {
             return Some("Loading history…".to_string());
         }
-        if !self.running {
-            return self.pending_prompt.then(|| "Sending…".to_string());
+        if !self.transcript.running {
+            return self
+                .transcript
+                .pending_prompt
+                .then(|| "Sending…".to_string());
         }
         if self.dialog.is_some() {
             return Some("Waiting for your answer…".to_string());
         }
-        let running_tool = self.rows.iter().rev().take(64).find_map(|row| match row {
-            Row::Tool {
-                name,
-                status: ToolStatus::Running,
-                ..
-            } => Some(name.clone()),
-            _ => None,
-        });
+        let running_tool = self
+            .transcript
+            .rows
+            .iter()
+            .rev()
+            .take(64)
+            .find_map(|row| match row {
+                Row::Tool {
+                    name,
+                    status: ToolStatus::Running,
+                    ..
+                } => Some(name.clone()),
+                _ => None,
+            });
         if let Some(name) = running_tool {
             return Some(format!("Running {name}…"));
         }
-        let streaming = self.active_assistant.and_then(|index| self.rows.get(index));
+        let streaming = self
+            .transcript
+            .active_assistant
+            .and_then(|index| self.transcript.rows.get(index));
         Some(match streaming {
             Some(Row::Assistant { text, .. }) if !text.is_empty() => "Writing…".to_string(),
             Some(Row::Assistant { thinking, .. })
@@ -2855,1624 +1870,15 @@ impl ChatView {
     pub fn status(&self) -> ChatStatus {
         match &self.connection {
             Connection::Failed(_) | Connection::Exited(_) => ChatStatus::Stopped,
-            Connection::Ready(_) if self.running || self.pending_prompt || self.loading_history => {
+            Connection::Ready(_)
+                if self.transcript.running
+                    || self.transcript.pending_prompt
+                    || self.loading_history =>
+            {
                 ChatStatus::Busy
             }
             Connection::Ready(_) => ChatStatus::Ready,
         }
-    }
-
-    fn render_connection_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let message = match &self.connection {
-            Connection::Failed(message) | Connection::Exited(message) => message.clone(),
-            Connection::Ready(_) => return None,
-        };
-        let colors = cx.theme().colors.clone();
-        Some(
-            h_flex()
-                .items_start()
-                .gap(px(8.))
-                .mx(px(16.))
-                .mt(px(12.))
-                .px(px(12.))
-                .py(px(10.))
-                .rounded(px(6.))
-                .border_1()
-                .border_color(colors.error.opacity(0.4))
-                .bg(colors.error_background)
-                .child(
-                    div()
-                        .pt(px(2.))
-                        .child(Icon::new(IconName::Warning).color(Color::Error)),
-                )
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .gap(px(8.))
-                        .child(Label::new(message).size(LabelSize::Small))
-                        .child(
-                            h_flex().child(
-                                Button::new("restart-pi", "Restart pi")
-                                    .icon(IconName::Refresh)
-                                    .style(ButtonStyle::Filled)
-                                    .on_click(cx.listener(|this, _, _, cx| this.start_process(cx))),
-                            ),
-                        ),
-                )
-                .into_any_element(),
-        )
-    }
-
-    fn render_row(
-        &mut self,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(row) = self.rows.get(index) else {
-            return div().into_any_element();
-        };
-        // Verbosity: "essentials" keeps the conversation and hides the steps
-        // that worked, leaving failures and the agent's own cards in place.
-        let essentials = crate::settings::Settings::get(cx).verbosity == "essentials";
-        let is_card = matches!(
-            row,
-            Row::Tool { name, .. }
-                if name == "propose_plan" || name == "pi_gpui_subagent" || name == "subagent"
-        );
-        let worked = matches!(row, Row::Tool { status, .. } if *status != ToolStatus::Failed);
-        let pinned_tool = matches!(row, Row::Tool { name, status, .. } if name == "todo_write" && *status != ToolStatus::Failed);
-        if pinned_tool || (essentials && worked && !is_card) {
-            return div().into_any_element();
-        }
-        let colors = cx.theme().colors.clone();
-        let answer = match row {
-            Row::Assistant { text, .. } if !text.is_empty() => {
-                let hash = text_hash(text);
-                let entry = self
-                    .markdown_cache
-                    .entry(index)
-                    .or_insert_with(|| (hash, markdown::parse(text).into()));
-                if entry.0 != hash {
-                    *entry = (hash, markdown::parse(text).into());
-                }
-                Some(entry.1.clone())
-            }
-            _ => None,
-        };
-
-        let default_open = details_expanded(cx);
-        let key = |part: &str| SharedString::from(format!("{index}:{part}"));
-
-        // The agent's own tools are drawn as cards instead of a tool line.
-        let card_tool =
-            matches!(row, Row::Tool { name, .. } if name == "propose_plan" || name == "pi_gpui_subagent" || name == "subagent");
-        let agent_card = if card_tool {
-            self.render_agent_card(index, window, cx)
-        } else {
-            None
-        };
-
-        let content = match row {
-            Row::User {
-                text,
-                steering,
-                images,
-                ..
-            } => v_flex()
-                .gap(px(4.))
-                .when(*steering, |this| {
-                    this.child(
-                        h_flex()
-                            .gap(px(4.))
-                            .child(
-                                Icon::new(IconName::ArrowUp)
-                                    .size(IconSize::XSmall)
-                                    .color(Color::Accent),
-                            )
-                            .child(
-                                Label::new("Steering message")
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Accent),
-                            ),
-                    )
-                })
-                .child(
-                    // A filled block with its own outline: tool rows are outlined
-                    // cards on the panel background, so a message of yours reads
-                    // as a quote rather than as another run.
-                    div()
-                        .px(px(12.))
-                        .py(px(8.))
-                        .rounded(px(8.))
-                        .border_2()
-                        .border_color(colors.border)
-                        .bg({
-                            // A touch darker than the panel, in light and dark themes alike.
-                            let mut background = colors.element_background;
-                            background.l = (background.l - 0.04).max(0.);
-                            background
-                        })
-                        .child(SelectableText::new(
-                            key("user"),
-                            attachments::display_text(text),
-                            &self.selection,
-                        )),
-                )
-                .when(!images.is_empty(), |this| {
-                    this.child(thumbnails(index, images, &colors))
-                })
-                .into_any_element(),
-            Row::Assistant {
-                text,
-                thinking,
-                streaming,
-                error,
-                thought_overrides,
-                ..
-            } => {
-                let thoughts = split_thoughts(thinking);
-                if text.is_empty() && thoughts.is_empty() && error.is_none() {
-                    // Nothing to show yet; the activity line says what pi is doing.
-                    return div().into_any_element();
-                }
-                let thinking_live = *streaming && text.is_empty();
-                v_flex()
-                    .gap(px(8.))
-                    .when(!thoughts.is_empty(), |this| {
-                        this.child(self.render_thoughts(
-                            index,
-                            &thoughts,
-                            thought_overrides,
-                            default_open,
-                            thinking_live,
-                            cx,
-                        ))
-                    })
-                    .when_some(answer, |this, blocks| {
-                        this.child(markdown::render(
-                            &format!("{index}:md"),
-                            &blocks,
-                            &self.selection,
-                            window,
-                            cx,
-                        ))
-                    })
-                    .when_some(error.clone(), |this, error| {
-                        this.child(
-                            h_flex()
-                                .items_start()
-                                .gap(px(6.))
-                                .px(px(10.))
-                                .py(px(6.))
-                                .rounded(px(6.))
-                                .bg(colors.error_background)
-                                .child(
-                                    div().pt(px(2.)).child(
-                                        Icon::new(IconName::Warning)
-                                            .size(IconSize::XSmall)
-                                            .color(Color::Error),
-                                    ),
-                                )
-                                .child(
-                                    SelectableText::new(key("error"), error, &self.selection)
-                                        .size(LabelSize::Small),
-                                ),
-                        )
-                    })
-                    .into_any_element()
-            }
-            Row::Tool {
-                name,
-                detail,
-                status,
-                output,
-                images,
-                expanded,
-                view,
-                log,
-                links,
-                ..
-            } => {
-                let session_links = self.render_session_links(index, links, cx);
-                let plugin_view = view
-                    .as_ref()
-                    .map(|call_id| self.render_plugin_view(call_id, name, cx));
-                let plugin_prompt = self.render_plugin_prompt(index, window, cx);
-                let has_details = !output.is_empty() || !images.is_empty();
-                let running = *status == ToolStatus::Running;
-                // Output streams in open, unless the user closed this row.
-                let open = expanded.unwrap_or(default_open || (running && !output.is_empty()))
-                    && has_details;
-                let timing = match (running, log.started, log.duration_ms) {
-                    (true, Some(started), _) => Some(format!("{} s", started.elapsed().as_secs())),
-                    (false, _, Some(ms)) => Some(format_duration(ms)),
-                    _ => None,
-                };
-                let log_button =
-                    (!log.text.is_empty() || log.file.is_some()).then(|| {
-                        IconButton::new(("tool-log", index), IconName::Terminal)
-                            .size(ButtonSize::Compact)
-                            .icon_size(IconSize::XSmall)
-                            .tooltip(Tooltip::text(if running { "Live log" } else { "Full log" }))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_log(index, window, cx)
-                            }))
-                    });
-                let status_icon = match status {
-                    ToolStatus::Running => Spinner::new()
-                        .size(IconSize::XSmall)
-                        .color(Color::Accent)
-                        .into_any_element(),
-                    ToolStatus::Done => Icon::new(IconName::Check)
-                        .size(IconSize::XSmall)
-                        .color(Color::Success)
-                        .into_any_element(),
-                    ToolStatus::Failed => Icon::new(IconName::Close)
-                        .size(IconSize::XSmall)
-                        .color(Color::Error)
-                        .into_any_element(),
-                };
-                v_flex()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(colors.border_variant)
-                    .overflow_hidden()
-                    .child(
-                        h_flex()
-                            .gap(px(6.))
-                            .h(px(28.))
-                            .pl(px(8.))
-                            .pr(px(4.))
-                            .bg(colors.panel_background)
-                            .child(status_icon)
-                            .child(
-                                Icon::new(tool_icon(name))
-                                    .size(IconSize::XSmall)
-                                    .color(Color::Muted),
-                            )
-                            .child(
-                                Label::new(name.clone())
-                                    .size(LabelSize::Small)
-                                    .weight(FontWeight::MEDIUM),
-                            )
-                            .child(
-                                div().flex_1().min_w(px(0.)).child(
-                                    Label::new(attachments::display_text(detail))
-                                        .size(LabelSize::Small)
-                                        .color(Color::Muted)
-                                        .monospace()
-                                        .truncate(),
-                                ),
-                            )
-                            .when_some(timing, |this, timing| {
-                                this.child(
-                                    Label::new(timing)
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Placeholder),
-                                )
-                            })
-                            .children(log_button)
-                            .when(has_details, |this| {
-                                this.child(disclosure_button(
-                                    ("tool-disclosure", index),
-                                    open,
-                                    "output",
-                                    cx.listener(move |this, _, _, cx| this.toggle_tool(index, cx)),
-                                ))
-                            }),
-                    )
-                    .when(open, |this| {
-                        this.child(
-                            div()
-                                .px(px(8.))
-                                .py(px(6.))
-                                .border_t_1()
-                                .border_color(colors.border_variant)
-                                .child(
-                                    SelectableText::new(
-                                        key("output"),
-                                        SharedString::from(output.clone()),
-                                        &self.selection,
-                                    )
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Muted)
-                                    .monospace(),
-                                )
-                                .when(!images.is_empty(), |this| {
-                                    this.child(
-                                        div().pt(px(6.)).child(thumbnails(index, images, &colors)),
-                                    )
-                                }),
-                        )
-                    })
-                    .children(session_links)
-                    .children(plugin_prompt)
-                    .children(plugin_view)
-                    .into_any_element()
-            }
-            Row::Summary {
-                kind,
-                state,
-                summary,
-                tokens_before,
-                tokens_after,
-                expanded,
-            } => {
-                let headline = match (kind, state) {
-                    (SummaryKind::Branch, _) => "Summary of the branch you left".to_string(),
-                    (_, SummaryState::Running) => "Compacting context…".to_string(),
-                    (_, SummaryState::Done) => "Context compacted".to_string(),
-                    (_, SummaryState::Aborted) => "Compaction stopped".to_string(),
-                    (_, SummaryState::Failed(error)) => {
-                        let reason = error.strip_prefix("Compaction failed: ").unwrap_or(error);
-                        format!("Compaction failed: {reason}")
-                    }
-                };
-                let detail = match (tokens_before, tokens_after) {
-                    (Some(before), Some(after)) => {
-                        format!(
-                            "{} → {} tokens",
-                            format_tokens(*before),
-                            format_tokens(*after)
-                        )
-                    }
-                    (Some(before), None) => format!("from {} tokens", format_tokens(*before)),
-                    _ => String::new(),
-                };
-                let icon = match state {
-                    SummaryState::Running => Spinner::new()
-                        .size(IconSize::XSmall)
-                        .color(Color::Accent)
-                        .into_any_element(),
-                    SummaryState::Failed(_) => Icon::new(IconName::Warning)
-                        .size(IconSize::XSmall)
-                        .color(Color::Error)
-                        .into_any_element(),
-                    _ => Icon::new(IconName::Archive)
-                        .size(IconSize::XSmall)
-                        .color(Color::Muted)
-                        .into_any_element(),
-                };
-                let has_summary = !summary.is_empty();
-                let open = *expanded && has_summary;
-                let body = open.then(|| {
-                    let nodes = markdown::parse(summary);
-                    div()
-                        .px(px(14.))
-                        .py(px(10.))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(colors.border_variant)
-                        .bg(colors.elevated_surface_background)
-                        .child(markdown::render(
-                            &format!("{index}:summary"),
-                            &nodes,
-                            &self.selection,
-                            window,
-                            cx,
-                        ))
-                });
-                let rule = || div().flex_1().h(px(1.)).bg(colors.border_variant);
-                v_flex()
-                    .gap(px(8.))
-                    .child(
-                        h_flex()
-                            .gap(px(10.))
-                            .child(rule())
-                            .child(
-                                h_flex()
-                                    .gap(px(6.))
-                                    .flex_none()
-                                    .child(icon)
-                                    .child(Label::new(headline).size(LabelSize::Small).color(
-                                        match state {
-                                            SummaryState::Failed(_) => Color::Error,
-                                            _ => Color::Muted,
-                                        },
-                                    ))
-                                    .when(!detail.is_empty(), |this| {
-                                        this.child(
-                                            Label::new(detail)
-                                                .size(LabelSize::XSmall)
-                                                .color(Color::Placeholder),
-                                        )
-                                    })
-                                    .when(has_summary, |this| {
-                                        this.child(disclosure_button(
-                                            ("summary-disclosure", index),
-                                            open,
-                                            "summary",
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.toggle_summary(index, cx)
-                                            }),
-                                        ))
-                                    }),
-                            )
-                            .child(rule()),
-                    )
-                    .children(body)
-                    .into_any_element()
-            }
-            Row::Dialog(dialog) => self.render_dialog(index, dialog, cx),
-            Row::Notice { tone, text } => {
-                let (icon, color) = match tone {
-                    Tone::Info => (IconName::Info, Color::Muted),
-                    Tone::Warning => (IconName::Warning, Color::Warning),
-                    Tone::Error => (IconName::Warning, Color::Error),
-                };
-                let undo_here = self
-                    .restore_undo
-                    .as_ref()
-                    .is_some_and(|(row, _)| *row == index);
-                h_flex()
-                    .items_start()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .pt(px(2.))
-                            .child(Icon::new(icon).size(IconSize::XSmall).color(color)),
-                    )
-                    .child(
-                        SelectableText::new(
-                            key("notice"),
-                            SharedString::from(text.clone()),
-                            &self.selection,
-                        )
-                        .size(LabelSize::Small)
-                        .color(color),
-                    )
-                    .when(undo_here, |this| {
-                        this.child(
-                            Button::new(("undo-restore", index), "Undo restore")
-                                .size(ButtonSize::Compact)
-                                .on_click(cx.listener(|this, _, _, cx| this.undo_restore(cx))),
-                        )
-                    })
-                    .into_any_element()
-            }
-        };
-        let content = agent_card.unwrap_or(content);
-
-        let forkable = !matches!(
-            row,
-            Row::Notice { .. } | Row::Summary { .. } | Row::Dialog(_)
-        ) && self.can_fork();
-        let sent_at = match row {
-            Row::User { at, .. } | Row::Assistant { at, .. } => *at,
-            _ => None,
-        };
-        let fork_tooltip = if matches!(row, Row::User { .. }) {
-            "Fork from this message"
-        } else {
-            "Fork after this turn"
-        };
-        // Only where a fork is possible: both need pi idle.
-        let jump = self.jump_kind(index).filter(|_| forkable);
-        div()
-            .id(("row", index))
-            .group(ROW_GROUP)
-            .w_full()
-            .flex()
-            .justify_center()
-            .px(px(ROW_GUTTER))
-            .py(px(6.))
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .child(content)
-                    .when_some(sent_at, |this, at| {
-                        // A small pill on the row's top edge, like a chat app's
-                        // hover toolbar; the full date is in its tooltip.
-                        this.child(
-                            div()
-                                .id(("time", index))
-                                .absolute()
-                                .top(px(-9.))
-                                .right(px(8.))
-                                .px(px(6.))
-                                .rounded(px(5.))
-                                .border_1()
-                                .border_color(colors.border_variant)
-                                .bg(colors.editor_background)
-                                .opacity(0.)
-                                .group_hover(ROW_GROUP, |style| style.opacity(1.))
-                                .tooltip(Tooltip::text(format_time(at, true)))
-                                .child(
-                                    Label::new(format_time(at, false))
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Muted),
-                                ),
-                        )
-                    })
-                    .when(forkable || self.saved_checkpoint(index).is_some(), |this| {
-                        // In the row's left gutter, which is part of the row's
-                        // hover area, so the buttons stay while the pointer moves to them.
-                        this.child(
-                            h_flex()
-                                .absolute()
-                                .top(px(0.))
-                                .left(px(-(ROW_GUTTER - 2.)))
-                                .gap(px(1.))
-                                .opacity(0.)
-                                .group_hover(ROW_GROUP, |style| style.opacity(1.))
-                                .when(self.saved_checkpoint(index).is_some(), |this| {
-                                    this.child(
-                                        IconButton::new(("restore-files", index), IconName::Restore)
-                                            .size(ButtonSize::Compact)
-                                            .icon_size(IconSize::XSmall)
-                                            .tooltip(Tooltip::text(
-                                                "Restore files to before this message",
-                                            ))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.confirm_restore(index, window, cx)
-                                            })),
-                                    )
-                                })
-                                .when(forkable, |this| {
-                                    this.child(
-                                        IconButton::new(("fork", index), IconName::Fork)
-                                            .size(ButtonSize::Compact)
-                                            .icon_size(IconSize::XSmall)
-                                            .tooltip(Tooltip::text(fork_tooltip))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.fork_from_row(index, cx)
-                                            })),
-                                    )
-                                })
-                                .when_some(jump, |this, kind| {
-                                    this.child(
-                                        IconButton::new(("jump", index), IconName::Rewind)
-                                            .size(ButtonSize::Compact)
-                                            .icon_size(IconSize::XSmall)
-                                            .tooltip(Tooltip::text(
-                                                if kind == tree::NodeKind::User {
-                                                    "Go back and edit this message"
-                                                } else {
-                                                    "Go back to this answer"
-                                                },
-                                            ))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.jump_to_row(index, cx)
-                                            })),
-                                    )
-                                }),
-                        )
-                    }),
-            )
-            .into_any_element()
-    }
-
-    /// One line per thought with a disclosure button on the right; an open
-    /// thought shows its full text once (the preview is not repeated).
-    fn render_thoughts(
-        &self,
-        row: usize,
-        thoughts: &[Thought],
-        overrides: &BTreeMap<usize, bool>,
-        default_open: bool,
-        thinking_live: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let colors = cx.theme().colors.clone();
-        let last = thoughts.len() - 1;
-        let items = thoughts.iter().enumerate().map(|(position, thought)| {
-            let expandable = thought.is_expandable();
-            let open = expandable && overrides.get(&position).copied().unwrap_or(default_open);
-            let live = thinking_live && position == last;
-
-            let content = if open {
-                v_flex()
-                    .gap(px(2.))
-                    .when_some(thought.title.clone(), |this, title| {
-                        this.child(
-                            Label::new(title)
-                                .size(LabelSize::Small)
-                                .color(Color::Muted)
-                                .weight(FontWeight::MEDIUM),
-                        )
-                    })
-                    .child(
-                        SelectableText::new(
-                            format!("{row}:thought:{position}"),
-                            SharedString::from(thought.body.clone()),
-                            &self.selection,
-                        )
-                        .size(LabelSize::Small)
-                        .color(Color::Placeholder)
-                        .italic(),
-                    )
-                    .into_any_element()
-            } else if live {
-                LoadingLabel::new(thought.preview())
-                    .size(LabelSize::Small)
-                    .into_any_element()
-            } else {
-                Label::new(thought.preview())
-                    .size(LabelSize::Small)
-                    .color(Color::Muted)
-                    .italic()
-                    .truncate()
-                    .into_any_element()
-            };
-
-            h_flex()
-                .items_start()
-                .gap(px(4.))
-                .child(div().flex_1().min_w(px(0.)).py(px(2.)).child(content))
-                .when(expandable, |this| {
-                    this.child(disclosure_button(
-                        ("thought-disclosure", position),
-                        open,
-                        "thought",
-                        cx.listener(move |this, _, _, cx| this.toggle_thought(row, position, cx)),
-                    ))
-                })
-        });
-
-        v_flex()
-            .gap(px(2.))
-            .pl(px(10.))
-            .border_l_1()
-            .border_color(colors.border_variant)
-            .children(items)
-            .into_any_element()
-    }
-
-    fn render_model_picker(&self, picker: &ModelPicker, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors.clone();
-        let models = self.filtered_models(cx);
-        let highlighted = picker.highlighted.min(models.len().saturating_sub(1));
-
-        let mut rows: Vec<AnyElement> = Vec::new();
-        let mut highlighted_child = 0;
-        let mut provider: Option<SharedString> = None;
-        for (index, model) in models.iter().enumerate() {
-            if provider.as_ref() != Some(&model.provider) {
-                provider = Some(model.provider.clone());
-                rows.push(
-                    div()
-                        .px(px(8.))
-                        .pt(px(if index == 0 { 2. } else { 8. }))
-                        .pb(px(2.))
-                        .child(
-                            Label::new(model.provider.to_uppercase())
-                                .size(LabelSize::XSmall)
-                                .color(Color::Placeholder),
-                        )
-                        .into_any_element(),
-                );
-            }
-            if index == highlighted {
-                highlighted_child = rows.len();
-            }
-            let is_current = self.model.as_ref().is_some_and(|current| {
-                current.provider == model.provider && current.id == model.id
-            });
-            let selected = model.clone();
-            rows.push(
-                ListItem::new(ElementId::Name(
-                    format!("model:{}/{}", model.provider, model.id).into(),
-                ))
-                .toggle_state(index == highlighted)
-                .start_slot(
-                    div()
-                        .w(px(14.))
-                        .flex()
-                        .justify_center()
-                        .when(is_current, |this| {
-                            this.child(
-                                Icon::new(IconName::Check)
-                                    .size(IconSize::XSmall)
-                                    .color(Color::Accent),
-                            )
-                        }),
-                )
-                .child(
-                    Label::new(model.name.clone())
-                        .size(LabelSize::Small)
-                        .truncate(),
-                )
-                .when_some(model.context_window.map(format_tokens), |this, context| {
-                    this.end_slot(
-                        Label::new(context)
-                            .size(LabelSize::XSmall)
-                            .color(Color::Placeholder),
-                    )
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.select_model(selected.clone(), window, cx)
-                }))
-                .into_any_element(),
-            );
-        }
-        if picker.scroll_to_highlight {
-            picker.scroll.scroll_to_item(highlighted_child);
-        }
-
-        let body = if self.available_models.is_none() {
-            h_flex()
-                .gap(px(6.))
-                .px(px(10.))
-                .py(px(10.))
-                .child(Spinner::new().size(IconSize::XSmall))
-                .child(LoadingLabel::new("Loading models…").size(LabelSize::Small))
-                .into_any_element()
-        } else if rows.is_empty() {
-            div()
-                .px(px(10.))
-                .py(px(10.))
-                .child(
-                    Label::new("No models match")
-                        .size(LabelSize::Small)
-                        .color(Color::Placeholder),
-                )
-                .into_any_element()
-        } else {
-            div()
-                .id("model-list")
-                .max_h(px(300.))
-                .overflow_y_scroll()
-                .track_scroll(&picker.scroll)
-                .p(px(4.))
-                .children(rows)
-                .into_any_element()
-        };
-
-        let current_level = self.thinking_level.clone().unwrap_or_default();
-        v_flex()
-            .id("model-picker")
-            .key_context(MODEL_PICKER_CONTEXT)
-            .w(px(380.))
-            .mb(px(6.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.elevated_surface_background)
-            .shadow_lg()
-            .occlude()
-            .on_action(cx.listener(Self::confirm_model))
-            .on_action(cx.listener(Self::dismiss_model_picker))
-            .on_action(
-                cx.listener(|this, _: &text_input::Up, _, cx| this.move_model_highlight(-1, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &text_input::Down, _, cx| this.move_model_highlight(1, cx)),
-            )
-            .on_mouse_down_out(
-                cx.listener(|this, _, window, cx| this.close_model_picker(window, cx)),
-            )
-            .child(
-                div()
-                    .border_b_1()
-                    .border_color(colors.border_variant)
-                    .child(picker.filter.clone()),
-            )
-            .child(body)
-            .when(self.thinking_levels.len() > 1, |this| {
-                this.child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap(px(4.))
-                        .px(px(8.))
-                        .py(px(6.))
-                        .border_t_1()
-                        .border_color(colors.border_variant)
-                        .child(
-                            div().mr(px(4.)).child(
-                                Label::new("Thinking")
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Muted),
-                            ),
-                        )
-                        .children(self.thinking_levels.iter().enumerate().map(
-                            |(position, level)| {
-                                let level = level.clone();
-                                Button::new(("thinking-level", position), level.clone())
-                                    .size(ButtonSize::Compact)
-                                    .toggle_state(current_level == level.as_ref())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.select_thinking_level(level.clone(), cx)
-                                    }))
-                            },
-                        )),
-                )
-            })
-            .into_any_element()
-    }
-
-    fn render_model_chip(&self, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors.clone();
-        let open = self.model_picker.is_some();
-        let chip = h_flex()
-            .id("model-chip")
-            .gap(px(4.))
-            .h(px(22.))
-            .px(px(6.))
-            .min_w(px(0.))
-            .rounded(px(5.))
-            .cursor_pointer()
-            .when(open, |this| this.bg(colors.ghost_element_selected))
-            .hover(|style| style.bg(colors.ghost_element_hover))
-            .active(|style| style.bg(colors.ghost_element_active))
-            // Keep focus in the composer; the picker focuses its own filter.
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.toggle_model_picker(&ToggleModelPicker, window, cx)
-            }))
-            .tooltip(Tooltip::with_keys("Change model", "⌘⇧M"))
-            .when(self.switching_model, |this| {
-                this.child(Spinner::new().size(IconSize::XSmall).color(Color::Accent))
-            })
-            .child(
-                Label::new(self.model_label())
-                    .size(LabelSize::XSmall)
-                    .color(Color::Muted)
-                    .truncate(),
-            )
-            .child(
-                Icon::new(IconName::ChevronDown)
-                    .size(IconSize::XSmall)
-                    .color(Color::Placeholder),
-            );
-
-        let picker = self
-            .model_picker
-            .as_ref()
-            .map(|picker| self.render_model_picker(picker, cx));
-        div()
-            .relative()
-            .flex()
-            .min_w(px(0.))
-            .child(chip)
-            .when_some(picker, |this, picker| {
-                // Anchored at the chip's top-left corner, opening upwards.
-                this.child(
-                    div().absolute().top_0().left_0().child(
-                        deferred(
-                            anchored()
-                                .anchor(Anchor::BottomLeft)
-                                .snap_to_window_with_margin(px(8.))
-                                .child(picker),
-                        )
-                        .with_priority(1),
-                    ),
-                )
-            })
-            .into_any_element()
-    }
-
-    /// Messages waiting for the run to end, above the composer.
-    /// Runs of pi-subagents still working: their id and their status folder.
-    fn external_runs_to_watch(&self) -> Vec<(String, PathBuf)> {
-        let mut watched = Vec::new();
-        for row in &self.rows {
-            let Row::Tool { name, details, .. } = row else {
-                continue;
-            };
-            if name != "subagent" {
-                continue;
-            }
-            let Some((id, dir)) = agent::external_run(details) else {
-                continue;
-            };
-            let finished = self
-                .external_runs
-                .get(&id)
-                .is_some_and(|runs| !runs.is_empty() && runs.iter().all(|run| run.status != "running"));
-            if !finished {
-                watched.push((id, dir));
-            }
-        }
-        watched
-    }
-
-    /// Reads those runs' own status once a second until none is running, so
-    /// the card's circle stops (and turns into a check or a cross) when the
-    /// background work is over.
-    fn ensure_external_runs_watched(&mut self, cx: &mut Context<Self>) {
-        if self.external_polling || self.external_runs_to_watch().is_empty() {
-            return;
-        }
-        self.external_polling = true;
-        self._external_task = cx.spawn(async move |this, cx| {
-            loop {
-                let watched = this
-                    .update(cx, |this, _| this.external_runs_to_watch())
-                    .unwrap_or_default();
-                if watched.is_empty() {
-                    break;
-                }
-                let read = cx
-                    .background_spawn(async move {
-                        let mut found = Vec::new();
-                        for (id, dir) in watched {
-                            let Ok(text) = std::fs::read_to_string(dir.join("status.json")) else {
-                                continue;
-                            };
-                            let Ok(status) = serde_json::from_str::<serde_json::Value>(&text) else {
-                                continue;
-                            };
-                            let runs = agent::live_runs(&status);
-                            if !runs.is_empty() {
-                                found.push((id, runs));
-                            }
-                        }
-                        found
-                    })
-                    .await;
-                if this
-                    .update(cx, |this, cx| {
-                        for (id, runs) in read {
-                            this.external_runs.insert(id, runs);
-                        }
-                        cx.notify();
-                    })
-                    .is_err()
-                {
-                    return;
-                }
-                cx.background_executor()
-                    .timer(std::time::Duration::from_secs(1))
-                    .await;
-            }
-            this.update(cx, |this, cx| {
-                this.external_polling = false;
-                cx.notify();
-            })
-            .ok();
-        });
-    }
-
-    /// Diff comments waiting for the next message, as removable chips.
-    fn render_review_comments(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.review_comments.is_empty() {
-            return None;
-        }
-        let colors = cx.theme().colors.clone();
-        let chips = self.review_comments.iter().enumerate().map(|(index, comment)| {
-            let file = comment.path.rsplit('/').next().unwrap_or(&comment.path);
-            let text = format!("{file}:{} · {}", comment.line, comment.comment);
-            h_flex()
-                .h(px(26.))
-                .max_w(px(300.))
-                .pl(px(8.))
-                .pr(px(2.))
-                .gap(px(6.))
-                .rounded(px(6.))
-                .bg(colors.elevated_surface_background)
-                .child(
-                    Icon::new(IconName::Message)
-                        .size(IconSize::XSmall)
-                        .color(Color::Accent),
-                )
-                .child(div().min_w(px(0.)).child(
-                    Label::new(text).size(LabelSize::Small).truncate(),
-                ))
-                .child(
-                    IconButton::new(("review-comment-remove", index), IconName::Close)
-                        .size(ButtonSize::Compact)
-                        .icon_size(IconSize::XSmall)
-                        .tooltip(Tooltip::text("Remove"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if index < this.review_comments.len() {
-                                this.review_comments.remove(index);
-                                cx.notify();
-                            }
-                        })),
-                )
-        });
-        Some(h_flex().flex_wrap().gap(px(4.)).children(chips).into_any_element())
-    }
-
-    fn render_queue(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.queued.is_empty() {
-            return None;
-        }
-        let colors = cx.theme().colors.clone();
-        let rows = self.queued.iter().enumerate().map(|(index, text)| {
-            let text = attachments::display_text(text);
-            h_flex()
-                .h(px(30.))
-                .pl(px(30.))
-                .pr(px(2.))
-                .gap(px(8.))
-                .child(
-                    div().flex_1().min_w(px(0.)).child(
-                        Label::new(text)
-                            .size(LabelSize::Small)
-                            .truncate(),
-                    ),
-                )
-                .child(
-                    IconButton::new(("queued-steer", index), IconName::ArrowUp)
-                        .size(ButtonSize::Compact)
-                        .icon_size(IconSize::XSmall)
-                        .tooltip(Tooltip::text("Steer now"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if index < this.queued.len() {
-                                let text = this.queued.remove(index);
-                                this.send_prompt(&text, true, cx);
-                                cx.notify();
-                            }
-                        })),
-                )
-                .child(
-                    IconButton::new(("queued-edit", index), IconName::Pencil)
-                        .size(ButtonSize::Compact)
-                        .icon_size(IconSize::XSmall)
-                        .tooltip(Tooltip::text("Edit"))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if index < this.queued.len() {
-                                let text = this.queued.remove(index);
-                                let draft = this.composer.read(cx).text().trim().to_string();
-                                let text = if draft.is_empty() {
-                                    text
-                                } else {
-                                    format!("{text}\n\n{draft}")
-                                };
-                                this.composer.update(cx, |composer, cx| composer.set_text(text, cx));
-                                window.focus(&this.composer.read(cx).focus_handle(cx), cx);
-                                cx.notify();
-                            }
-                        })),
-                )
-                .child(
-                    IconButton::new(("queued-remove", index), IconName::Close)
-                        .size(ButtonSize::Compact)
-                        .icon_size(IconSize::XSmall)
-                        .tooltip(Tooltip::text("Remove"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if index < this.queued.len() {
-                                this.queued.remove(index);
-                                cx.notify();
-                            }
-                        })),
-                )
-        });
-        Some(
-            v_flex()
-                .w_full()
-                .px(px(6.))
-                .py(px(4.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(colors.border_variant)
-                .bg(colors.elevated_surface_background)
-                .child(
-                    h_flex()
-                        .gap(px(8.))
-                        .px(px(8.))
-                        .pt(px(4.))
-                        .pb(px(2.))
-                        .child(Icon::new(IconName::ListTree).size(IconSize::XSmall).color(Color::Muted))
-                        .child(
-                            Label::new(format!("Queued · {}", self.queued.len()))
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                        ),
-                )
-                .children(rows)
-                .into_any_element(),
-        )
-    }
-
-    fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = cx.theme().colors.clone();
-        let ready = matches!(self.connection, Connection::Ready(_));
-        let composer_focus = self.composer.read(cx).focus_handle(cx);
-        let focused = composer_focus.is_focused(window);
-        let slash_matches = self.slash_matches(cx);
-        let slash_menu =
-            (!slash_matches.is_empty()).then(|| self.render_slash_menu(&slash_matches, cx));
-        let mention_menu = self
-            .mention_matches(cx)
-            .map(|(_, matches)| self.render_mention_menu(&matches, cx));
-        let has_text = !self.composer.read(cx).text().trim().is_empty();
-
-        // Fixed height, so the list does not jump when activity appears.
-        let activity_line = h_flex()
-            .h(px(22.))
-            .gap(px(6.))
-            .when_some(self.activity(), |this, activity| {
-                this.child(Spinner::new().size(IconSize::XSmall).color(Color::Accent))
-                    .child(LoadingLabel::new(activity).size(LabelSize::Small))
-            })
-            .when(self.running, |this| {
-                this.child(div().flex_1()).child(
-                    h_flex()
-                        .gap(px(4.))
-                        .child(
-                            Label::new("to stop")
-                                .size(LabelSize::XSmall)
-                                .color(Color::Placeholder),
-                        )
-                        .child(KeyHint::new("Esc")),
-                )
-            });
-
-        let send_tooltip = if self.running {
-            "Steer the run"
-        } else {
-            "Send"
-        };
-        let plugin_buttons: Vec<AnyElement> = {
-            let registry = self.plugins.read(cx);
-            registry
-                .composer_commands()
-                .map(|command| {
-                    let active = registry.is_command_active(&command.id);
-                    let tooltip = Tooltip::with_optional_keys(
-                        command.title.clone(),
-                        command
-                            .keybinding
-                            .as_deref()
-                            .map(|keys| plugins::display_keys(keys).into()),
-                    );
-                    let command_id = command.id.clone();
-                    IconButton::new(
-                        ElementId::Name(format!("plugin-command:{}", command.id).into()),
-                        command.icon,
-                    )
-                    .size(ButtonSize::Medium)
-                    .when(active, |this| {
-                        this.style(ButtonStyle::Tinted(TintColor::Error))
-                    })
-                    .tooltip(tooltip)
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.run_plugin_command(&command_id, cx)),
-                    )
-                    .into_any_element()
-                })
-                .collect()
-        };
-
-        let actions = h_flex()
-            .gap(px(4.))
-            .children(plugin_buttons)
-            .when(self.running, |this| {
-                this.child(
-                    IconButton::new("stop-run", IconName::Stop)
-                        .style(ButtonStyle::Tinted(TintColor::Error))
-                        .size(ButtonSize::Medium)
-                        .icon_size(IconSize::XSmall)
-                        .tooltip(Tooltip::with_keys("Stop", "Esc"))
-                        .on_click(cx.listener(|this, _, _, cx| this.request_abort(cx))),
-                )
-            })
-            .child(
-                IconButton::new("send", IconName::ArrowUp)
-                    .style(if has_text && ready {
-                        ButtonStyle::Tinted(TintColor::Accent)
-                    } else {
-                        ButtonStyle::Filled
-                    })
-                    .size(ButtonSize::Medium)
-                    .disabled(!has_text || !ready)
-                    .loading(self.pending_prompt && !self.running)
-                    .tooltip(Tooltip::with_keys(send_tooltip, "Enter"))
-                    .on_click(cx.listener(|this, _, window, cx| this.submit(&Submit, window, cx))),
-            );
-
-        div()
-            .flex_none()
-            .w_full()
-            .flex()
-            .justify_center()
-            .px(px(20.))
-            .pt(px(2.))
-            .pb(px(14.))
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap(px(6.))
-                    .child(activity_line)
-                    .children(self.render_pinned(cx))
-                    .children(self.render_queue(cx))
-                    .children(self.render_subagents_pill(cx))
-                    .children(self.render_review_comments(cx))
-                    .child(
-                        v_flex()
-                            .relative()
-                            .when(slash_menu.is_some(), |this| this.key_context(SLASH_CONTEXT))
-                            // Files dropped from Finder become chips, like pasted ones.
-                            .drag_over::<gpui::ExternalPaths>({
-                                let border = colors.text_accent;
-                                move |style, _, _, _| style.border_color(border)
-                            })
-                            .drag_over::<DraggedFile>({
-                                let border = colors.text_accent;
-                                move |style, _, _, _| style.border_color(border)
-                            })
-                            .children(slash_menu)
-            .children(mention_menu)
-                            .w_full()
-                            .rounded(px(8.))
-                            .border_1()
-                            .border_color(if focused {
-                                colors.border_focused
-                            } else {
-                                colors.border
-                            })
-                            .bg(colors.panel_background)
-                            .when(!ready, |this| this.opacity(0.6))
-                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                window.focus(&composer_focus, cx);
-                                cx.stop_propagation();
-                            })
-                            .child(self.composer.clone())
-                            .child(
-                                h_flex()
-                                    .gap(px(8.))
-                                    .px(px(8.))
-                                    .pb(px(6.))
-                                    .child(
-                                        h_flex()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .gap(px(2.))
-                                            .children(self.render_mode_switch(cx))
-                                            .child(self.render_experience_chip(cx))
-                                            .child(self.render_model_chip(cx))
-                                            .child(self.render_permission_chip(cx))
-                                            .children(self.render_usage_ring(cx))
-                                            .when_some(self.render_stash_button(cx), |this, button| this.child(button))
-                                            .child(
-                                                IconButton::new("compact", IconName::Compact)
-                                                    .icon_size(IconSize::Small)
-                                                    .disabled(!self.can_compact())
-                                                    .loading(self.compacting)
-                                                    .tooltip(Tooltip::with_keys(
-                                                        "Compact context",
-                                                        "⌘⇧C",
-                                                    ))
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.compact(&Compact, window, cx)
-                                                        },
-                                                    )),
-                                            ),
-                                    )
-                                    .child(actions),
-                            ),
-                    ),
-            )
-    }
-}
-
-impl Focusable for ChatView {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
-}
-
-impl ChatView {
-    /// The transcript column: a share of the pane, centered, with a grip on each
-    /// edge that drags its width (see `chat_width` in the settings).
-    fn render_width_column(
-        &self,
-        body: AnyElement,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let colors = cx.theme().colors.clone();
-        let grip = |left_edge: bool, cx: &mut Context<Self>| {
-            let id = if left_edge {
-                "chat-width-left"
-            } else {
-                "chat-width-right"
-            };
-            div()
-                .id(id)
-                .absolute()
-                .top(px(0.))
-                .bottom(px(0.))
-                .w(px(6.))
-                // Inside the column, not across its edge: the dock's resize
-                // handle owns the border, and this one must not steal the grab.
-                .when(left_edge, |this| this.left(px(0.)))
-                .when(!left_edge, |this| this.right(px(0.)))
-                .cursor(CursorStyle::ResizeLeftRight)
-                .hover(|style| style.bg(colors.border_variant))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                        let room = this.pane_width.map_or(0., f32::from);
-                        let width = this.width_preview.unwrap_or_else(|| {
-                            crate::settings::chat_width_px(
-                                crate::settings::Settings::get(cx).chat_width,
-                                room,
-                            )
-                        });
-                        this.width_drag = Some((event.position.x, width, left_edge));
-                    }),
-                )
-        };
-
-        let width = self
-            .width_preview
-            .unwrap_or(crate::settings::Settings::get(cx).chat_width);
-        let view = cx.entity();
-        // A plain row, not `h_flex`: its items must stretch, so the column fills
-        // the pane and the transcript gets a height of its own.
-        div()
-            .flex()
-            .flex_row()
-            .flex_1()
-            .min_h(px(0.))
-            .w_full()
-            // The share is of the pane, and the spares beside the column split
-            // what is left: the column stays centered whatever the width.
-            .on_children_prepainted(move |bounds, _, cx| {
-                let pane: Pixels = bounds.iter().map(|bounds| bounds.size.width).sum();
-                view.update(cx, |this, _| this.pane_width = Some(pane));
-            })
-            // The grip only starts the drag: the pane is what the pointer stays
-            // over while the column changes width under it.
-            .on_mouse_move(
-                cx.listener(|this, event: &MouseMoveEvent, _, cx| this.drag_width(event, cx)),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.end_width_drag(cx)),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.end_width_drag(cx)),
-            )
-            .child(div().flex_1())
-            .child(
-                v_flex()
-                    .relative()
-                    // The width asked for, but at least half the room it has and
-                    // no more than the room itself: a panel opening beside the
-                    // chat squeezes the column instead of cutting it off, and the
-                    // pixels come back when the panel closes.
-                    .w(px(width))
-                    .min_w(gpui::relative(crate::settings::MIN_CHAT_WIDTH_SHARE))
-                    .max_w(gpui::relative(1.))
-                    .min_h(px(0.))
-                    .child(body)
-                    .child(self.render_composer(window, cx))
-                    .child(grip(true, cx))
-                    .child(grip(false, cx)),
-            )
-            .child(div().flex_1())
-            .into_any_element()
-    }
-
-    fn drag_width(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let (Some((start_x, start, left_edge)), Some(pane)) = (self.width_drag, self.pane_width)
-        else {
-            return;
-        };
-        if event.pressed_button != Some(MouseButton::Left) {
-            self.width_drag = None;
-            return;
-        }
-        if pane <= px(1.) {
-            return;
-        }
-        // Both edges move with the pointer, so the width changes by twice the
-        // distance the pointer travels.
-        let moved = f32::from(event.position.x - start_x) * 2.;
-        let width = crate::settings::chat_width_px(
-            if left_edge {
-                start - moved
-            } else {
-                start + moved
-            },
-            f32::from(pane),
-        )
-        .round();
-        if self.width_preview != Some(width) {
-            self.width_preview = Some(width);
-            cx.notify();
-        }
-    }
-
-    fn end_width_drag(&mut self, cx: &mut Context<Self>) {
-        self.width_drag = None;
-        let Some(width) = self.width_preview.take() else {
-            return;
-        };
-        if width != crate::settings::Settings::get(cx).chat_width {
-            crate::settings::set(cx, "chat_width", json!(width));
-        }
-        cx.notify();
-    }
-}
-
-impl Render for ChatView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some((item_ix, share)) = self.reveal_within.take() {
-            let list = self.list_state.clone();
-            window.on_next_frame(move |window, _| {
-                if let Some(bounds) = list.bounds_for_item(item_ix) {
-                    let offset = (bounds.size.height * share - px(80.)).max(px(0.));
-                    list.scroll_to(gpui::ListOffset {
-                        item_ix,
-                        offset_in_item: offset,
-                    });
-                    window.refresh();
-                }
-            });
-            window.request_animation_frame();
-        }
-        self.ensure_external_runs_watched(cx);
-        self.focus_pending_dialog(window, cx);
-        self.focus_new_prompt(window, cx);
-        self.sync_plugin_view_focus(window, cx);
-        let colors = cx.theme().colors.clone();
-        let body = if self.rows.is_empty() {
-            let content = match &self.connection {
-                Connection::Ready(_) if self.loading_history => v_flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(Spinner::new().size(IconSize::Large).color(Color::Muted))
-                    .child(LoadingLabel::new("Loading session history…")),
-                Connection::Ready(_) => v_flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        Icon::new(IconName::Sparkle)
-                            .size(IconSize::Large)
-                            .color(Color::Placeholder),
-                    )
-                    .child(Label::new("Ready").color(Color::Muted))
-                    .child(
-                        Label::new("Describe a task below. Enter sends it to pi.")
-                            .size(LabelSize::Small)
-                            .color(Color::Placeholder),
-                    ),
-                Connection::Failed(_) | Connection::Exited(_) => v_flex(),
-            };
-            div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(content)
-                .into_any_element()
-        } else {
-            div()
-                .flex_1()
-                .min_h(px(0.))
-                .relative()
-                .child(
-                    list(
-                        self.list_state.clone(),
-                        cx.processor(|this, index, window, cx| this.render_row(index, window, cx)),
-                    )
-                    .size_full(),
-                )
-                .child(Scrollbar::vertical(&self.list_state))
-                .into_any_element()
-        };
-
-        // Spinners and loading labels only move while pi is busy.
-        // A subagent keeps working after pi settles: its spinner needs the tick too.
-        let animating = self.running
-            || self.pending_prompt
-            || self.loading_history
-            || self.switching_model
-            || self.compacting
-            || self.navigating.is_some()
-            || self.forking.is_some()
-            || self.subagents_running()
-            || self.tree.as_ref().is_some_and(|view| view.lines.is_none());
-        self.animation.set_active(animating, cx);
-        // The picker scrolled to its highlight during this render's layout.
-        if let Some(picker) = &mut self.model_picker {
-            picker.scroll_to_highlight = false;
-        }
-
-        if let Some(view) = &mut self.tree
-            && view.scroll_to_selected
-        {
-            view.scroll.scroll_to_item(view.selected);
-            view.scroll_to_selected = false;
-        }
-        let tree_overlay = self.tree.as_ref().map(|view| self.render_tree(view, cx));
-        let log_overlay = self.render_log_viewer(cx);
-        let find_bar = self.render_find_bar(window, cx);
-        let stash_menu = self.render_stash_menu(cx);
-
-        let key_context = if self.dialog_takes_keys() {
-            format!("{KEY_CONTEXT} {}", dialog::DIALOG_CONTEXT)
-        } else {
-            KEY_CONTEXT.to_string()
-        };
-        v_flex()
-            .relative()
-            .key_context(key_context.as_str())
-            .track_focus(&self.focus_handle)
-            // A file from Finder or from the Files panel lands wherever the
-            // chat is, not only on the composer.
-            .on_drop(cx.listener(
-                |this, paths: &gpui::ExternalPaths, window, cx| {
-                    this.attach_files(paths.paths().to_vec(), window, cx)
-                },
-            ))
-            .on_drop(cx.listener(|this, file: &DraggedFile, window, cx| {
-                this.attach_files(vec![file.path.clone()], window, cx)
-            }))
-            .on_action(cx.listener(Self::dialog_up))
-            .on_action(cx.listener(Self::dialog_down))
-            .on_action(cx.listener(Self::dialog_confirm))
-            .on_action(cx.listener(Self::dialog_cancel))
-            .on_action(cx.listener(Self::release_plugin_view))
-            .on_key_down(cx.listener(|this, event, window, cx| {
-                // Only while the card has the keys, not while typing in the composer.
-                if this.focus_handle.is_focused(window) {
-                    this.dialog_key_down(event, cx);
-                }
-            }))
-            .on_action(cx.listener(Self::toggle_tree_action))
-            .on_action(cx.listener(Self::compact))
-            .on_action(cx.listener(Self::tree_up))
-            .on_action(cx.listener(Self::tree_down))
-            .on_action(cx.listener(Self::tree_first))
-            .on_action(cx.listener(Self::tree_last))
-            .on_action(cx.listener(Self::tree_previous_branch))
-            .on_action(cx.listener(Self::tree_next_branch))
-            .on_action(cx.listener(Self::tree_go))
-            .on_action(cx.listener(Self::tree_go_with_summary))
-            .on_action(cx.listener(Self::tree_fork))
-            .on_action(cx.listener(Self::tree_close))
-            .on_action(cx.listener(Self::log_close))
-            .on_action(cx.listener(Self::mention_up))
-            .on_action(cx.listener(Self::mention_down))
-            .on_action(cx.listener(Self::slash_up))
-            .on_action(cx.listener(Self::slash_down))
-            .on_action(cx.listener(Self::slash_complete))
-            .on_action(cx.listener(Self::slash_dismiss))
-            .on_action(cx.listener(Self::open_find))
-            .on_action(cx.listener(Self::stash_draft))
-            // Esc closes the stash and mention menus before it stops the run.
-            .capture_action(cx.listener(|this, _: &CancelRun, _, cx| {
-                if this.stash_open {
-                    this.stash_open = false;
-                    cx.notify();
-                    cx.stop_propagation();
-                    return;
-                }
-                if this.mention_open {
-                    this.mention_dismissed = Some(this.composer.read(cx).text());
-                    this.mention_open = false;
-                    this.composer
-                        .update(cx, |composer, _| composer.set_vertical_passthrough(false));
-                    cx.notify();
-                    cx.stop_propagation();
-                    return;
-                }
-                if this.permission_menu || this.experience_menu {
-                    this.close_chip_menus(cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .on_action(cx.listener(Self::history_up))
-            .on_action(cx.listener(Self::history_down))
-            .on_action(cx.listener(Self::submit))
-            .on_action(
-                cx.listener(|this, _: &SubmitSteer, window, cx| this.submit_with(true, window, cx)),
-            )
-            .on_action(cx.listener(Self::cancel_run))
-            .on_action(cx.listener(Self::toggle_model_picker))
-            .on_action(cx.listener(Self::cycle_permission))
-            .on_action(cx.listener(Self::copy_selection))
-            .size_full()
-            .bg(colors.editor_background)
-            .text_color(colors.text)
-            .text_size(px(crate::settings::Settings::get(cx).agent_text_size()))
-            .line_height(px(crate::settings::Settings::get(cx).agent_line_height()))
-            .children(self.render_connection_banner(cx))
-            .child(self.render_width_column(body, window, cx))
-            .children(tree_overlay)
-            .children(log_overlay)
-            .children(find_bar)
-            .children(stash_menu)
     }
 }
 

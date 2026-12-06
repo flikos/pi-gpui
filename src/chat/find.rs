@@ -38,23 +38,32 @@ impl ChatView {
         if query.is_empty() {
             return Vec::new();
         }
-        let last_len = self.rows.last().and_then(row_text).map_or(0, str::len);
+        let last_len = self
+            .transcript
+            .rows
+            .last()
+            .and_then(row_text)
+            .map_or(0, str::len);
         let mut cache = find.cache.borrow_mut();
         if let Some((cached, count, len, rows)) = cache.as_ref()
             && *cached == query
-            && *count == self.rows.len()
+            && *count == self.transcript.rows.len()
             && *len == last_len
         {
             return rows.clone();
         }
         let rows: Vec<usize> = self
+            .transcript
             .rows
             .iter()
             .enumerate()
-            .filter(|(_, row)| row_text(row).is_some_and(|text| !crate::selectable::find_offsets(text, &query).is_empty()))
+            .filter(|(_, row)| {
+                row_text(row)
+                    .is_some_and(|text| !crate::selectable::find_offsets(text, &query).is_empty())
+            })
             .map(|(index, _)| index)
             .collect();
-        *cache = Some((query, self.rows.len(), last_len, rows.clone()));
+        *cache = Some((query, self.transcript.rows.len(), last_len, rows.clone()));
         rows
     }
 
@@ -87,9 +96,15 @@ impl ChatView {
         cx.notify();
     }
 
-    pub(super) fn close_find(&mut self, _: &FindClose, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_find(
+        &mut self,
+        _: &FindClose,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.find = None;
-        self.selection.update(cx, |selection, cx| selection.set_find(None, cx));
+        self.selection
+            .update(cx, |selection, cx| selection.set_find(None, cx));
         window.focus(&self.composer.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
@@ -111,12 +126,14 @@ impl ChatView {
             return;
         };
         let query = find.input.read(cx).text();
-        let row = rows.get(find.current.min(rows.len().saturating_sub(1))).copied();
+        let row = rows
+            .get(find.current.min(rows.len().saturating_sub(1)))
+            .copied();
         let highlight = (!query.is_empty()).then(|| (query.clone(), row));
         self.selection
             .update(cx, |selection, cx| selection.set_find(highlight, cx));
         if let Some(row) = row {
-            let text = match &self.rows[row] {
+            let text = match &self.transcript.rows[row] {
                 Row::User { text, .. } => text.as_ref(),
                 Row::Assistant { text, .. } => text.as_str(),
                 _ => "",
@@ -134,7 +151,11 @@ impl ChatView {
         cx.notify();
     }
 
-    pub(super) fn render_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_find_bar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let count = self.find_rows(cx).len();
         let find = self.find.as_mut()?;
         if std::mem::take(&mut find.focus) {
@@ -165,15 +186,23 @@ impl ChatView {
                 .shadow_lg()
                 .occlude()
                 .on_action(cx.listener(|this, _: &Submit, _, cx| this.step_find(1, cx)))
-                .on_action(cx.listener(|this, _: &text_input::Newline, _, cx| this.step_find(-1, cx)))
-                .on_action(cx.listener(Self::close_find))
-                .child(Icon::new(IconName::Search).size(IconSize::XSmall).color(Color::Muted))
-                .child(div().flex_1().min_w(px(0.)).child(find.input.clone()))
-                .child(
-                    Label::new(label)
-                        .size(LabelSize::XSmall)
-                        .color(if has_query && count == 0 { Color::Error } else { Color::Muted }),
+                .on_action(
+                    cx.listener(|this, _: &text_input::Newline, _, cx| this.step_find(-1, cx)),
                 )
+                .on_action(cx.listener(Self::close_find))
+                .child(
+                    Icon::new(IconName::Search)
+                        .size(IconSize::XSmall)
+                        .color(Color::Muted),
+                )
+                .child(div().flex_1().min_w(px(0.)).child(find.input.clone()))
+                .child(Label::new(label).size(LabelSize::XSmall).color(
+                    if has_query && count == 0 {
+                        Color::Error
+                    } else {
+                        Color::Muted
+                    },
+                ))
                 .child(
                     IconButton::new("find-previous", IconName::ArrowUp)
                         .size(ButtonSize::Compact)

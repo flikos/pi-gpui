@@ -35,7 +35,11 @@ impl ChatView {
             .read(cx)
             .prompts()
             .iter()
-            .filter(|prompt| self.tool_rows.contains_key(prompt.call_id.as_ref()))
+            .filter(|prompt| {
+                self.transcript
+                    .tool_rows
+                    .contains_key(prompt.call_id.as_ref())
+            })
             .cloned()
             .collect();
         let mut changed = Vec::new();
@@ -43,7 +47,7 @@ impl ChatView {
             let open = prompts
                 .iter()
                 .any(|prompt| prompt.plugin_id == field.plugin_id && prompt.id == field.id);
-            if !open && let Some(row) = self.tool_rows.get(field.call_id.as_ref()) {
+            if !open && let Some(row) = self.transcript.tool_rows.get(field.call_id.as_ref()) {
                 changed.push(*row);
             }
             open
@@ -53,7 +57,11 @@ impl ChatView {
                 .prompt_fields
                 .iter()
                 .position(|field| field.plugin_id == prompt.plugin_id && field.id == prompt.id);
-            let row = self.tool_rows.get(prompt.call_id.as_ref()).copied();
+            let row = self
+                .transcript
+                .tool_rows
+                .get(prompt.call_id.as_ref())
+                .copied();
             if let Some(position) = existing {
                 // The plugin may re-ask with other settings (a new placeholder)
                 // or other questions; new questions start the form over.
@@ -87,7 +95,7 @@ impl ChatView {
             self.focus_prompt = true;
         }
         if !changed.is_empty() {
-            self.sync_list(self.rows.len(), changed);
+            self.sync_list(self.transcript.rows.len(), changed);
         }
     }
 
@@ -202,10 +210,9 @@ impl ChatView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let position = self
-            .prompt_fields
-            .iter()
-            .position(|field| self.tool_rows.get(field.call_id.as_ref()) == Some(&index))?;
+        let position = self.prompt_fields.iter().position(|field| {
+            self.transcript.tool_rows.get(field.call_id.as_ref()) == Some(&index)
+        })?;
         let field = &self.prompt_fields[position];
         let key = (field.plugin_id.clone(), field.id.clone());
         let prompt = self

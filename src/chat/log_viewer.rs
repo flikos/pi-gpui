@@ -29,7 +29,7 @@ pub(super) struct LogViewer {
 
 impl ChatView {
     pub(super) fn open_log(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Row::Tool { status, log, .. }) = self.rows.get(row) else {
+        let Some(Row::Tool { status, log, .. }) = self.transcript.rows.get(row) else {
             return;
         };
         let load_file = *status != ToolStatus::Running && log.file.is_some();
@@ -70,7 +70,7 @@ impl ChatView {
         let Some(viewer) = &mut self.log_viewer else {
             return;
         };
-        let Some(Row::Tool { log, .. }) = self.rows.get(viewer.row) else {
+        let Some(Row::Tool { log, .. }) = self.transcript.rows.get(viewer.row) else {
             return;
         };
         if viewer.loading
@@ -110,7 +110,7 @@ impl ChatView {
         let Some(viewer) = &mut self.log_viewer else {
             return;
         };
-        let Some(Row::Tool { log, .. }) = self.rows.get(viewer.row) else {
+        let Some(Row::Tool { log, .. }) = self.transcript.rows.get(viewer.row) else {
             return;
         };
         let Some(file) = log.file.clone() else {
@@ -164,7 +164,7 @@ impl ChatView {
             status,
             log,
             ..
-        }) = self.rows.get(viewer.row)
+        }) = self.transcript.rows.get(viewer.row)
         else {
             return None;
         };

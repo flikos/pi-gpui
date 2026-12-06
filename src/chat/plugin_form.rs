@@ -141,12 +141,13 @@ impl ChatView {
         let row = self
             .field_index(id)
             .and_then(|index| {
-                self.tool_rows
+                self.transcript
+                    .tool_rows
                     .get(self.prompt_fields[index].call_id.as_ref())
             })
             .copied();
         if let Some(row) = row {
-            self.sync_list(self.rows.len(), vec![row]);
+            self.sync_list(self.transcript.rows.len(), vec![row]);
         }
     }
 

@@ -1,0 +1,1194 @@
+//! The settings page and the pi setup it shows.
+
+use super::*;
+
+impl HubView {
+    pub(super) fn render_installation_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors.clone();
+        let footer = v_flex()
+            .flex_none()
+            .gap(px(6.))
+            .px(px(12.))
+            .py(px(8.))
+            .border_t_1()
+            .border_color(colors.border_variant);
+        match &self.installation {
+            InstallationState::Checking => footer.child(
+                h_flex()
+                    .gap(px(6.))
+                    .child(Spinner::new().size(IconSize::XSmall))
+                    .child(LoadingLabel::new("Checking pi…").size(LabelSize::Small)),
+            ),
+            InstallationState::Ready(installation) => {
+                let untested = installation.is_untested();
+                let buttons = self.render_update_buttons(cx);
+                footer.child(
+                    h_flex()
+                        .gap(px(6.))
+                        .child(self.render_pi_version(installation, untested))
+                        .child(div().flex_1())
+                        .children(buttons),
+                )
+            }
+            InstallationState::Failed(error) => {
+                let (color, label) = match error {
+                    pi::CheckError::NotFound => (Color::Error, "pi not installed".to_string()),
+                    pi::CheckError::VersionUnreadable { .. } => {
+                        (Color::Error, "pi did not start".to_string())
+                    }
+                    pi::CheckError::Unsupported { installation }
+                        if installation.version < pi::MIN_PI =>
+                    {
+                        (
+                            Color::Warning,
+                            format!("pi {} · update needed", installation.version),
+                        )
+                    }
+                    pi::CheckError::Unsupported { installation } => (
+                        Color::Accent,
+                        format!("pi {} · not supported yet", installation.version),
+                    ),
+                };
+                footer.child(
+                    h_flex()
+                        .gap(px(6.))
+                        .child(Indicator::dot(color))
+                        .child(Label::new(label).size(LabelSize::Small).color(Color::Muted)),
+                )
+            }
+        }
+    }
+
+    /// Shown instead of the main area while pi cannot be used: what is wrong
+    /// and the exact next step, with commands ready to copy.
+    pub(super) fn render_pi_setup(
+        &self,
+        error: &pi::CheckError,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors.clone();
+        let (icon, icon_color, title, text): (IconName, Color, String, String) = match error {
+            pi::CheckError::NotFound => (
+                IconName::Terminal,
+                Color::Muted,
+                "Install pi to get started".to_string(),
+                "Pi GPUI is a window for the pi coding agent. Install pi once; your models, extensions and sessions are shared with the terminal.".to_string(),
+            ),
+            pi::CheckError::Unsupported { installation } if installation.version < pi::MIN_PI => (
+                IconName::Warning,
+                Color::Warning,
+                "Update pi".to_string(),
+                format!(
+                    "pi {} is installed. This app needs pi {} or newer.",
+                    installation.version,
+                    pi::MIN_PI
+                ),
+            ),
+            pi::CheckError::Unsupported { installation } => (
+                IconName::Refresh,
+                Color::Accent,
+                format!("pi {}.{} is newer than this app", installation.version.major, installation.version.minor),
+                format!(
+                    "This version of Pi GPUI supports pi {}.x. A newer app version may support pi {}.",
+                    pi::MIN_PI.major,
+                    installation.version.major
+                ),
+            ),
+            pi::CheckError::VersionUnreadable { .. } => (
+                IconName::Warning,
+                Color::Error,
+                "Could not start pi".to_string(),
+                "pi was found, but `pi --version` did not answer.".to_string(),
+            ),
+        };
+
+        let command = |id: &'static str, label: &'static str, command: String| {
+            let copy = command.clone();
+            v_flex()
+                .gap(px(6.))
+                .child(
+                    Label::new(label)
+                        .size(LabelSize::XSmall)
+                        .color(Color::Placeholder),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .pl(px(12.))
+                        .pr(px(6.))
+                        .py(px(6.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(colors.border_variant)
+                        .bg(colors.code_block_background)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .font_family(
+                                    crate::settings::Settings::get(cx)
+                                        .buffer_font_family
+                                        .clone(),
+                                )
+                                .text_size(crate::settings::Settings::get(cx).scaled(12.5))
+                                .text_color(colors.text)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(command),
+                        )
+                        .child(Button::new(id, "Copy").style(ButtonStyle::Filled).on_click(
+                            move |_, _, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()))
+                            },
+                        )),
+                )
+                .into_any_element()
+        };
+        let hint = |text: String| {
+            Label::new(text)
+                .size(LabelSize::Small)
+                .color(Color::Placeholder)
+                .into_any_element()
+        };
+        let check_again = Button::new("setup-check-again", "Check again")
+            .icon(IconName::Refresh)
+            .style(ButtonStyle::Tinted(TintColor::Accent))
+            .on_click(cx.listener(|this, _, _, cx| this.check_installation(cx)));
+        let auto_check = h_flex()
+            .gap(px(6.))
+            .child(
+                Icon::new(IconName::Refresh)
+                    .size(IconSize::XSmall)
+                    .color(Color::Placeholder),
+            )
+            .child(hint(
+                "Also checks again when you return to the app".to_string(),
+            ));
+
+        let mut body: Vec<AnyElement> = Vec::new();
+        let mut actions = h_flex().gap(px(12.)).mt(px(8.));
+        let details: Option<String>;
+        match error {
+            pi::CheckError::NotFound => {
+                body.push(command(
+                    "copy-installer",
+                    "Installer",
+                    "curl -fsSL https://pi.dev/install.sh | sh".to_string(),
+                ));
+                body.push(command(
+                    "copy-npm",
+                    "Or with npm (Node.js 22.19+)",
+                    "npm install -g --ignore-scripts @earendil-works/pi-coding-agent".to_string(),
+                ));
+                actions = actions.child(check_again).child(
+                    Button::new("setup-docs", "pi documentation")
+                        .on_click(|_, _, cx| cx.open_url("https://pi.dev")),
+                );
+                details = Some(
+                    "Installed somewhere unusual? Set PI_EXECUTABLE to its path and reopen the app."
+                        .to_string(),
+                );
+            }
+            pi::CheckError::Unsupported { installation } if installation.version < pi::MIN_PI => {
+                body.push(command(
+                    "copy-update",
+                    "Run in a terminal",
+                    "pi update".to_string(),
+                ));
+                body.push(hint(
+                    "Installed with npm? Run the npm install command again instead.".to_string(),
+                ));
+                actions = actions.child(check_again);
+                details = Some(format!("Found {}", installation.executable.display()));
+            }
+            pi::CheckError::Unsupported { installation } => {
+                actions = actions
+                    .child(
+                        Button::new("setup-app-update", "Check for Updates")
+                            .icon(IconName::Refresh)
+                            .style(ButtonStyle::Tinted(TintColor::Accent))
+                            .on_click(|_, _, cx| {
+                                AutoUpdater::global(cx)
+                                    .update(cx, |updater, cx| updater.check(true, cx))
+                            }),
+                    )
+                    .child(
+                        Button::new("setup-check-pi", "Check pi again")
+                            .on_click(cx.listener(|this, _, _, cx| this.check_installation(cx))),
+                    );
+                details = Some(format!(
+                    "Found pi {} at {}",
+                    installation.version,
+                    installation.executable.display()
+                ));
+            }
+            pi::CheckError::VersionUnreadable {
+                executable,
+                details: error,
+            } => {
+                body.push(command("copy-error", "Error", error.clone()));
+                body.push(hint(
+                    "pi needs Node.js 22.19 or newer on the same PATH.".to_string(),
+                ));
+                actions = actions.child(check_again);
+                details = Some(format!("Found {}", executable.display()));
+            }
+        }
+        let shows_auto_check = !matches!(
+            error,
+            pi::CheckError::Unsupported { installation } if installation.version >= pi::MIN_PI
+        );
+
+        div()
+            .flex_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                v_flex()
+                    .w(px(520.))
+                    .gap(px(14.))
+                    .child(
+                        div()
+                            .size(px(44.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(colors.border_variant)
+                            .bg(colors.elevated_surface_background)
+                            .child(Icon::new(icon).size(IconSize::Medium).color(icon_color)),
+                    )
+                    .child(
+                        v_flex()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(crate::settings::Settings::get(cx).scaled(20.))
+                                    .line_height(crate::settings::Settings::get(cx).scaled(28.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(title),
+                            )
+                            .child(Label::new(text).color(Color::Muted)),
+                    )
+                    .children(body)
+                    .child(actions)
+                    .when(shows_auto_check, |this| this.child(auto_check))
+                    .when_some(details, |this, details| {
+                        this.child(
+                            div()
+                                .pt(px(12.))
+                                .border_t_1()
+                                .border_color(colors.border_variant)
+                                .child(hint(details)),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn open_settings(
+        &mut self,
+        _: &OpenSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let settings = Settings::get(cx).clone();
+        let text_field =
+            |value: SharedString, placeholder: &'static str, cx: &mut Context<Self>| {
+                cx.new(|cx| {
+                    let mut input = TextInput::single_line(placeholder, cx);
+                    input.set_text(value, cx);
+                    input
+                })
+            };
+        self.search_open = false;
+        if self.settings_page.is_none() {
+            self.settings_page = Some(SettingsPage {
+                ui_font: text_field(settings.ui_font_family.clone(), ".SystemUIFont", cx),
+                code_font: text_field(settings.buffer_font_family.clone(), "JetBrains Mono NL", cx),
+                chat_width: text_field(
+                    settings::chat_width_label(settings::chat_width_share(
+                        settings.chat_width,
+                        self.chat_room(),
+                    ))
+                    .into(),
+                    "75%",
+                    cx,
+                ),
+                plugin_fields: Default::default(),
+            });
+            self.ensure_plugin_fields(cx);
+        }
+        self.ensure_providers(cx);
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// A text field for every text or number plugin setting on the page.
+    pub(super) fn ensure_plugin_fields(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = &self.settings_page else {
+            return;
+        };
+        let settings = Settings::get(cx).clone();
+        let missing: Vec<PluginSetting> = self
+            .plugins
+            .read(cx)
+            .settings_sections()
+            .into_iter()
+            .flat_map(|(_, settings)| settings)
+            .filter(|setting| {
+                matches!(
+                    setting.kind,
+                    SettingKind::Text { .. } | SettingKind::Number { .. }
+                ) && !page.plugin_fields.contains_key(&setting.full_key())
+            })
+            .collect();
+        let mut fields = Vec::new();
+        for setting in missing {
+            let value = setting.text(&setting.value(&settings));
+            let input = cx.new(|cx| {
+                let placeholder = match &setting.kind {
+                    SettingKind::Text { placeholder, .. } => placeholder.clone(),
+                    _ => SharedString::default(),
+                };
+                let mut input = TextInput::single_line(placeholder, cx);
+                input.set_text(value, cx);
+                if matches!(setting.kind, SettingKind::Text { secret: true, .. }) {
+                    input.set_masked(true, cx);
+                }
+                input
+            });
+            fields.push((setting.full_key(), input));
+        }
+        if let Some(page) = &mut self.settings_page {
+            page.plugin_fields.extend(fields);
+        }
+    }
+
+    /// Saves a plugin text or number field when it is confirmed or loses
+    /// focus; a value that does not fit goes back to the saved one.
+    pub(super) fn commit_plugin_field(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(input) = self
+            .settings_page
+            .as_ref()
+            .and_then(|page| page.plugin_fields.get(key))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(setting) = self.plugins.read(cx).setting(key).cloned() else {
+            return;
+        };
+        let current = setting.value(Settings::get(cx));
+        let text = input.read(cx).text().to_string();
+        match setting.parse_text(&text) {
+            Some(value) if value != current => settings::set(cx, key, value),
+            Some(_) => {}
+            None => {
+                let saved = setting.text(&current);
+                input.update(cx, |input, cx| input.set_text(saved, cx));
+                self.notice = Some((
+                    format!("\"{text}\" does not fit {}.", setting.title),
+                    Color::Warning,
+                ));
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
+        if self.settings_page.take().is_some() {
+            self.focus_active_chat = true;
+            cx.notify();
+        }
+    }
+
+    /// Saves a font field when it is confirmed or loses focus.
+    pub(super) fn commit_font_field(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        let Some(page) = &self.settings_page else {
+            return;
+        };
+        let input = if key == "ui_font_family" {
+            &page.ui_font
+        } else {
+            &page.code_font
+        };
+        let text = input.read(cx).text().trim().to_string();
+        let current = match key {
+            "ui_font_family" => Settings::get(cx).ui_font_family.to_string(),
+            _ => Settings::get(cx).buffer_font_family.to_string(),
+        };
+        if !text.is_empty() && text != current {
+            settings::set(cx, key, json!(text));
+        }
+    }
+
+    /// How much room the chat has for its column: the width of the pane the
+    /// chat (or this page) sits in, measured when it was last drawn.
+    pub(super) fn chat_room(&self) -> f32 {
+        self.chat_pane
+            .map(f32::from)
+            .unwrap_or(settings::DEFAULT_CHAT_ROOM)
+    }
+
+    /// The width typed into the Settings page field: percent, or a share.
+    pub(super) fn commit_chat_width(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = &self.settings_page else {
+            return;
+        };
+        let room = self.chat_room();
+        let typed = settings::parse_chat_share(&page.chat_width.read(cx).text());
+        let current = settings::chat_width_share(Settings::get(cx).chat_width, room);
+        let label = settings::chat_width_label(typed.unwrap_or(current));
+        if let Some(share) = typed {
+            let width = (share * room).round();
+            if (width - Settings::get(cx).chat_width).abs() > 0.5 {
+                settings::set(cx, "chat_width", json!(width));
+            }
+        }
+        // Show what it settled on, also when the text was not a share. The
+        // setting itself may only reach the app on its next poll, so label the
+        // share that was typed, not the one still in memory.
+        page.chat_width
+            .update(cx, |input, cx| input.set_text(label, cx));
+    }
+
+    /// Zed-style settings: each row explains a setting and changes it in
+    /// place; the JSON file stays the source of truth and is one click away.
+    pub(super) fn render_settings_page(
+        &self,
+        page: &SettingsPage,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors.clone();
+        let current = Settings::get(cx).clone();
+        let room = self.chat_room();
+        // The field follows the width, except while someone types into it.
+        let focused = {
+            let input = page.chat_width.read(cx);
+            input.focus_handle(cx).is_focused(window)
+        };
+        if !focused {
+            let label =
+                settings::chat_width_label(settings::chat_width_share(current.chat_width, room));
+            if page.chat_width.read(cx).text().as_ref() != label {
+                page.chat_width
+                    .update(cx, |input, cx| input.set_text(label, cx));
+            }
+        }
+        let file = cx.global::<settings::SettingsFile>();
+        let path = file.path.clone();
+        let error = file.error.clone();
+
+        let row = |title: SharedString, description: SharedString, control: AnyElement| {
+            h_flex()
+                // A control that no longer fits beside the text drops below it
+                // instead of running past the edge (a large ui_scale, a narrow page).
+                .flex_wrap()
+                .gap(px(24.))
+                .py(px(12.))
+                .border_b_1()
+                .border_color(colors.border_variant)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .flex_basis(px(200.))
+                        // A wide control (many themes) must not squeeze the
+                        // text into a column of single letters.
+                        .min_w(px(160.))
+                        .gap(px(2.))
+                        .child(Label::new(title))
+                        .child(
+                            Label::new(description)
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        ),
+                )
+                // Not shrinkable: its real width decides whether it wraps below.
+                .child(div().flex_none().child(control))
+                .into_any_element()
+        };
+        let group = |title: SharedString| {
+            div().pt(px(24.)).pb(px(4.)).child(
+                Label::new(title)
+                    .size(LabelSize::Small)
+                    .color(Color::Placeholder)
+                    .weight(FontWeight::MEDIUM),
+            )
+        };
+
+        // A segmented control, as in Zed's settings.
+        let segmented = |key: &'static str,
+                         options: Vec<(Value, &'static str, bool)>,
+                         cx: &mut Context<Self>| {
+            h_flex()
+                .p(px(2.))
+                .gap(px(2.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(colors.border_variant)
+                .bg(colors.element_background)
+                .children(options.into_iter().map(|(value, label, selected)| {
+                    div()
+                        .id(ElementId::Name(format!("{key}-{label}").into()))
+                        .h(px(24.))
+                        .px(px(10.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(5.))
+                        .border_1()
+                        .cursor_pointer()
+                        .when(selected, |this| {
+                            this.bg(colors.elevated_surface_background)
+                                .border_color(colors.border)
+                        })
+                        .when(!selected, |this| {
+                            this.border_color(gpui::transparent_black())
+                                .hover(|style| style.bg(colors.ghost_element_hover))
+                        })
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            settings::set(cx, key, value.clone());
+                        }))
+                        .child(Label::new(label).size(LabelSize::Small).color(if selected {
+                            Color::Default
+                        } else {
+                            Color::Muted
+                        }))
+                }))
+                .into_any_element()
+        };
+        let theme_control = segmented(
+            "theme",
+            [
+                (settings::THEME_SYSTEM, "System"),
+                (settings::THEME_LIGHT, "Ayu Light"),
+                (settings::THEME_DARK, "Ayu Dark"),
+            ]
+            .into_iter()
+            .map(|(value, label)| (json!(value), label, current.theme == value))
+            .collect(),
+            cx,
+        );
+        // A width typed into the file that is none of these selects nothing.
+        let verbosity_control = segmented(
+            "verbosity",
+            [
+                ("everything", "Everything"),
+                ("balanced", "Balanced"),
+                ("essentials", "Conversation"),
+            ]
+            .into_iter()
+            .map(|(value, label)| (json!(value), label, current.verbosity == value))
+            .collect(),
+            cx,
+        );
+        let notifications_control = segmented(
+            "notifications",
+            [
+                ("always", "Always"),
+                ("background", "In background"),
+                ("off", "Off"),
+            ]
+            .into_iter()
+            .map(|(value, label)| (json!(value), label, current.notifications == value))
+            .collect(),
+            cx,
+        );
+        let permission_control = segmented(
+            "permission_mode",
+            [
+                ("ask", "Ask"),
+                ("edits", "Edits"),
+                ("auto", "Auto"),
+                ("plan", "Plan"),
+                ("full", "Full"),
+            ]
+            .into_iter()
+            .map(|(value, label)| (json!(value), label, current.permission_mode == value))
+            .collect(),
+            cx,
+        );
+        // The slider has three stops, a third, a half and all of it; any other
+        // width comes from the field here or from dragging the chat's edges.
+        let width_control = {
+            let track: Rc<Cell<Bounds<Pixels>>> = Rc::new(Cell::new(Bounds::default()));
+            let (knob_size, track_width) = (
+                Settings::get(cx).scaled(KNOB),
+                Settings::get(cx).scaled(CHAT_WIDTH_TRACK),
+            );
+            let (knob_size, track_width) = (f32::from(knob_size), f32::from(track_width));
+            let share = settings::chat_width_share(current.chat_width, room);
+            let knob = ((share - settings::MIN_CHAT_WIDTH_SHARE)
+                / (1. - settings::MIN_CHAT_WIDTH_SHARE))
+                .clamp(0., 1.);
+            let travel = (track_width - knob_size).max(1.);
+            let measure = track.clone();
+            let slider = div()
+                .id("chat-width-slider")
+                .relative()
+                .h(px(knob_size + 8.))
+                .w(px(track_width))
+                .cursor(CursorStyle::PointingHand)
+                .on_mouse_down(MouseButton::Left, {
+                    let track = track.clone();
+                    cx.listener(move |_, event: &MouseDownEvent, _, cx| {
+                        set_preset_width(event.position.x, track.get(), room, cx)
+                    })
+                })
+                .on_mouse_move({
+                    let track = track.clone();
+                    cx.listener(move |_, event: &MouseMoveEvent, _, cx| {
+                        if event.pressed_button == Some(MouseButton::Left) {
+                            set_preset_width(event.position.x, track.get(), room, cx)
+                        }
+                    })
+                })
+                .child(
+                    div()
+                        .absolute()
+                        .top(px((knob_size + 8. - 4.) / 2.))
+                        .left(px(knob_size / 2.))
+                        .right(px(knob_size / 2.))
+                        .h(px(4.))
+                        .rounded_full()
+                        .bg(colors.element_background),
+                )
+                .children([0., 0.25, 1.].map(|step| {
+                    div()
+                        .absolute()
+                        .top(px((knob_size + 8. - 4.) / 2.))
+                        .left(px(KNOB / 2. + step * travel - 2.))
+                        .size(px(4.))
+                        .rounded_full()
+                        .bg(colors.border)
+                }))
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(4.))
+                        .left(px(knob * travel))
+                        .size(px(knob_size))
+                        .rounded_full()
+                        .bg(colors.elevated_surface_background)
+                        .border_1()
+                        .border_color(colors.border),
+                );
+            let field = div()
+                .w(Settings::get(cx).scaled(64.))
+                .overflow_hidden()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(colors.border)
+                .bg(colors.editor_background)
+                .key_context(SETTINGS_FIELD_CONTEXT)
+                .on_action(
+                    cx.listener(|this, _: &crate::chat::Submit, _, cx| this.commit_chat_width(cx)),
+                )
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| this.commit_chat_width(cx)))
+                .child(page.chat_width.clone());
+            h_flex()
+                .gap(px(10.))
+                .items_center()
+                // The slider measures itself once painted: the press maps a
+                // pointer position to a share of the track.
+                .on_children_prepainted(move |bounds, _, _| {
+                    if let Some(bounds) = bounds.first() {
+                        measure.set(*bounds)
+                    }
+                })
+                .child(slider)
+                .child(field)
+                .into_any_element()
+        };
+
+        let user_themes = cx.global::<settings::UserThemes>();
+        let themes_directory = user_themes.directory.clone();
+        let theme_names: Vec<SharedString> = user_themes
+            .themes
+            .iter()
+            .map(|theme| theme.name.clone())
+            .collect();
+        let theme_problems: Vec<String> = user_themes
+            .theme_error
+            .iter()
+            .cloned()
+            .chain(
+                user_themes
+                    .errors
+                    .iter()
+                    .map(|error| format!("Theme not loaded: {error}")),
+            )
+            .collect();
+        let custom_chips =
+            (!theme_names.is_empty()).then(|| {
+                h_flex()
+                    .flex_wrap()
+                    .min_w(px(0.))
+                    // Room for a few theme names; the row width decides the rest,
+                    // so the buttons beside it always fit.
+                    .max_w(Settings::get(cx).scaled(320.))
+                    .p(px(2.))
+                    .gap(px(2.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(colors.border_variant)
+                    .bg(colors.element_background)
+                    .children(theme_names.into_iter().map(|name| {
+                        let selected = current.theme.eq_ignore_ascii_case(&name);
+                        div()
+                            .id(ElementId::Name(format!("user-theme-{name}").into()))
+                            .h(px(24.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(5.))
+                            .border_1()
+                            .cursor_pointer()
+                            .when(selected, |this| {
+                                this.bg(colors.elevated_surface_background)
+                                    .border_color(colors.border)
+                            })
+                            .when(!selected, |this| {
+                                this.border_color(gpui::transparent_black())
+                                    .hover(|style| style.bg(colors.ghost_element_hover))
+                            })
+                            .on_click({
+                                let name = name.clone();
+                                cx.listener(move |_, _, _, cx| {
+                                    settings::set(cx, "theme", json!(name.to_string()));
+                                })
+                            })
+                            .child(div().min_w(px(0.)).child(
+                                Label::new(name).size(LabelSize::Small).truncate().color(
+                                    if selected {
+                                        Color::Default
+                                    } else {
+                                        Color::Muted
+                                    },
+                                ),
+                            ))
+                    }))
+            });
+        let custom_control = h_flex()
+            .flex_wrap()
+            .justify_end()
+            .min_w(px(0.))
+            .max_w(gpui::relative(1.))
+            .gap(px(6.))
+            .children(custom_chips)
+            .child(
+                Button::new("new-theme", "New theme")
+                    .icon(IconName::Plus)
+                    .on_click(
+                        cx.listener(|this, _, _, cx| match settings::create_theme_file() {
+                            Ok((path, name)) => {
+                                settings::set(cx, "theme", json!(name));
+                                open_in_editor(&path);
+                            }
+                            Err(error) => {
+                                this.notice = Some((
+                                    format!("Could not create a theme: {error}"),
+                                    Color::Warning,
+                                ));
+                                cx.notify();
+                            }
+                        }),
+                    ),
+            )
+            .child(
+                IconButton::new("open-themes-folder", IconName::FolderOpen)
+                    .tooltip(Tooltip::text("Open the themes folder"))
+                    .on_click(move |_, _, _| {
+                        std::fs::create_dir_all(&themes_directory).ok();
+                        platform::reveal_in_file_manager(&themes_directory);
+                    }),
+            )
+            .into_any_element();
+        let themes_label = store::display_path(&settings::themes_directory());
+        let theme_banner = (!theme_problems.is_empty()).then(|| {
+            v_flex()
+                .mt(px(8.))
+                .gap(px(4.))
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(px(6.))
+                .bg(colors.warning_background)
+                .children(theme_problems.into_iter().map(|problem| {
+                    h_flex()
+                        .gap(px(8.))
+                        .child(
+                            Icon::new(IconName::Warning)
+                                .size(IconSize::XSmall)
+                                .color(Color::Warning),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(Label::new(problem).size(LabelSize::Small)),
+                        )
+                }))
+        });
+
+        let stepper = |key: &'static str, value: f32, cx: &mut Context<Self>| {
+            let step = |delta: f32| {
+                move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                    let next = (value + delta).clamp(8., 32.);
+                    settings::set(cx, key, json!(next as u64));
+                }
+            };
+            let width = Settings::get(cx).scaled(44.);
+            h_flex()
+                .gap(px(4.))
+                .child(
+                    IconButton::new(
+                        ElementId::Name(format!("{key}-down").into()),
+                        IconName::Dash,
+                    )
+                    .tooltip(Tooltip::text("Smaller"))
+                    .on_click(step(-1.)),
+                )
+                .child(
+                    div()
+                        .w(width)
+                        .flex()
+                        .justify_center()
+                        .child(Label::new(format!("{} px", value as u64))),
+                )
+                .child(
+                    IconButton::new(ElementId::Name(format!("{key}-up").into()), IconName::Plus)
+                        .tooltip(Tooltip::text("Larger"))
+                        .on_click(step(1.)),
+                )
+                .into_any_element()
+        };
+
+        // Whole-interface zoom: every text size is multiplied by this.
+        let scale_stepper = {
+            let value = current.ui_scale;
+            let step = move |delta: f32| {
+                move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                    let next = (((value + delta).clamp(0.8, 1.5)) * 10.).round() / 10.;
+                    settings::set(cx, "ui_scale", json!(next));
+                }
+            };
+            h_flex()
+                .gap(px(4.))
+                .child(
+                    IconButton::new(ElementId::Name("ui_scale-down".into()), IconName::Dash)
+                        .tooltip(Tooltip::text("Smaller"))
+                        .on_click(step(-0.1)),
+                )
+                .child(
+                    div()
+                        .w(Settings::get(cx).scaled(44.))
+                        .flex()
+                        .justify_center()
+                        .child(Label::new(format!("{}%", (value * 100.).round() as u64))),
+                )
+                .child(
+                    IconButton::new(ElementId::Name("ui_scale-up".into()), IconName::Plus)
+                        .tooltip(Tooltip::text("Larger"))
+                        .on_click(step(0.1)),
+                )
+                .into_any_element()
+        };
+
+        let field = |key: &'static str, input: &Entity<TextInput>, cx: &mut Context<Self>| {
+            div()
+                .w(px(220.))
+                .overflow_hidden()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(colors.border)
+                .bg(colors.editor_background)
+                .key_context(SETTINGS_FIELD_CONTEXT)
+                .on_action(cx.listener(move |this, _: &crate::chat::Submit, _, cx| {
+                    this.commit_font_field(key, cx)
+                }))
+                .on_mouse_down_out(
+                    cx.listener(move |this, _, _, cx| this.commit_font_field(key, cx)),
+                )
+                .child(input.clone())
+                .into_any_element()
+        };
+
+        // Each plugin with settings gets its own group after the app's own.
+        let mut plugin_rows: Vec<AnyElement> = Vec::new();
+        for (name, settings) in self.plugins.read(cx).settings_sections() {
+            plugin_rows.push(group(name).into_any_element());
+            for setting in settings {
+                let control = self.render_plugin_setting(page, &setting, &current, cx);
+                plugin_rows.push(row(
+                    setting.title.clone(),
+                    setting.description.clone().unwrap_or_default(),
+                    control,
+                ));
+            }
+        }
+
+        let path_label = store::display_path(&path);
+        let header = h_flex()
+            .gap(px(12.))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(crate::settings::Settings::get(cx).scaled(20.))
+                            .line_height(crate::settings::Settings::get(cx).scaled(28.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Settings"),
+                    )
+                    .child(
+                        Label::new(format!(
+                            "Saved in {path_label}. The file is the source of truth: edit it by hand or let an agent change it, and the app applies it on save."
+                        ))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                    ),
+            )
+            .child(
+                Button::new("open-settings-file", "Open settings.json")
+                    .icon(IconName::File)
+                    .style(ButtonStyle::Filled)
+                    .on_click({
+                        let path = path.clone();
+                        move |_, _, _| open_in_editor(&path)
+                    }),
+            )
+            .child(
+                IconButton::new("close-settings", IconName::Close)
+                    .tooltip(Tooltip::text("Close settings"))
+                    .on_click(cx.listener(|this, _, _, cx| this.close_settings(cx))),
+            );
+
+        let error_banner = error.map(|error| {
+            h_flex()
+                .mt(px(16.))
+                .gap(px(8.))
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(px(6.))
+                .bg(colors.error_background)
+                .child(Icon::new(IconName::Warning).size(IconSize::XSmall).color(Color::Error))
+                .child(
+                    div().flex_1().min_w(px(0.)).child(
+                        Label::new(format!(
+                            "settings.json could not be read, the previous settings stay in effect: {error}"
+                        ))
+                        .size(LabelSize::Small),
+                    ),
+                )
+        });
+
+        div()
+            .id("settings-page")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(720.))
+                    .mx_auto()
+                    .px(px(32.))
+                    .py(px(28.))
+                    .child(header)
+                    .children(error_banner)
+                    .child(group("Model providers".into()))
+                    .children(self.render_providers(cx))
+                    .child(group("Appearance".into()))
+                    .child(row(
+                        "Theme".into(),
+                        "System follows the system light or dark mode and switches between the two Ayu themes.".into(),
+                        theme_control,
+                    ))
+                    .child(row(
+                        "More themes".into(),
+                        format!(
+                            "Themes that ship with the app, plus JSON files in {themes_label}. Six colors are enough; Zed themes work too. Edits apply on save."
+                        )
+                        .into(),
+                        custom_control,
+                    ))
+                    .children(theme_banner)
+                    .child(row(
+                        "Detail level".into(),
+                        "How much of pi's work the transcript shows: every tool call open, one quiet line per step, or only the conversation (failed steps stay).".into(),
+                        verbosity_control,
+                    ))
+                    .child(row(
+                        "Permissions, experience and autopilot are per chat".into(),
+                        "The modes below are the default for chats you open from now on. An open chat keeps its own, changed with the chips in its composer."
+                            .into(),
+                        permission_control,
+                    ))
+                    .child(row(
+                        "Chat width".into(),
+                        "How wide the column of the messages and the message field is: a panel opening beside the chat leaves the width in pixels alone and changes the share of the room it takes, and the column is never less than half that room. Drag the edges of the chat, type a share here, or move the slider, which jumps to a half, three quarters or all of it."
+                            .into(),
+                        width_control,
+                    ))
+                    .child(group("Notifications".into()))
+                    .child(row(
+                        "Desktop notifications".into(),
+                        "A notification when a run finishes or pi asks a question: always, only while the window is in the background, or never. macOS asks for permission the first time."
+                            .into(),
+                        notifications_control,
+                    ))
+                    .child(group("Fonts".into()))
+                    .child(row(
+                        "Interface font".into(),
+                        "Font family of the whole interface. \".SystemUIFont\" is the system font.".into(),
+                        field("ui_font_family", &page.ui_font, cx),
+                    ))
+                    .child(row(
+                        "Interface scale".into(),
+                        "All text of the interface at once, like zooming a page. Also ui_scale in settings.json."
+                            .into(),
+                        scale_stepper,
+                    ))
+                    .child(row(
+                        "Message size".into(),
+                        "Text size of your messages and the agent's answers.".into(),
+                        stepper("agent_font_size", current.agent_font_size, cx),
+                    ))
+                    .child(row(
+                        "Code font".into(),
+                        "Font family of code blocks, tool output and inline code.".into(),
+                        field("buffer_font_family", &page.code_font, cx),
+                    ))
+                    .child(row(
+                        "Code size".into(),
+                        "Text size of code blocks and tool output.".into(),
+                        stepper("buffer_font_size", current.buffer_font_size, cx),
+                    ))
+                    .children(plugin_rows),
+            )
+            .into_any_element()
+    }
+
+    /// The control of one plugin setting: a switch, choices, or a field.
+    pub(super) fn render_plugin_setting(
+        &self,
+        page: &SettingsPage,
+        setting: &PluginSetting,
+        current: &Settings,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors.clone();
+        let key = setting.full_key();
+        let value = setting.value(current);
+        match &setting.kind {
+            SettingKind::Boolean => {
+                let on = value.as_bool().unwrap_or(false);
+                div()
+                    .id(ElementId::Name(format!("plugin-setting:{key}").into()))
+                    .w(px(34.))
+                    .h(px(20.))
+                    .p(px(2.))
+                    .flex()
+                    .items_center()
+                    .when(on, |this| this.justify_end())
+                    .rounded_full()
+                    .border_1()
+                    .cursor_pointer()
+                    .map(|this| {
+                        if on {
+                            this.bg(colors.text_accent).border_color(colors.text_accent)
+                        } else {
+                            this.bg(colors.element_background)
+                                .border_color(colors.border)
+                        }
+                    })
+                    .child(div().size(px(14.)).rounded_full().bg(if on {
+                        colors.editor_background
+                    } else {
+                        colors.icon_muted
+                    }))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        settings::set(cx, &key, json!(!on));
+                    }))
+                    .into_any_element()
+            }
+            SettingKind::Select(options) => h_flex()
+                .flex_wrap()
+                .min_w(px(0.))
+                .p(px(2.))
+                .gap(px(2.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(colors.border_variant)
+                .bg(colors.element_background)
+                .children(options.iter().enumerate().map(|(index, (option, label))| {
+                    let selected = *option == value;
+                    let key = key.clone();
+                    let option = option.clone();
+                    div()
+                        .id(ElementId::Name(
+                            format!("plugin-setting:{key}:{index}").into(),
+                        ))
+                        .h(px(24.))
+                        .px(px(10.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(5.))
+                        .border_1()
+                        .cursor_pointer()
+                        .when(selected, |this| {
+                            this.bg(colors.elevated_surface_background)
+                                .border_color(colors.border)
+                        })
+                        .when(!selected, |this| {
+                            this.border_color(gpui::transparent_black())
+                                .hover(|style| style.bg(colors.ghost_element_hover))
+                        })
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            settings::set(cx, &key, option.clone());
+                        }))
+                        .child(Label::new(label.clone()).size(LabelSize::Small).color(
+                            if selected {
+                                Color::Default
+                            } else {
+                                Color::Muted
+                            },
+                        ))
+                }))
+                .into_any_element(),
+            SettingKind::Text { .. } | SettingKind::Number { .. } => {
+                let Some(input) = page.plugin_fields.get(&key) else {
+                    return div().into_any_element();
+                };
+                let width = if matches!(setting.kind, SettingKind::Number { .. }) {
+                    px(100.)
+                } else {
+                    px(220.)
+                };
+                let submit_key = key.clone();
+                div()
+                    .w(width)
+                    .overflow_hidden()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.editor_background)
+                    .key_context(SETTINGS_FIELD_CONTEXT)
+                    .on_action(cx.listener(move |this, _: &crate::chat::Submit, _, cx| {
+                        this.commit_plugin_field(&submit_key, cx)
+                    }))
+                    .on_mouse_down_out(
+                        cx.listener(move |this, _, _, cx| this.commit_plugin_field(&key, cx)),
+                    )
+                    .child(input.clone())
+                    .into_any_element()
+            }
+        }
+    }
+}

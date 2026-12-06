@@ -72,7 +72,11 @@ impl HubView {
                                 .size(IconSize::XSmall)
                                 .color(Color::Muted),
                         )
-                        .child(Label::new(branch).size(LabelSize::Small).color(Color::Muted)),
+                        .child(
+                            Label::new(branch)
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        ),
                 )
             })
             .into_any_element();
@@ -94,92 +98,96 @@ impl HubView {
                 )
                 .into_any_element()
         });
-        let changes_body = if files.is_empty() {
-            None
-        } else {
-            Some(
-                v_flex()
-                    .gap(px(2.))
-                    .children(files.into_iter().enumerate().map(|(row, (file, added, removed))| {
-                        let name = Path::new(&file)
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| file.clone());
-                        h_flex()
-                            .id(("overview-change", row))
-                            .h(px(28.))
-                            .px(px(8.))
-                            .mx(px(-8.))
-                            .gap(px(8.))
-                            .rounded(px(5.))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(colors.ghost_element_hover))
-                            .tooltip(Tooltip::text(file))
-                            // The Changes panel has the diff itself.
-                            .on_click(cx.listener(|this, _, _, cx| this.show_panel(PanelKind::Diff, cx)))
-                            .child(
-                                Icon::new(IconName::Diff)
-                                    .size(IconSize::XSmall)
-                                    .color(Color::Muted),
-                            )
-                            .child(
-                                div().flex_1().min_w(px(0.)).child(
-                                    Label::new(name).size(LabelSize::Small).truncate(),
-                                ),
-                            )
-                            .when(added > 0, |this| {
-                                this.child(
-                                    Label::new(format!("+{added}"))
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Success),
-                                )
-                            })
-                            .when(removed > 0, |this| {
-                                this.child(
-                                    Label::new(format!("−{removed}"))
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Error),
-                                )
-                            })
-                    }))
-                    .into_any_element(),
-            )
-        };
+        let changes_body =
+            if files.is_empty() {
+                None
+            } else {
+                Some(
+                    v_flex()
+                        .gap(px(2.))
+                        .children(files.into_iter().enumerate().map(
+                            |(row, (file, added, removed))| {
+                                let name = Path::new(&file)
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| file.clone());
+                                h_flex()
+                                    .id(("overview-change", row))
+                                    .h(px(28.))
+                                    .px(px(8.))
+                                    .mx(px(-8.))
+                                    .gap(px(8.))
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(colors.ghost_element_hover))
+                                    .tooltip(Tooltip::text(file))
+                                    // The Changes panel has the diff itself.
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_panel(PanelKind::Diff, cx)
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::Diff)
+                                            .size(IconSize::XSmall)
+                                            .color(Color::Muted),
+                                    )
+                                    .child(
+                                        div().flex_1().min_w(px(0.)).child(
+                                            Label::new(name).size(LabelSize::Small).truncate(),
+                                        ),
+                                    )
+                                    .when(added > 0, |this| {
+                                        this.child(
+                                            Label::new(format!("+{added}"))
+                                                .size(LabelSize::XSmall)
+                                                .color(Color::Success),
+                                        )
+                                    })
+                                    .when(removed > 0, |this| {
+                                        this.child(
+                                            Label::new(format!("−{removed}"))
+                                                .size(LabelSize::XSmall)
+                                                .color(Color::Error),
+                                        )
+                                    })
+                            },
+                        ))
+                        .into_any_element(),
+                )
+            };
 
-        let scripts_body = if scripts.is_empty() {
-            None
-        } else {
-            Some(
-                v_flex()
-                    .gap(px(2.))
-                    .children(scripts.into_iter().enumerate().map(|(row, script)| {
-                        let command = script.command.clone();
-                        h_flex()
-                            .id(("overview-script", row))
-                            .h(px(28.))
-                            .px(px(8.))
-                            .mx(px(-8.))
-                            .gap(px(8.))
-                            .rounded(px(5.))
-                            .hover(|style| style.bg(colors.ghost_element_hover))
-                            .tooltip(Tooltip::text(command.clone()))
-                            .child(
-                                div().flex_1().min_w(px(0.)).child(
+        let scripts_body =
+            if scripts.is_empty() {
+                None
+            } else {
+                Some(
+                    v_flex()
+                        .gap(px(2.))
+                        .children(scripts.into_iter().enumerate().map(|(row, script)| {
+                            let command = script.command.clone();
+                            h_flex()
+                                .id(("overview-script", row))
+                                .h(px(28.))
+                                .px(px(8.))
+                                .mx(px(-8.))
+                                .gap(px(8.))
+                                .rounded(px(5.))
+                                .hover(|style| style.bg(colors.ghost_element_hover))
+                                .tooltip(Tooltip::text(command.clone()))
+                                .child(div().flex_1().min_w(px(0.)).child(
                                     Label::new(script.name).size(LabelSize::Small).truncate(),
-                                ),
-                            )
-                            .child(
-                                Button::new(("overview-run", row), "▶ Run")
-                                    .size(ButtonSize::Compact)
-                                    .style(ButtonStyle::Outlined)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.run_script(&command, window, cx)
-                                    })),
-                            )
-                    }))
-                    .into_any_element(),
-            )
-        };
+                                ))
+                                .child(
+                                    Button::new(("overview-run", row), "▶ Run")
+                                        .size(ButtonSize::Compact)
+                                        .style(ButtonStyle::Outlined)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.run_script(&command, window, cx)
+                                        })),
+                                )
+                        }))
+                        .into_any_element(),
+                )
+            };
 
         v_flex()
             .id("overview")
@@ -189,18 +197,20 @@ impl HubView {
                 v_flex()
                     .w_full()
                     .py(px(4.))
-                    .child(self.render_overview_section(
-                        "workspace",
-                        "Workspace",
-                        Some(
-                            Label::new(name)
-                                .size(LabelSize::Small)
-                                .color(Color::Muted)
-                                .into_any_element(),
+                    .child(
+                        self.render_overview_section(
+                            "workspace",
+                            "Workspace",
+                            Some(
+                                Label::new(name)
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted)
+                                    .into_any_element(),
+                            ),
+                            Some(workspace_body),
+                            cx,
                         ),
-                        Some(workspace_body),
-                        cx,
-                    ))
+                    )
                     .child(div().mx(px(16.)).h(px(1.)).bg(colors.border_variant))
                     .child(self.render_overview_section(
                         "changes",
@@ -210,7 +220,13 @@ impl HubView {
                         cx,
                     ))
                     .child(div().mx(px(16.)).h(px(1.)).bg(colors.border_variant))
-                    .child(self.render_overview_section("scripts", "Scripts", None, scripts_body, cx)),
+                    .child(self.render_overview_section(
+                        "scripts",
+                        "Scripts",
+                        None,
+                        scripts_body,
+                        cx,
+                    )),
             )
             .into_any_element()
     }

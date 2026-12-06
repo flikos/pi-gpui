@@ -106,11 +106,7 @@ impl HubView {
             h_flex()
                 .gap(px(4.))
                 .child(KeyHint::new(keys))
-                .child(
-                    Label::new(text)
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted),
-                )
+                .child(Label::new(text).size(LabelSize::XSmall).color(Color::Muted))
         };
         let viewport = window.viewport_size();
         let width = px(WIDTH).min(viewport.width - px(32.));

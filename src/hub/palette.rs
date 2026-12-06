@@ -590,17 +590,15 @@ impl HubView {
                         // The one-line field leaves the arrows to its parent, but a
                         // capture listener alone did not reach the palette: take
                         // the key on the way down from the field.
-                        .on_key_down(cx.listener(
-                            |this, event: &gpui::KeyDownEvent, _, cx| {
-                                let delta = match event.keystroke.key.as_str() {
-                                    "up" => -1,
-                                    "down" => 1,
-                                    _ => return,
-                                };
-                                this.move_palette_selection(delta, cx);
-                                cx.stop_propagation();
-                            },
-                        ))
+                        .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                            let delta = match event.keystroke.key.as_str() {
+                                "up" => -1,
+                                "down" => 1,
+                                _ => return,
+                            };
+                            this.move_palette_selection(delta, cx);
+                            cx.stop_propagation();
+                        }))
                         .child(
                             h_flex()
                                 .h(px(46.))
