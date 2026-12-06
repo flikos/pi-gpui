@@ -19,7 +19,7 @@ A plugin is a folder with `plugin.json` and a program written in any language. T
 The app looks for plugins in:
 
 1. `~/Library/Application Support/pi-gpui/plugins/<plugin>/` (on Linux `~/.config/pi-gpui/plugins/<plugin>/`);
-2. `Contents/Resources/plugins/` in the app bundle (on Linux `share/pi-gpui/plugins/` in `pi-gpui.app`), or `plugins/` in the repository when run from a build (built-in plugins; none ship today).
+2. `Contents/Resources/plugins/` in the app bundle (on Linux `share/pi-gpui/plugins/` in `pi-gpui.app`), or `plugins/` in the repository when run from a build (built-in plugins; Gateways ships here today).
 
 Later, plugins will be installable as pi packages (`pi install`): a plugin folder inside the package, referenced by our key in the package manifest.
 

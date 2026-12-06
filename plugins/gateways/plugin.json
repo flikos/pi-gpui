@@ -1,0 +1,19 @@
+{
+  "id": "gateways",
+  "name": "Gateways",
+  "version": "0.1.0",
+  "protocol": 1,
+  "run": ["node", "gateway.mjs"],
+  "activation": "startup",
+  "permissions": ["sessions"],
+  "contributes": {
+    "settings": [
+      { "key": "allowed_users", "title": "Who may talk to pi", "description": "User IDs, separated by commas, like telegram:12345 or discord:67890. Anyone else gets their ID back and nothing runs.", "type": "string", "placeholder": "telegram:12345, discord:67890" },
+      { "key": "telegram_token", "title": "Telegram bot token", "description": "From @BotFather. Message your bot to chat with pi.", "type": "string", "secret": true, "placeholder": "123456:ABC..." },
+      { "key": "discord_token", "title": "Discord bot token", "description": "From the Discord developer portal, with the Message Content intent on. DM the bot or mention it in a server.", "type": "string", "secret": true, "placeholder": "Paste the bot token" },
+      { "key": "slack_app_token", "title": "Slack app token", "description": "An xapp- token with connections:write, for Socket Mode.", "type": "string", "secret": true, "placeholder": "xapp-..." },
+      { "key": "slack_bot_token", "title": "Slack bot token", "description": "The xoxb- token of the same app, with chat:write, im:history and app_mentions:read.", "type": "string", "secret": true, "placeholder": "xoxb-..." },
+      { "key": "workspace", "title": "Folder for gateway chats", "description": "Leave empty to use the first project in the sidebar.", "type": "string", "placeholder": "/path/to/project" }
+    ]
+  }
+}
