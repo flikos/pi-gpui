@@ -2364,6 +2364,10 @@ impl HubView {
         let dock = self.docks.dock(side);
         let active = dock.active;
         let tabbed = dock.panels.len() > 1;
+        // A browser page is a native view drawn above everything gpui paints,
+        // so a tooltip opening down into the body comes out cut in half.
+        let tips = !(active == Some(PanelKind::Browser)
+            && self.browser.read(cx).page().is_some());
         let title =
             if tabbed {
                 h_flex()
@@ -2380,7 +2384,9 @@ impl HubView {
                             .cursor_pointer()
                             .when(selected, |this| this.bg(colors.ghost_element_selected))
                             .hover(|style| style.bg(colors.ghost_element_hover))
-                            .when(!selected, |this| this.tooltip(Tooltip::text(kind.title())))
+                            .when(!selected && tips, |this| {
+                                this.tooltip(Tooltip::text(kind.title()))
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| this.show_panel(kind, cx)))
                             .on_mouse_down(
                                 MouseButton::Right,
@@ -2419,7 +2425,7 @@ impl HubView {
             let url = page.clone().unwrap_or_default();
             h_flex().gap(px(2.)).child(
                 IconButton::new("browser-open", IconName::FolderOpen)
-                    .tooltip(Tooltip::text("Open in the browser"))
+                    .when(tips, |this| this.tooltip(Tooltip::text("Open in the browser")))
                     .on_click(move |_, _, cx| cx.open_url(&url)),
             )
         });
@@ -2428,14 +2434,18 @@ impl HubView {
                 .gap(px(2.))
                 .child(
                     IconButton::new("search-sessions", IconName::Search)
-                        .tooltip(Tooltip::with_keys("Search sessions", "⌘⇧F"))
+                        .when(tips, |this| {
+                            this.tooltip(Tooltip::with_keys("Search sessions", "⌘⇧F"))
+                        })
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_session_search(&SearchSessions, window, cx)
                         })),
                 )
                 .child(
                     IconButton::new("add-workspace", IconName::Plus)
-                        .tooltip(Tooltip::with_keys("Add project", "⌘O"))
+                        .when(tips, |this| {
+                            this.tooltip(Tooltip::with_keys("Add project", "⌘O"))
+                        })
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.prompt_add_workspace(&AddWorkspace, window, cx)
                         })),
