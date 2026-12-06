@@ -5,7 +5,7 @@
 //! view. It draws above everything gpui draws, so the panel hides it while a
 //! menu, the palette or a dialog is open (see [`BrowserView::set_covered`]).
 
-use gpui::{AnyElement, Bounds, Context, Pixels, Render, SharedString, Window, canvas, px};
+use gpui::{Bounds, Context, Pixels, Render, SharedString, Window, canvas, px};
 
 use crate::ui::prelude::*;
 
@@ -43,7 +43,12 @@ impl BrowserView {
 
     /// Loads a local page. WebKit wants the folder it may read along with the
     /// file, or a `file:` request shows nothing.
-    pub fn open_file(&mut self, path: &std::path::Path, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_file(
+        &mut self,
+        path: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.page = Some(path.display().to_string().into());
         #[cfg(target_os = "macos")]
         if let Some(web) = self.web(window) {
@@ -118,7 +123,7 @@ const WELCOME: &str = r#"<!doctype html>
 </body></html>"#;
 
 impl Render for BrowserView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         #[cfg(target_os = "macos")]
         if self.page.is_none() {
             self.show_html(WELCOME, window, cx);
@@ -239,8 +244,7 @@ mod webkit {
             // SAFETY: as in `attach`.
             unsafe {
                 let text: *mut Object = msg_send![class!(NSString), alloc];
-                let text: *mut Object =
-                    msg_send![text, initWithBytes: url.as_ptr() length: url.as_bytes().len() encoding: 4u64];
+                let text: *mut Object = msg_send![text, initWithBytes: url.as_ptr() length: url.as_bytes().len() encoding: 4u64];
                 if text.is_null() {
                     return;
                 }
@@ -275,7 +279,8 @@ mod webkit {
                 }
                 // The URLs are autoreleased: releasing them here frees them
                 // twice and takes the app down.
-                let _: () = msg_send![self.web, loadFileURL: file_url allowingReadAccessToURL: root_url];
+                let _: () =
+                    msg_send![self.web, loadFileURL: file_url allowingReadAccessToURL: root_url];
             }
         }
 

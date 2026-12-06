@@ -65,8 +65,16 @@ impl Render for DraggedFile {
             .border_1()
             .border_color(colors.border)
             .shadow_md()
-            .child(Icon::new(IconName::File).size(IconSize::XSmall).color(Color::Muted))
-            .child(Label::new(self.name.clone()).size(LabelSize::Small).truncate())
+            .child(
+                Icon::new(IconName::File)
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
+            )
+            .child(
+                Label::new(self.name.clone())
+                    .size(LabelSize::Small)
+                    .truncate(),
+            )
     }
 }
 
@@ -463,7 +471,7 @@ impl FilesPanel {
                 let menu_path = entry.path.clone();
                 let drag_file = DraggedFile {
                     path: entry.path.clone(),
-                    name: name.clone().into(),
+                    name: name.clone(),
                 };
                 Some(
                     h_flex()

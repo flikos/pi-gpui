@@ -97,19 +97,55 @@ pub fn load_dir(directory: &Path) -> (Vec<UserTheme>, Vec<String>) {
 
 /// Themes that ship with the app, in the same short format as a user's.
 const BUNDLED: [(&str, &str); 13] = [
-    ("catppuccin-latte", include_str!("../../resources/themes/catppuccin-latte.json")),
-    ("catppuccin-frappe", include_str!("../../resources/themes/catppuccin-frappe.json")),
-    ("catppuccin-macchiato", include_str!("../../resources/themes/catppuccin-macchiato.json")),
-    ("catppuccin-mocha", include_str!("../../resources/themes/catppuccin-mocha.json")),
+    (
+        "catppuccin-latte",
+        include_str!("../../resources/themes/catppuccin-latte.json"),
+    ),
+    (
+        "catppuccin-frappe",
+        include_str!("../../resources/themes/catppuccin-frappe.json"),
+    ),
+    (
+        "catppuccin-macchiato",
+        include_str!("../../resources/themes/catppuccin-macchiato.json"),
+    ),
+    (
+        "catppuccin-mocha",
+        include_str!("../../resources/themes/catppuccin-mocha.json"),
+    ),
     ("nord", include_str!("../../resources/themes/nord.json")),
-    ("gruvbox-dark", include_str!("../../resources/themes/gruvbox-dark.json")),
-    ("gruvbox-light", include_str!("../../resources/themes/gruvbox-light.json")),
-    ("tokyo-night", include_str!("../../resources/themes/tokyo-night.json")),
-    ("rose-pine", include_str!("../../resources/themes/rose-pine.json")),
-    ("rose-pine-dawn", include_str!("../../resources/themes/rose-pine-dawn.json")),
-    ("solarized-light", include_str!("../../resources/themes/solarized-light.json")),
-    ("solarized-dark", include_str!("../../resources/themes/solarized-dark.json")),
-    ("dracula", include_str!("../../resources/themes/dracula.json")),
+    (
+        "gruvbox-dark",
+        include_str!("../../resources/themes/gruvbox-dark.json"),
+    ),
+    (
+        "gruvbox-light",
+        include_str!("../../resources/themes/gruvbox-light.json"),
+    ),
+    (
+        "tokyo-night",
+        include_str!("../../resources/themes/tokyo-night.json"),
+    ),
+    (
+        "rose-pine",
+        include_str!("../../resources/themes/rose-pine.json"),
+    ),
+    (
+        "rose-pine-dawn",
+        include_str!("../../resources/themes/rose-pine-dawn.json"),
+    ),
+    (
+        "solarized-light",
+        include_str!("../../resources/themes/solarized-light.json"),
+    ),
+    (
+        "solarized-dark",
+        include_str!("../../resources/themes/solarized-dark.json"),
+    ),
+    (
+        "dracula",
+        include_str!("../../resources/themes/dracula.json"),
+    ),
 ];
 
 /// The bundled themes. Their `path` is not a real file.

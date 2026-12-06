@@ -9,16 +9,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use gpui::{
-    AnyElement, Context, Anchor, ElementId, Entity, EventEmitter, Focusable as _, FontWeight,
+    Anchor, AnyElement, Context, ElementId, Entity, EventEmitter, Focusable as _, FontWeight,
     HighlightStyle, Hsla, StyledText, Task, Window, anchored, deferred, div, px,
 };
 
 use crate::sessions;
-use crate::text_input::TextInput;
 use crate::settings::Settings;
+use crate::text_input::TextInput;
 use crate::ui::prelude::*;
-use gpui_kit::component::scroll::ScrollableElement;
 use crate::ui::{AnimationTicker, SyntaxColors};
+use gpui_kit::component::scroll::ScrollableElement;
 
 /// Lines drawn per file; the rest is summarized. Keeps a huge generated
 /// file from building thousands of elements.
@@ -235,7 +235,8 @@ fn commit_prompt(root: &Path) -> Result<String, String> {
         ],
     )
     .map_err(GitError::message)?;
-    let untracked = git(root, &["ls-files", "--others", "--exclude-standard"]).map_err(GitError::message)?;
+    let untracked =
+        git(root, &["ls-files", "--others", "--exclude-standard"]).map_err(GitError::message)?;
     if !untracked.trim().is_empty() {
         changes.push_str("\nNew files:\n");
         changes.push_str(&untracked);
@@ -342,7 +343,13 @@ impl DiffPanel {
         }
     }
 
-    fn start_review(&mut self, path: String, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_review(
+        &mut self,
+        path: String,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.review_at = Some((path, index));
         self.review_input.update(cx, |input, cx| input.clear(cx));
         window.focus(&self.review_input.read(cx).focus_handle(cx), cx);
@@ -431,7 +438,10 @@ impl DiffPanel {
             return;
         }
         self.refreshing = true;
-        let since = self.since_last_turn.then(|| self.last_turn.clone()).flatten();
+        let since = self
+            .since_last_turn
+            .then(|| self.last_turn.clone())
+            .flatten();
         let load = cx.background_spawn(async move { load_changes(&workspace, since.as_deref()) });
         self._task = cx.spawn(async move |this, cx| {
             let result = load.await;
@@ -627,12 +637,8 @@ impl DiffPanel {
             .as_ref()
             .filter(|(path, _)| *path == file.path)
             .map(|(_, index)| *index);
-        let lines = shown
-            .iter()
-            .zip(texts)
-            .zip(highlights)
-            .enumerate()
-            .map(|(index, ((line, text), spans))| {
+        let lines = shown.iter().zip(texts).zip(highlights).enumerate().map(
+            |(index, ((line, text), spans))| {
                 let (sign, background, text_color) = match line.kind {
                     LineKind::Hunk => (
                         "",
@@ -740,7 +746,8 @@ impl DiffPanel {
                         )
                 });
                 v_flex().child(row).children(input)
-            });
+            },
+        );
         v_flex()
             .mx(px(4.))
             .mb(px(6.))
@@ -871,7 +878,8 @@ impl DiffPanel {
         let branch = &changes.branch;
         let has_changes = !changes.files.is_empty();
         let running = self.git_running;
-        let can_push = branch.name.is_some() && (branch.ahead > 0 || (!branch.upstream && !has_changes));
+        let can_push =
+            branch.name.is_some() && (branch.ahead > 0 || (!branch.upstream && !has_changes));
         let sync = match (branch.ahead, branch.behind) {
             (0, 0) => None,
             (ahead, 0) => Some(format!("↑{ahead}")),
@@ -1158,7 +1166,9 @@ impl Render for DiffPanel {
                     this.child(
                         Button::new("last-turn", "Last turn")
                             .icon(IconName::Diff)
-                            .when(on, |this| this.style(ButtonStyle::Tinted(TintColor::Accent)))
+                            .when(on, |this| {
+                                this.style(ButtonStyle::Tinted(TintColor::Accent))
+                            })
                             .size(ButtonSize::Compact)
                             .tooltip(Tooltip::text(
                                 "Show only what changed since your last message",
@@ -1238,7 +1248,8 @@ fn load_changes(workspace: &Path, since: Option<&str>) -> Result<Option<Changes>
         files.push(untracked_file(&root, path));
     }
     files.sort_by(|left, right| left.path.cmp(&right.path));
-    let status = git(&root, &["status", "--porcelain=v2", "--branch"]).map_err(GitError::message)?;
+    let status =
+        git(&root, &["status", "--porcelain=v2", "--branch"]).map_err(GitError::message)?;
     Ok(Some(Changes {
         root,
         files,
@@ -1724,5 +1735,4 @@ Binary files a/logo.png and b/logo.png differ
             "Review comments on the diff:\n\nsrc/a.rs:11 (removed)\n> let b = 1;\nWhy remove this?\n\nFix it"
         );
     }
-
 }

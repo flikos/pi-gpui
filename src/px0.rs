@@ -123,12 +123,20 @@ mod tests {
     fn a_file_becomes_a_path_parameter() {
         let workspace = Path::new("/p/app");
         assert_eq!(
-            file_address("http://127.0.0.1:7000", workspace, Path::new("/p/app/src/main.rs")),
+            file_address(
+                "http://127.0.0.1:7000",
+                workspace,
+                Path::new("/p/app/src/main.rs")
+            ),
             "http://127.0.0.1:7000?path=src/main.rs"
         );
         // Spaces and non-ASCII are percent-encoded, slashes are not.
         assert_eq!(
-            file_address("http://127.0.0.1:7000", workspace, Path::new("/p/app/a b/док.md")),
+            file_address(
+                "http://127.0.0.1:7000",
+                workspace,
+                Path::new("/p/app/a b/док.md")
+            ),
             "http://127.0.0.1:7000?path=a%20b/%D0%B4%D0%BE%D0%BA.md"
         );
         // A file outside the project opens the project itself.

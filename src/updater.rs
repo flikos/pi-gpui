@@ -57,7 +57,10 @@ pub enum UpdateStatus {
     Idle,
     Checking,
     /// A newer upstream release, until the user marks it as reviewed.
-    Upstream { version: Version, url: String },
+    Upstream {
+        version: Version,
+        url: String,
+    },
     Downloading(Version),
     /// Staged next to the running app; a restart swaps them.
     Ready(Version),
@@ -379,9 +382,11 @@ fn latest_upstream(
 /// asset.
 fn latest_own_release(current: Version) -> Result<Option<OwnRelease>, String> {
     let releases = releases(current)?;
-    Ok(newer_own_releases(&releases, current, &asset_suffix(std::env::consts::ARCH))
-        .into_iter()
-        .next())
+    Ok(
+        newer_own_releases(&releases, current, &asset_suffix(std::env::consts::ARCH))
+            .into_iter()
+            .next(),
+    )
 }
 
 fn releases(current: Version) -> Result<Value, String> {
@@ -468,14 +473,9 @@ fn newer_own_releases(releases: &Value, current: Version, suffix: &str) -> Vec<O
 
 /// Releases that are neither drafts nor prereleases.
 fn published(releases: &Value) -> impl Iterator<Item = &Value> {
-    releases
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|release| {
-            release["draft"].as_bool() != Some(true)
-                && release["prerelease"].as_bool() != Some(true)
-        })
+    releases.as_array().into_iter().flatten().filter(|release| {
+        release["draft"].as_bool() != Some(true) && release["prerelease"].as_bool() != Some(true)
+    })
 }
 
 /// Downloads and unpacks the release, checks it, and copies it next to the

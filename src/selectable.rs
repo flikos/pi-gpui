@@ -81,7 +81,11 @@ impl TextSelection {
         }
     }
 
-    pub fn set_find(&mut self, find: Option<(SharedString, Option<usize>)>, cx: &mut Context<Self>) {
+    pub fn set_find(
+        &mut self,
+        find: Option<(SharedString, Option<usize>)>,
+        cx: &mut Context<Self>,
+    ) {
         if self.find != find {
             self.find = find;
             cx.notify();
@@ -663,7 +667,9 @@ impl Element for SelectableText {
                 } else {
                     // A click elsewhere ends the selection this block holds.
                     selection.update(cx, |selection, cx| {
-                        let owns = |end: &Option<Endpoint>| end.as_ref().is_some_and(|end| end.is_in(&key));
+                        let owns = |end: &Option<Endpoint>| {
+                            end.as_ref().is_some_and(|end| end.is_in(&key))
+                        };
                         if owns(&selection.anchor) || owns(&selection.head) {
                             selection.clear(cx);
                         }

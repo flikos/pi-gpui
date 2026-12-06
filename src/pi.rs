@@ -393,9 +393,17 @@ fn run_with_timeout(command: &mut Command, timeout: Duration) -> Result<String, 
 }
 
 /// Runs `command`, writing `input` to its stdin when given.
-fn run_with_input(command: &mut Command, input: Option<String>, timeout: Duration) -> Result<String, String> {
+fn run_with_input(
+    command: &mut Command,
+    input: Option<String>,
+    timeout: Duration,
+) -> Result<String, String> {
     let mut child = command
-        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -552,8 +560,9 @@ pub async fn rename_session(
     name: String,
 ) -> Result<(), String> {
     use futures::StreamExt as _;
-    let (process, mut receiver) = spawn_pi(&installation, &workspace, Some(&session), &[], "full", None)
-        .map_err(|error| error.to_string())?;
+    let (process, mut receiver) =
+        spawn_pi(&installation, &workspace, Some(&session), &[], "full", None)
+            .map_err(|error| error.to_string())?;
     process
         .send(serde_json::json!({ "id": "rename", "type": "set_session_name", "name": name }))?;
     let mut result = Err("pi exited before renaming the session".to_string());

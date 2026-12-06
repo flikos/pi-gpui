@@ -14,8 +14,7 @@ const MAX_WALKED_FILES: usize = 20_000;
 const SKIPPED_FOLDERS: [&str; 3] = [".git", "node_modules", "target"];
 
 /// Project files per workspace, so a new chat shows them at once.
-static CACHE: LazyLock<Mutex<HashMap<PathBuf, Arc<Vec<String>>>>> =
-    LazyLock::new(Default::default);
+static CACHE: LazyLock<Mutex<HashMap<PathBuf, Arc<Vec<String>>>>> = LazyLock::new(Default::default);
 
 /// The `@query` the caret is in: the `@` starts a word and the query has no spaces.
 pub(super) fn typed_query(text: &str, cursor: usize) -> Option<(usize, &str)> {
@@ -34,8 +33,13 @@ pub(super) fn typed_query(text: &str, cursor: usize) -> Option<(usize, &str)> {
 /// `query` is already lowercase.
 fn score(path: &str, query: &str) -> Option<i32> {
     // Most paths miss: reject them without allocating (runs per keystroke over every file).
-    let mut lowered = path.chars().map(|character| character.to_lowercase().next().unwrap_or(character));
-    if !query.chars().all(|wanted| lowered.any(|character| character == wanted)) {
+    let mut lowered = path
+        .chars()
+        .map(|character| character.to_lowercase().next().unwrap_or(character));
+    if !query
+        .chars()
+        .all(|wanted| lowered.any(|character| character == wanted))
+    {
         return None;
     }
     let path_lower = path.to_lowercase();
@@ -162,7 +166,11 @@ impl ChatView {
     /// Shows the cached list and refreshes it in the background.
     pub(super) fn load_mention_files(&mut self, cx: &mut Context<Self>) {
         let root = self.workspace.clone();
-        if let Some(files) = CACHE.lock().ok().and_then(|cache| cache.get(&root).cloned()) {
+        if let Some(files) = CACHE
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&root).cloned())
+        {
             self.mention_files = Some(files);
         }
         let load = cx.background_spawn({
@@ -187,7 +195,11 @@ impl ChatView {
         let Some((at, _)) = self.mention_matches(cx) else {
             return;
         };
-        let Some(path) = self.mention_files.as_ref().and_then(|files| files.get(file)) else {
+        let Some(path) = self
+            .mention_files
+            .as_ref()
+            .and_then(|files| files.get(file))
+        else {
             return;
         };
         let text = mention(path);
@@ -198,7 +210,11 @@ impl ChatView {
         cx.notify();
     }
 
-    pub(super) fn render_mention_menu(&self, matches: &[usize], cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_mention_menu(
+        &self,
+        matches: &[usize],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let colors = cx.theme().colors.clone();
         let highlighted = self.mention_highlight.min(matches.len().saturating_sub(1));
         let files = self.mention_files.clone().unwrap_or_default();
@@ -215,10 +231,16 @@ impl ChatView {
                 .gap(px(8.))
                 .rounded(px(6.))
                 .cursor_pointer()
-                .when(position == highlighted, |this| this.bg(colors.element_active))
+                .when(position == highlighted, |this| {
+                    this.bg(colors.element_active)
+                })
                 .hover(|style| style.bg(colors.element_hover))
                 .on_click(cx.listener(move |this, _, _, cx| this.accept_mention(index, cx)))
-                .child(Icon::new(IconName::File).size(IconSize::XSmall).color(Color::Muted))
+                .child(
+                    Icon::new(IconName::File)
+                        .size(IconSize::XSmall)
+                        .color(Color::Muted),
+                )
                 .child(
                     Label::new(name.to_string())
                         .size(LabelSize::Small)
@@ -296,9 +318,14 @@ mod tests {
 
     #[test]
     fn file_names_and_word_starts_rank_first() {
-        let files: Vec<String> = ["src/chat.rs", "docs/sl_ash.md", "src/chat/slash.rs", "README.md"]
-            .map(String::from)
-            .to_vec();
+        let files: Vec<String> = [
+            "src/chat.rs",
+            "docs/sl_ash.md",
+            "src/chat/slash.rs",
+            "README.md",
+        ]
+        .map(String::from)
+        .to_vec();
         let names = |query| -> Vec<&str> {
             matching(&files, query)
                 .into_iter()

@@ -47,8 +47,11 @@ pub fn slug(prompt: &str) -> String {
 pub fn create(workspace: &Path, prompt: &str) -> Result<PathBuf, String> {
     // The main checkout, not a worktree of it: a worktree made from a worktree
     // would land in `worktrees/<slug>/` instead of beside its siblings.
-    let common = git(workspace, &["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .map_err(GitError::message)?;
+    let common = git(
+        workspace,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .map_err(GitError::message)?;
     let common = PathBuf::from(common.trim());
     let root = common.parent().ok_or("no main checkout")?.to_path_buf();
     let repo = root
@@ -69,15 +72,31 @@ pub fn create(workspace: &Path, prompt: &str) -> Result<PathBuf, String> {
         let branch = format!("pi-gpui/{name}");
         let folder = parent.join(&name);
         let taken = folder.exists()
-            || git(&root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")])
-                .is_ok();
+            || git(
+                &root,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{branch}"),
+                ],
+            )
+            .is_ok();
         if taken {
             continue;
         }
         let folder_text = folder.to_string_lossy().into_owned();
         git(
             &root,
-            &["worktree", "add", "--quiet", "-b", &branch, &folder_text, "HEAD"],
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                &branch,
+                &folder_text,
+                "HEAD",
+            ],
         )
         .map_err(GitError::message)?;
         return Ok(folder);
@@ -92,8 +111,11 @@ pub fn is_dirty(path: &Path) -> bool {
 
 /// `git worktree remove`, run from the main checkout. Its branch is kept.
 pub fn remove(path: &Path, force: bool) -> Result<(), String> {
-    let common = git(path, &["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .map_err(GitError::message)?;
+    let common = git(
+        path,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .map_err(GitError::message)?;
     let main = PathBuf::from(common.trim());
     let main = main.parent().ok_or("no main checkout")?;
     let folder = path.to_string_lossy().into_owned();
@@ -120,8 +142,14 @@ mod tests {
 
     #[test]
     fn slugs_are_short_lowercase_and_branch_safe() {
-        assert_eq!(slug("Fix the login bug, please!"), "fix-the-login-bug-please");
-        assert_eq!(slug("Add dark mode to settings page today"), "add-dark-mode-to-settings");
+        assert_eq!(
+            slug("Fix the login bug, please!"),
+            "fix-the-login-bug-please"
+        );
+        assert_eq!(
+            slug("Add dark mode to settings page today"),
+            "add-dark-mode-to-settings"
+        );
         assert_eq!(slug("  ¿Qué tal?  "), "qu-tal");
         assert_eq!(slug("!!!"), "chat");
         assert_eq!(slug(""), "chat");

@@ -342,7 +342,7 @@ mod tests {
 
     #[test]
     fn the_left_dock_is_the_same_width_on_every_window() {
-        let mut docks = Docks::default();
+        let docks = Docks::default();
         assert_eq!(docks.widths(1000.).0, LEFT_WIDTH);
         assert_eq!(docks.widths(2600.).0, LEFT_WIDTH);
     }

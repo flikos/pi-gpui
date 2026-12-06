@@ -544,7 +544,12 @@ impl TextInput {
 
     /// Replaces `range` with `text`, putting the caret after it. Used by the
     /// `@` mention menu, which swaps the typed query for the file path.
-    pub fn replace_range(&mut self, range: std::ops::Range<usize>, text: &str, cx: &mut Context<Self>) {
+    pub fn replace_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
         self.record_undo(EditKind::Other);
         self.replace(self.clamp_range(range), text);
         cx.notify();

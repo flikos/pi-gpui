@@ -21,9 +21,19 @@ pub fn session_prefix(session_file: &Path) -> String {
         .unwrap_or_default();
     let id: String = stem
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
-    let id = if id.is_empty() { "session".to_string() } else { id };
+    let id = if id.is_empty() {
+        "session".to_string()
+    } else {
+        id
+    };
     format!("{REF_ROOT}{id}/")
 }
 
@@ -64,7 +74,11 @@ pub fn list(workspace: &Path, prefix: &str) -> HashSet<String> {
     git(
         workspace,
         None,
-        &["for-each-ref", "--format=%(refname)", prefix.trim_end_matches('/')],
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            prefix.trim_end_matches('/'),
+        ],
         None,
     )
     .map(|output| output.lines().map(str::to_string).collect())
@@ -96,7 +110,15 @@ fn plan_between(root: &Path, target: &str, now: &str) -> Result<Plan, String> {
     let output = git(
         root,
         None,
-        &["diff", "--name-status", "-z", "--no-renames", "--ignore-submodules", target, now],
+        &[
+            "diff",
+            "--name-status",
+            "-z",
+            "--no-renames",
+            "--ignore-submodules",
+            target,
+            now,
+        ],
         None,
     )?;
     Ok(parse_name_status(&output))
@@ -114,10 +136,20 @@ pub fn restore(workspace: &Path, target: &str, undo_ref: &str) -> Result<(usize,
 
     let index = TempIndex::new();
     git(&root, Some(&index.0), &["read-tree", target], None)?;
-    let write: Vec<&str> = plan.write.iter().map(String::as_str).filter(|path| safe_path(path)).collect();
+    let write: Vec<&str> = plan
+        .write
+        .iter()
+        .map(String::as_str)
+        .filter(|path| safe_path(path))
+        .collect();
     if !write.is_empty() {
         let input = write.join("\0") + "\0";
-        git(&root, Some(&index.0), &["checkout-index", "-f", "-z", "--stdin"], Some(input.as_bytes()))?;
+        git(
+            &root,
+            Some(&index.0),
+            &["checkout-index", "-f", "-z", "--stdin"],
+            Some(input.as_bytes()),
+        )?;
     }
     for path in plan.delete.iter().filter(|path| safe_path(path)) {
         let full = root.join(path);
@@ -173,8 +205,13 @@ fn snapshot_tree(root: &Path) -> Result<String, String> {
 }
 
 fn commit(root: &Path, tree: &str) -> Result<String, String> {
-    git(root, None, &["commit-tree", tree, "-m", "crust checkpoint"], None)
-        .map(|commit| commit.trim().to_string())
+    git(
+        root,
+        None,
+        &["commit-tree", tree, "-m", "crust checkpoint"],
+        None,
+    )
+    .map(|commit| commit.trim().to_string())
 }
 
 /// A throwaway index file, removed when dropped.
@@ -183,7 +220,11 @@ struct TempIndex(PathBuf);
 impl TempIndex {
     fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let name = format!("crust-index-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let name = format!(
+            "crust-index-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
         Self(std::env::temp_dir().join(name))
     }
 }
@@ -194,7 +235,12 @@ impl Drop for TempIndex {
     }
 }
 
-fn git(directory: &Path, index: Option<&Path>, arguments: &[&str], input: Option<&[u8]>) -> Result<String, String> {
+fn git(
+    directory: &Path,
+    index: Option<&Path>,
+    arguments: &[&str],
+    input: Option<&[u8]>,
+) -> Result<String, String> {
     let mut command = std::process::Command::new("git");
     command
         .current_dir(directory)
@@ -204,20 +250,34 @@ fn git(directory: &Path, index: Option<&Path>, arguments: &[&str], input: Option
         .env("GIT_AUTHOR_EMAIL", "crust@localhost")
         .env("GIT_COMMITTER_NAME", "Crust")
         .env("GIT_COMMITTER_EMAIL", "crust@localhost")
-        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", index);
     }
-    let mut child = command.spawn().map_err(|error| format!("could not run git: {error}"))?;
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("could not run git: {error}"))?;
     if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
-        stdin.write_all(input).map_err(|error| format!("git: {error}"))?;
+        stdin
+            .write_all(input)
+            .map_err(|error| format!("git: {error}"))?;
     }
-    let output = child.wait_with_output().map_err(|error| format!("git: {error}"))?;
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("git: {error}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if stderr.is_empty() { format!("git exited with {}", output.status) } else { stderr });
+        return Err(if stderr.is_empty() {
+            format!("git exited with {}", output.status)
+        } else {
+            stderr
+        });
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
@@ -231,7 +291,16 @@ pub(crate) fn diff_since(root: &Path, since: &str) -> Result<String, String> {
     git(
         root,
         None,
-        &["-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff", "--find-renames", since, &now],
+        &[
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--find-renames",
+            since,
+            &now,
+        ],
         None,
     )
 }
@@ -243,8 +312,14 @@ mod tests {
     #[test]
     fn names_refs_safely_and_stably() {
         let file = Path::new("/x/2026-12-02T10:00:00.000Z_ab12 cd.jsonl");
-        assert_eq!(session_prefix(file), "refs/pi-gpui/checkpoints/2026-12-02T10-00-00-000Z_ab12-cd/");
-        assert_eq!(session_prefix(Path::new("")), "refs/pi-gpui/checkpoints/session/");
+        assert_eq!(
+            session_prefix(file),
+            "refs/pi-gpui/checkpoints/2026-12-02T10-00-00-000Z_ab12-cd/"
+        );
+        assert_eq!(
+            session_prefix(Path::new("")),
+            "refs/pi-gpui/checkpoints/session/"
+        );
         assert_eq!(message_key("", 0), "cbf29ce484222325-0");
         assert_eq!(message_key("fix it", 2), message_key("fix it", 2));
         assert_ne!(message_key("fix it", 0), message_key("fix it", 1));
@@ -265,7 +340,8 @@ mod tests {
     /// Needs git on PATH.
     #[test]
     fn restores_files_and_keeps_ignored_ones() {
-        let root = std::env::temp_dir().join(format!("crust-checkpoint-test-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("crust-checkpoint-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         git(&root, None, &["init", "--quiet"], None).unwrap();
@@ -286,7 +362,10 @@ mod tests {
 
         let checkpoint = snapshot(&root).unwrap().unwrap();
         save(&root, "refs/pi-gpui/checkpoints/t/k-0", &checkpoint).unwrap();
-        assert_eq!(list(&root, "refs/pi-gpui/checkpoints/t/"), HashSet::from(["refs/pi-gpui/checkpoints/t/k-0".to_string()]));
+        assert_eq!(
+            list(&root, "refs/pi-gpui/checkpoints/t/"),
+            HashSet::from(["refs/pi-gpui/checkpoints/t/k-0".to_string()])
+        );
 
         write("kept.txt", "two");
         fs::remove_file(root.join("removed.txt")).unwrap();
@@ -294,7 +373,8 @@ mod tests {
         write("debug.log", "ignored");
         assert_eq!(plan(&root, &checkpoint).unwrap().len(), 3);
 
-        let (changed, undo) = restore(&root, &checkpoint, "refs/pi-gpui/checkpoints/t/undo").unwrap();
+        let (changed, undo) =
+            restore(&root, &checkpoint, "refs/pi-gpui/checkpoints/t/undo").unwrap();
         assert_eq!(changed, 3);
         assert_eq!(read("kept.txt").as_deref(), Some("one"));
         assert_eq!(read("removed.txt").as_deref(), Some("bye"));
@@ -302,7 +382,10 @@ mod tests {
         assert!(!root.join("new").exists());
         assert_eq!(read("debug.log").as_deref(), Some("ignored"));
         assert!(root.join(".git/HEAD").exists());
-        assert_eq!(git(&root, None, &["diff", "--cached", "--name-only"], None).unwrap(), staged);
+        assert_eq!(
+            git(&root, None, &["diff", "--cached", "--name-only"], None).unwrap(),
+            staged
+        );
         assert!(diff_since(&root, &checkpoint).unwrap().is_empty());
 
         restore(&root, &undo, "refs/pi-gpui/checkpoints/t/undo").unwrap();

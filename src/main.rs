@@ -14,11 +14,11 @@ mod keys;
 mod markdown;
 mod open_url;
 mod pi;
-mod px0;
 mod pi_auth;
 mod pi_updates;
 mod platform;
 mod plugins;
+mod px0;
 mod selectable;
 mod session_links;
 mod session_search;
@@ -26,8 +26,8 @@ mod sessions;
 mod settings;
 #[cfg(not(target_os = "macos"))]
 mod single_instance;
-mod text_input;
 mod terminal;
+mod text_input;
 mod ui;
 mod updater;
 mod window_frame;
@@ -38,8 +38,8 @@ use std::path::PathBuf;
 use futures::StreamExt;
 
 use gpui::{
-    App, Bounds, Focusable, KeyBinding, Menu, MenuItem, OsAction, SystemMenuType,
-    TitlebarOptions, WindowBounds, WindowOptions, actions, point, prelude::*, px, size,
+    App, Bounds, Focusable, KeyBinding, Menu, MenuItem, OsAction, SystemMenuType, TitlebarOptions,
+    WindowBounds, WindowOptions, actions, point, prelude::*, px, size,
 };
 
 use crate::hub::HubView;
