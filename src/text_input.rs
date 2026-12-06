@@ -13,14 +13,16 @@ use std::time::{Duration, Instant};
 use gpui::{
     App, AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
-    KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
-    Pixels, Point, ScrollHandle, SharedString, Style, TextAlign, TextRun, UTF16Selection,
-    UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px, relative, size,
+    KeyBinding, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PaintQuad, Pixels, Point, ScrollHandle, SharedString, Style, TextAlign, TextRun,
+    UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px,
+    relative, size,
 };
 use unicode_segmentation::*;
 
 use crate::attachments::{self, Attachment, AttachmentKind};
 use crate::ui::ActiveTheme as _;
+use crate::ui::{Color, Label, LabelSize, h_flex, v_flex};
 
 pub const KEY_CONTEXT: &str = "TextInput";
 const LINE_HEIGHT: f32 = 22.;
@@ -345,6 +347,8 @@ pub struct TextInput {
     /// Painted chip rectangles (window coordinates) and their attachment.
     chip_bounds: Vec<(Bounds<Pixels>, usize)>,
     hovered_chip: Option<usize>,
+    /// Where the right-click menu is open, in window coordinates.
+    context_menu: Option<Point<Pixels>>,
 }
 
 impl TextInput {
@@ -374,6 +378,7 @@ impl TextInput {
             attachments: Vec::new(),
             chip_bounds: Vec::new(),
             hovered_chip: None,
+            context_menu: None,
         }
     }
 
@@ -1117,6 +1122,7 @@ impl TextInput {
     }
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
         let offset = self.index_for_mouse_position(event.position);
         self.goal_x = None;
         match event.click_count {
@@ -1138,6 +1144,33 @@ impl TextInput {
             }
         }
         cx.notify();
+    }
+
+    /// A right click opens the clipboard menu; it keeps a selection, or moves
+    /// the caret to the click.
+    fn on_right_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        let offset = self.index_for_mouse_position(event.position);
+        if !self.selected_range.contains(&offset) {
+            self.select_range(offset..offset, false);
+        }
+        self.context_menu = Some(event.position);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            if event.keystroke.key == "escape" {
+                cx.stop_propagation();
+            }
+            cx.notify();
+        }
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
@@ -1713,6 +1746,100 @@ impl TextInput {
     }
 }
 
+impl TextInput {
+    /// Cut, copy, paste and select all for a right click, like the system's
+    /// text menu: masking and an empty clipboard simply make an item do nothing.
+    fn render_context_menu(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let position = self.context_menu?;
+        let colors = cx.theme().colors.clone();
+        let item = |id: &'static str, label: &'static str, keys: &'static str, enabled: bool| {
+            h_flex()
+                .id(id)
+                .h(px(28.))
+                .px(px(8.))
+                .gap(px(16.))
+                .rounded(px(5.))
+                .when(enabled, |this| {
+                    this.cursor_pointer()
+                        .hover(|style| style.bg(colors.element_hover))
+                })
+                .child(Label::new(label).size(LabelSize::Small).color(if enabled {
+                    Color::Default
+                } else {
+                    Color::Placeholder
+                }))
+                .child(div().flex_1())
+                .child(
+                    Label::new(crate::keys::label(keys))
+                        .size(LabelSize::XSmall)
+                        .color(Color::Placeholder),
+                )
+        };
+        let can_copy = !self.selected_range.is_empty() && !self.masked;
+        let cut = item("text-menu-cut", "Cut", "⌘X", can_copy).on_click(cx.listener(
+            |this, _, window, cx| {
+                this.context_menu = None;
+                this.cut(&Cut, window, cx);
+                cx.notify();
+            },
+        ));
+        let copy = item("text-menu-copy", "Copy", "⌘C", can_copy).on_click(cx.listener(
+            |this, _, window, cx| {
+                this.context_menu = None;
+                this.copy(&Copy, window, cx);
+                cx.notify();
+            },
+        ));
+        let paste = item("text-menu-paste", "Paste", "⌘V", true).on_click(cx.listener(
+            |this, _, window, cx| {
+                this.context_menu = None;
+                this.paste(&Paste, window, cx);
+                cx.notify();
+            },
+        ));
+        let select_all = item(
+            "text-menu-select-all",
+            "Select All",
+            "⌘A",
+            !self.content.is_empty(),
+        )
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.context_menu = None;
+            this.select_all(&SelectAll, window, cx);
+            cx.notify();
+        }));
+        Some(
+            gpui::deferred(
+                gpui::anchored()
+                    .position(position)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(
+                        v_flex()
+                            .id("text-context-menu")
+                            .w(px(200.))
+                            .p(px(4.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(colors.border)
+                            .bg(colors.elevated_surface_background)
+                            .shadow_lg()
+                            .occlude()
+                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
+                                cx.notify();
+                            }))
+                            .child(cut)
+                            .child(copy)
+                            .child(paste)
+                            .child(select_all),
+                    ),
+            )
+            .with_priority(2)
+            .into_any_element(),
+        )
+    }
+}
+
 impl Render for TextInput {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let max_lines = if self.single_line && self.masked {
@@ -1723,6 +1850,7 @@ impl Render for TextInput {
             MAX_VISIBLE_LINES
         };
         let preview = self.render_chip_preview(cx);
+        let context_menu = self.render_context_menu(cx);
         div()
             .id("text-input")
             .flex()
@@ -1769,6 +1897,8 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::show_character_palette))
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -1790,6 +1920,8 @@ impl Render for TextInput {
                     .py(px(if self.single_line { 3. } else { 9. }))
                     .child(TextElement { input: cx.entity() }),
             )
+            // Last, so a click on the menu reaches the menu before the field.
+            .children(context_menu)
     }
 }
 
