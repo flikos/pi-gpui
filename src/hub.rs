@@ -312,6 +312,8 @@ enum UpdatePopover {
 struct SettingsPage {
     /// The section the left panel highlights and the main area shows.
     section: SettingsSection,
+    /// Scroll position of the theme cards in the Appearance section.
+    theme_scroll: ScrollHandle,
     ui_font: Entity<TextInput>,
     code_font: Entity<TextInput>,
     /// The chat width as the field shows it, e.g. "70%".

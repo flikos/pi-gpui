@@ -1,5 +1,7 @@
 //! The settings page and the pi setup it shows.
 
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
+
 use super::*;
 
 impl HubView {
@@ -308,6 +310,7 @@ impl HubView {
         if self.settings_page.is_none() {
             self.settings_page = Some(SettingsPage {
                 section: SettingsSection::default(),
+                theme_scroll: ScrollHandle::new(),
                 ui_font: text_field(settings.ui_font_family.clone(), ".SystemUIFont", cx),
                 code_font: text_field(settings.buffer_font_family.clone(), "JetBrains Mono NL", cx),
                 chat_width: text_field(
@@ -568,6 +571,7 @@ impl HubView {
 
         let row = |title: SharedString, description: SharedString, control: AnyElement| {
             h_flex()
+                .items_start()
                 // A control that no longer fits beside the text drops below it
                 // instead of running past the edge (a large ui_scale, a narrow page).
                 .flex_wrap()
@@ -779,13 +783,22 @@ impl HubView {
                 .into_any_element()
         };
 
+        let plugin_sections = self.plugins.read(cx).settings_sections();
+        let section = effective_settings_section(&page.section, &plugin_sections);
         let user_themes = cx.global::<settings::UserThemes>();
         let themes_directory = user_themes.directory.clone();
-        let theme_names: Vec<SharedString> = user_themes
-            .themes
-            .iter()
-            .map(|theme| theme.name.clone())
-            .collect();
+        // Only the Appearance section draws the cards, and deriving a theme's
+        // colors is the expensive part: skip it on every other section.
+        let themes: Vec<(SharedString, crate::ui::Theme)> =
+            if section == SettingsSection::Appearance {
+                user_themes
+                    .themes
+                    .iter()
+                    .map(|theme| (theme.name.clone(), theme.theme()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let theme_problems: Vec<String> = user_themes
             .theme_error
             .iter()
@@ -797,89 +810,156 @@ impl HubView {
                     .map(|error| format!("Theme not loaded: {error}")),
             )
             .collect();
-        let custom_chips =
-            (!theme_names.is_empty()).then(|| {
-                h_flex()
-                    .flex_wrap()
-                    .min_w(px(0.))
-                    // Room for a few theme names; the row width decides the rest,
-                    // so the buttons beside it always fit.
-                    .max_w(Settings::get(cx).scaled(320.))
-                    .p(px(2.))
-                    .gap(px(2.))
-                    .rounded(px(7.))
+        let theme_cards = (!themes.is_empty()).then(|| {
+            let card = |name: SharedString, theme: &crate::ui::Theme, cx: &mut Context<Self>| {
+                let selected = current.theme.eq_ignore_ascii_case(&name);
+                let dark = theme.is_dark();
+                let preview = &theme.colors;
+                let bar = |width: f32, color: gpui::Hsla, opacity: f32| {
+                    div()
+                        .w(px(width))
+                        .h(px(3.))
+                        .rounded_full()
+                        .bg(color)
+                        .opacity(opacity)
+                };
+                div()
+                    .id(ElementId::Name(format!("user-theme-{name}").into()))
+                    .w(px(200.))
+                    .h(px(58.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(8.))
+                    .rounded(px(8.))
                     .border_1()
-                    .border_color(colors.border_variant)
-                    .bg(colors.element_background)
-                    .children(theme_names.into_iter().map(|name| {
-                        let selected = current.theme.eq_ignore_ascii_case(&name);
+                    .cursor_pointer()
+                    .when(selected, |this| {
+                        this.border_color(colors.text_accent)
+                            .bg(colors.ghost_element_selected)
+                    })
+                    .when(!selected, |this| {
+                        this.border_color(colors.border_variant)
+                            .hover(|style| style.bg(colors.ghost_element_hover))
+                    })
+                    .on_click({
+                        let name = name.clone();
+                        cx.listener(move |_, _, _, cx| {
+                            settings::set(cx, "theme", json!(name.to_string()));
+                        })
+                    })
+                    .child(
                         div()
-                            .id(ElementId::Name(format!("user-theme-{name}").into()))
-                            .h(px(24.))
-                            .px(px(10.))
-                            .flex()
-                            .items_center()
+                            .flex_none()
+                            .w(px(40.))
+                            .h(px(42.))
                             .rounded(px(5.))
                             .border_1()
-                            .cursor_pointer()
-                            .when(selected, |this| {
-                                this.bg(colors.elevated_surface_background)
-                                    .border_color(colors.border)
-                            })
-                            .when(!selected, |this| {
-                                this.border_color(gpui::transparent_black())
-                                    .hover(|style| style.bg(colors.ghost_element_hover))
-                            })
-                            .on_click({
-                                let name = name.clone();
-                                cx.listener(move |_, _, _, cx| {
-                                    settings::set(cx, "theme", json!(name.to_string()));
-                                })
-                            })
-                            .child(div().min_w(px(0.)).child(
-                                Label::new(name).size(LabelSize::Small).truncate().color(
-                                    if selected {
-                                        Color::Default
-                                    } else {
-                                        Color::Muted
-                                    },
-                                ),
-                            ))
-                    }))
-            });
-        let custom_control = h_flex()
-            .flex_wrap()
-            .justify_end()
-            .min_w(px(0.))
-            .max_w(gpui::relative(1.))
-            .gap(px(6.))
-            .children(custom_chips)
+                            .border_color(preview.border_variant)
+                            .bg(preview.editor_background)
+                            .p(px(6.))
+                            .child(
+                                v_flex()
+                                    .gap(px(3.))
+                                    .child(bar(22., preview.text, 0.65))
+                                    .child(bar(16., preview.text, 0.45))
+                                    .child(bar(20., preview.text, 0.45))
+                                    .child(
+                                        div()
+                                            .w(px(4.))
+                                            .h(px(4.))
+                                            .rounded_full()
+                                            .bg(preview.text_accent),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap(px(1.))
+                            .child(
+                                Label::new(name)
+                                    .size(LabelSize::Small)
+                                    .truncate()
+                                    .color(Color::Default),
+                            )
+                            .child(
+                                Label::new(if dark { "Dark" } else { "Light" })
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted),
+                            ),
+                    )
+                    .when(selected, |this| {
+                        this.child(
+                            Icon::new(IconName::Check)
+                                .size(IconSize::XSmall)
+                                .color(Color::Accent),
+                        )
+                    })
+                    .into_any_element()
+            };
+            let mut rows: Vec<AnyElement> = Vec::new();
+            for pair in themes.chunks(2) {
+                let mut row = h_flex().gap(px(10.));
+                for (name, theme) in pair {
+                    row = row.child(card(name.clone(), theme, cx));
+                }
+                rows.push(row.into_any_element());
+            }
+            let list = v_flex()
+                .id("theme-cards")
+                .w(px(410.))
+                .max_h(px(190.))
+                .gap(px(8.))
+                .overflow_y_scroll()
+                .track_scroll(&page.theme_scroll)
+                .children(rows);
+            div()
+                .relative()
+                .w(px(410.))
+                .max_h(px(190.))
+                .child(list)
+                // Always visible: six of thirteen themes fit, and a hidden
+                // scrollbar reads as "this is all there is".
+                .child(Scrollbar::vertical(&page.theme_scroll).mode(ScrollbarMode::Always))
+        });
+        let custom_control = v_flex()
+            .w(px(410.))
+            .gap(px(8.))
+            .children(theme_cards)
             .child(
-                Button::new("new-theme", "New theme")
-                    .icon(IconName::Plus)
-                    .on_click(
-                        cx.listener(|this, _, _, cx| match settings::create_theme_file() {
-                            Ok((path, name)) => {
-                                settings::set(cx, "theme", json!(name));
-                                open_in_editor(&path);
-                            }
-                            Err(error) => {
-                                this.notice = Some((
-                                    format!("Could not create a theme: {error}"),
-                                    Color::Warning,
-                                ));
-                                cx.notify();
-                            }
-                        }),
+                h_flex()
+                    .justify_end()
+                    .gap(px(6.))
+                    .child(
+                        Button::new("new-theme", "New theme")
+                            .icon(IconName::Plus)
+                            .on_click(cx.listener(
+                                |this, _, _, cx| match settings::create_theme_file() {
+                                    Ok((path, name)) => {
+                                        settings::set(cx, "theme", json!(name));
+                                        open_in_editor(&path);
+                                    }
+                                    Err(error) => {
+                                        this.notice = Some((
+                                            format!("Could not create a theme: {error}"),
+                                            Color::Warning,
+                                        ));
+                                        cx.notify();
+                                    }
+                                },
+                            )),
+                    )
+                    .child(
+                        IconButton::new("open-themes-folder", IconName::FolderOpen)
+                            .tooltip(Tooltip::text("Open the themes folder"))
+                            .on_click(move |_, _, _| {
+                                std::fs::create_dir_all(&themes_directory).ok();
+                                platform::reveal_in_file_manager(&themes_directory);
+                            }),
                     ),
-            )
-            .child(
-                IconButton::new("open-themes-folder", IconName::FolderOpen)
-                    .tooltip(Tooltip::text("Open the themes folder"))
-                    .on_click(move |_, _, _| {
-                        std::fs::create_dir_all(&themes_directory).ok();
-                        platform::reveal_in_file_manager(&themes_directory);
-                    }),
             )
             .into_any_element();
         let themes_label = store::display_path(&settings::themes_directory());
@@ -991,8 +1071,6 @@ impl HubView {
                 .into_any_element()
         };
 
-        let plugin_sections = self.plugins.read(cx).settings_sections();
-        let section = effective_settings_section(&page.section, &plugin_sections);
         let (section_title, section_description): (SharedString, SharedString) = match &section {
             SettingsSection::Providers => (
                 "Model providers".into(),
