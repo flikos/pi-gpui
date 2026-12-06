@@ -2958,6 +2958,13 @@ impl HubView {
             return;
         };
         let workspace = chat.read(cx).workspace().to_path_buf();
+        // A page is worth seeing rather than editing.
+        if crate::browser::is_page(&path) {
+            self.show_panel(PanelKind::Browser, cx);
+            self.browser
+                .update(cx, |browser, cx| browser.open_file(&path, window, cx));
+            return;
+        }
         self.file_view
             .update(cx, |view, cx| view.open(&workspace, path, window, cx));
         self.show_panel(PanelKind::File, cx);

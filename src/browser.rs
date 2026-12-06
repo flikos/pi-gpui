@@ -41,6 +41,19 @@ impl BrowserView {
         cx.notify();
     }
 
+    /// Loads a local page. WebKit wants the folder it may read along with the
+    /// file, or a `file:` request shows nothing.
+    pub fn open_file(&mut self, path: &std::path::Path, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = Some(path.display().to_string().into());
+        #[cfg(target_os = "macos")]
+        if let Some(web) = self.web(window) {
+            web.load_file(path);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (path, window);
+        cx.notify();
+    }
+
     /// Loads `url`: `file:`, `http:` or `data:`.
     pub fn open(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.page = Some(url.to_string().into());
@@ -80,6 +93,13 @@ impl BrowserView {
         }
         self.web.clone()
     }
+}
+
+/// Files the browser panel shows instead of the code view.
+pub fn is_page(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
 }
 
 /// Shown before anything is opened, so the panel is never a blank rectangle.
@@ -234,6 +254,44 @@ mod webkit {
             }
         }
 
+        /// A local file, with its folder as the read root, so the page can pull
+        /// in the styles and images that sit next to it.
+        pub fn load_file(&self, path: &std::path::Path) {
+            let Some(folder) = path.parent() else {
+                return;
+            };
+            let Ok(file) = CString::new(path.to_string_lossy().as_bytes()) else {
+                return;
+            };
+            let Ok(root) = CString::new(folder.to_string_lossy().as_bytes()) else {
+                return;
+            };
+            // SAFETY: as in `attach`.
+            unsafe {
+                let file_url = Self::file_url(&file);
+                let root_url = Self::file_url(&root);
+                if file_url.is_null() || root_url.is_null() {
+                    return;
+                }
+                // The URLs are autoreleased: releasing them here frees them
+                // twice and takes the app down.
+                let _: () = msg_send![self.web, loadFileURL: file_url allowingReadAccessToURL: root_url];
+            }
+        }
+
+        /// An autoreleased `NSURL` for a filesystem path.
+        unsafe fn file_url(path: &CString) -> *mut Object {
+            let text: *mut Object = msg_send![class!(NSString), alloc];
+            let text: *mut Object = msg_send![text, initWithBytes: path.as_ptr()
+                length: path.as_bytes().len() encoding: 4u64];
+            if text.is_null() {
+                return std::ptr::null_mut();
+            }
+            let url: *mut Object = msg_send![class!(NSURL), fileURLWithPath: text];
+            let _: () = msg_send![text, release];
+            url
+        }
+
         /// Loads `html` as the page: `baseURL:` is empty, so the page has no
         /// folder of its own to resolve links against yet.
         pub fn load_html(&self, html: &str) {
@@ -293,5 +351,19 @@ mod webkit {
                 libc::dlopen(path.as_ptr(), libc::RTLD_LAZY);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_page;
+    use std::path::Path;
+
+    #[test]
+    fn pages_go_to_the_browser_and_other_files_do_not() {
+        assert!(is_page(Path::new("/repo/index.html")));
+        assert!(is_page(Path::new("/repo/ARCHITECTURE.HTM")));
+        assert!(!is_page(Path::new("/repo/src/main.rs")));
+        assert!(!is_page(Path::new("/repo/html")));
     }
 }
