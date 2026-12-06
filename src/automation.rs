@@ -93,14 +93,14 @@ async fn run(line: &str, window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<(
                 dispatch_key(window, typed(character), cx).await?;
             }
         }
-        "click" | "move" => {
+        "click" | "rightclick" | "move" => {
             let (x, y) = parse_point(rest)?;
             let target =
                 update(window, cx, |window, _| native_window(window))?.ok_or("no native window")?;
-            let events: &[MouseEvent] = if name == "click" {
-                &[MouseEvent::Move, MouseEvent::Down, MouseEvent::Up]
-            } else {
-                &[MouseEvent::Move]
+            let events: &[MouseEvent] = match name {
+                "click" => &[MouseEvent::Move, MouseEvent::Down, MouseEvent::Up],
+                "rightclick" => &[MouseEvent::Move, MouseEvent::RightDown, MouseEvent::RightUp],
+                _ => &[MouseEvent::Move],
             };
             for event in events {
                 // SAFETY: as in `settle`.
@@ -252,6 +252,8 @@ enum MouseEvent {
     Drag,
     Down,
     Up,
+    RightDown,
+    RightUp,
 }
 
 #[repr(C)]
@@ -265,12 +267,20 @@ struct NSPoint {
 /// real pointer stays where it is.
 unsafe fn send_mouse(target: NativeWindow, event: MouseEvent, x: f64, y: f64) {
     // NSEventTypeMouseMoved, NSEventTypeLeftMouseDragged, NSEventTypeLeftMouseDown,
-    // NSEventTypeLeftMouseUp.
+    // NSEventTypeLeftMouseUp. A synthetic right click is Control+left, which
+    // gpui turns into MouseButton::Right as it does for a real one.
     let (kind, clicks): (usize, isize) = match event {
         MouseEvent::Move => (5, 0),
         MouseEvent::Drag => (6, 1),
         MouseEvent::Down => (1, 1),
         MouseEvent::Up => (2, 1),
+        MouseEvent::RightDown => (1, 1),
+        MouseEvent::RightUp => (2, 1),
+    };
+    // NSEventModifierFlagControl.
+    let modifiers = match event {
+        MouseEvent::RightDown | MouseEvent::RightUp => 1usize << 18,
+        _ => 0,
     };
     // AppKit counts from the bottom left corner.
     let location = NSPoint {
@@ -284,7 +294,7 @@ unsafe fn send_mouse(target: NativeWindow, event: MouseEvent, x: f64, y: f64) {
         let native: *mut Object = msg_send![class!(NSEvent),
             mouseEventWithType: kind
             location: location
-            modifierFlags: 0usize
+            modifierFlags: modifiers
             timestamp: timestamp
             windowNumber: target.number as isize
             context: nil
@@ -299,6 +309,8 @@ unsafe fn send_mouse(target: NativeWindow, event: MouseEvent, x: f64, y: f64) {
             MouseEvent::Drag => msg_send![target.view, mouseDragged: native],
             MouseEvent::Down => msg_send![target.view, mouseDown: native],
             MouseEvent::Up => msg_send![target.view, mouseUp: native],
+            MouseEvent::RightDown => msg_send![target.view, mouseDown: native],
+            MouseEvent::RightUp => msg_send![target.view, mouseUp: native],
         };
     }
 }

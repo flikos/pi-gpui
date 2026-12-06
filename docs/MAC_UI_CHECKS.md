@@ -34,6 +34,7 @@ Write the commands, one per line, to a temporary file and rename it to `command`
 | `key down space cmd-enter` | keystrokes, in gpui's notation |
 | `type some text` | typed character by character |
 | `click 640 400` | press and release the left button |
+| `rightclick 640 400` | press and release the right button |
 | `move 640 400` | move the pointer (hover) |
 | `drag 640 400 900 400` | press at one point, move to another with the button held, release |
 | `scroll 640 400 -200 0` | scroll at a point by `dx dy` points, like a trackpad: negative moves the content left or up |
@@ -58,5 +59,5 @@ ui 'click 520 731' 'type hello' 'key enter' 'wait 3000' 'shot /tmp/window.png'
 ## Limits
 
 - The app draws a frame after every command, because macOS stops the display link of a hidden window. Animations between commands are not captured.
-- Clicks and drags are plain left button presses: no right clicks or held modifiers.
+- Clicks, right clicks and drags use plain buttons: no held modifiers.
 - Native dialogs (the folder picker, confirmation prompts) are separate windows and are not in the picture.
