@@ -15,6 +15,18 @@ permissions:
   contents: read
 
 jobs:
+  extensions:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Test the pi extension
+        run: node --test extensions/pi-gpui-agent.test.mjs
+
   linux:
     strategy:
       fail-fast: false
