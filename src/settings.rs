@@ -84,6 +84,10 @@ const DEFAULT_FILE: &str = r#"// Pi GPUI settings.
   "verbosity": "balanced",       // "everything", "balanced" or "essentials": how much of pi's work the transcript shows
   "open_in": "",
 
+  // Desktop notifications for a finished run or a question from pi: "always",
+  // "background" (only while the window is not focused) or "off".
+  "notifications": "always",
+
   // The newest upstream release (bytesbay/pi-gpui) you looked at. This build
   // is a fork and only watches upstream: a newer release shows in the title
   // bar until it is marked as reviewed here.
@@ -119,6 +123,8 @@ pub struct Settings {
     pub upstream_reviewed: String,
     /// How much of pi's work the transcript shows.
     pub verbosity: String,
+    /// "always", "background" or "off": when a desktop notification shows.
+    pub notifications: String,
     /// Plugin settings: top-level `"<plugin id>.<key>"` values, checked
     /// against each plugin's declarations where they are used.
     pub plugin_values: serde_json::Map<String, Value>,
@@ -141,6 +147,7 @@ impl Default for Settings {
             open_in: String::new(),
             upstream_reviewed: String::new(),
             verbosity: "balanced".into(),
+            notifications: "always".into(),
             plugin_values: serde_json::Map::new(),
         }
     }
@@ -213,7 +220,18 @@ impl Settings {
                 .map(str::trim)
                 .unwrap_or_default()
                 .to_string(),
-            verbosity: choice(value, "verbosity", &["everything", "balanced", "essentials"], "balanced".to_string()),
+            verbosity: choice(
+                value,
+                "verbosity",
+                &["everything", "balanced", "essentials"],
+                "balanced".to_string(),
+            ),
+            notifications: choice(
+                value,
+                "notifications",
+                &["always", "background", "off"],
+                defaults.notifications,
+            ),
             upstream_reviewed: value["upstream_reviewed"]
                 .as_str()
                 .map(str::trim)
@@ -251,6 +269,16 @@ impl Settings {
     /// A fixed text size of the interface, scaled by `ui_scale`.
     pub fn scaled(&self, pixels: f32) -> gpui::Pixels {
         gpui::px(pixels * self.ui_scale)
+    }
+
+    /// Whether a desktop notification shows now: the setting, and whether the
+    /// window has the user's attention.
+    pub fn should_notify(&self, window_active: bool) -> bool {
+        match self.notifications.as_str() {
+            "off" => false,
+            "background" => !window_active,
+            _ => true,
+        }
     }
 }
 
@@ -832,6 +860,23 @@ mod tests {
             parse(r#"{ "agent_font_size": 14, "buffer_font_size": 12, "ui_scale": 1.5 }"#).unwrap();
         assert_eq!(settings.agent_text_size(), 21.);
         assert_eq!(settings.buffer_text_size(), 18.);
+    }
+
+    #[test]
+    fn notifications_follow_the_setting_and_the_focused_window() {
+        let parse_mode = |text: &str| parse(text).unwrap().notifications;
+        assert_eq!(parse_mode("{}"), "always");
+        assert_eq!(parse_mode(r#"{ "notifications": "off" }"#), "off");
+        // A typo is not a choice.
+        assert_eq!(parse_mode(r#"{ "notifications": "silent" }"#), "always");
+        let should = |mode: &str, active: bool| {
+            parse(&format!(r#"{{ "notifications": "{mode}" }}"#))
+                .unwrap()
+                .should_notify(active)
+        };
+        assert!(!should("off", false) && !should("off", true));
+        assert!(!should("background", true) && should("background", false));
+        assert!(should("always", true) && should("always", false));
     }
 
     #[test]

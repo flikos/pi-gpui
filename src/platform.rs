@@ -4,6 +4,11 @@
 // `objc` 0.2 macros probe a `cargo-clippy` feature that modern rustc flags.
 #![allow(unexpected_cfgs)]
 
+// UserNotifications: system notifications without AppleScript.
+#[cfg(target_os = "macos")]
+#[link(name = "UserNotifications", kind = "framework")]
+unsafe extern "C" {}
+
 use gpui::Window;
 
 /// Starts dragging the window from our custom title bar.
@@ -477,29 +482,115 @@ pub async fn pick_folders(prompt: &str) -> Result<Option<Vec<std::path::PathBuf>
     Ok(done_rx.await.unwrap_or(None))
 }
 
-/// A desktop notification, for a finished run or a question while the app is
-/// in the background.
+/// A desktop notification, for a finished run or a question from pi.
+///
+/// macOS posts it through UserNotifications (`request_notification_permission`
+/// asks for the grant first); Linux through the notification daemon.
+#[cfg(target_os = "macos")]
 pub fn notify(title: &str, body: &str) {
-    // macOS asks through AppleScript; Linux through the notification daemon.
-    let result = if cfg!(target_os = "macos") {
-        std::process::Command::new("osascript")
-            .args([
-                "-e",
-                "on run argv",
-                "-e",
-                "display notification (item 2 of argv) with title (item 1 of argv)",
-                "-e",
-                "end run",
-            ])
-            .args([title, body])
-            .spawn()
-            .map(drop)
-    } else {
-        std::process::Command::new("notify-send")
-            .args(["--app-name=pi-gpui", title, body])
-            .spawn()
-            .map(drop)
+    use std::ffi::CString;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use objc::runtime::Object;
+    use objc::{class, msg_send, sel, sel_impl};
+
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+
+    // Unbundled (a bare binary from `cargo run`) there is no bundle for the
+    // notification centre to attribute the banner to; messaging it throws.
+    if !in_app_bundle() {
+        return;
+    }
+    let (Ok(title), Ok(body), Ok(identifier)) = (
+        CString::new(title),
+        CString::new(body),
+        CString::new(format!("pi-gpui-{}", COUNT.fetch_add(1, Ordering::Relaxed))),
+    ) else {
+        return;
     };
+    // SAFETY: called on the main thread, inside AppKit's run loop. All messages
+    // are standard UserNotifications API; the objects a message returns
+    // autoreleased are never released by us, and `content` is ours to release.
+    unsafe {
+        let center: *mut Object =
+            msg_send![class!(UNUserNotificationCenter), currentNotificationCenter];
+        let string = |text: *const std::os::raw::c_char| -> *mut Object {
+            msg_send![class!(NSString), stringWithUTF8String: text]
+        };
+        let content: *mut Object = msg_send![class!(UNMutableNotificationContent), new];
+        if center.is_null() || content.is_null() {
+            return;
+        }
+        let _: () = msg_send![content, setTitle: string(title.as_ptr())];
+        let _: () = msg_send![content, setBody: string(body.as_ptr())];
+        let sound: *mut Object = msg_send![class!(UNNotificationSound), defaultSound];
+        let _: () = msg_send![content, setSound: sound];
+        let request: *mut Object = msg_send![class!(UNNotificationRequest),
+            requestWithIdentifier: string(identifier.as_ptr())
+            content: content
+            trigger: std::ptr::null_mut::<Object>()];
+        let _: () = msg_send![center,
+            addNotificationRequest: request
+            withCompletionHandler: std::ptr::null_mut::<Object>()];
+        let _: () = msg_send![content, release];
+    }
+}
+
+/// Asks for permission to post notifications. Call it once at startup, on the
+/// main thread: until macOS has the answer, notifications are dropped.
+#[cfg(target_os = "macos")]
+pub fn request_notification_permission() {
+    use block::ConcreteBlock;
+
+    use objc::runtime::Object;
+    use objc::{class, msg_send, sel, sel_impl};
+
+    /// Alert, sound and badge.
+    const OPTIONS: usize = 7;
+
+    if !in_app_bundle() {
+        return;
+    }
+    // SAFETY: standard UserNotifications call from the main thread; the block
+    // is copied to the heap and owned by the call.
+    unsafe {
+        let center: *mut Object =
+            msg_send![class!(UNUserNotificationCenter), currentNotificationCenter];
+        if center.is_null() {
+            return;
+        }
+        let handler = ConcreteBlock::new(|_granted: objc::runtime::BOOL, _error: *mut Object| {});
+        let handler = handler.copy();
+        let _: () = msg_send![center,
+            requestAuthorizationWithOptions: OPTIONS
+            completionHandler: &*handler];
+    }
+}
+
+/// Whether macOS has a bundle to name in a notification. A bare binary has
+/// none, and the notification centre refuses to work without one.
+#[cfg(target_os = "macos")]
+fn in_app_bundle() -> bool {
+    use objc::runtime::Object;
+    use objc::{class, msg_send, sel, sel_impl};
+
+    // SAFETY: standard Foundation call; the results are checked.
+    unsafe {
+        let bundle: *mut Object = msg_send![class!(NSBundle), mainBundle];
+        if bundle.is_null() {
+            return false;
+        }
+        let identifier: *mut Object = msg_send![bundle, bundleIdentifier];
+        !identifier.is_null()
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn notify(title: &str, body: &str) {
+    let result = std::process::Command::new("notify-send")
+        .args(["--app-name=pi-gpui", title, body])
+        .spawn()
+        .map(drop);
     if let Err(error) = result {
         eprintln!("pi-gpui: could not show a notification: {error}");
     }

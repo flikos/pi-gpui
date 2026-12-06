@@ -442,7 +442,8 @@ pub struct HubView {
     /// shows a success dot until the chat is shown.
     unread: HashSet<gpui::EntityId>,
     session_menu: Option<SessionMenu>,
-    /// Whether the window has focus: notifications only when it does not.
+    /// Whether the window has focus: the `background` notifications setting
+    /// reads it.
     window_active: bool,
     /// The run each chat was last announced for (`ChatView::runs`), so a
     /// finished run is announced once even when pi settles again.
@@ -1906,7 +1907,7 @@ impl HubView {
             ChatEvent::NeedsInput(question) => {
                 self.needs_input.insert(chat.entity_id());
                 cx.notify();
-                if !self.window_active {
+                if settings::Settings::get(cx).should_notify(self.window_active) {
                     let title = format!("pi needs you · {}", chat.read(cx).title());
                     crate::platform::notify(&title, question);
                 }
@@ -1920,7 +1921,7 @@ impl HubView {
                 // Once per run: pi can settle again (title update) before the
                 // next run starts.
                 let run = chat.read(cx).runs();
-                if !self.window_active
+                if settings::Settings::get(cx).should_notify(self.window_active)
                     && !chat.read(cx).is_running()
                     && self.notified.insert(chat.entity_id(), run) != Some(run)
                 {

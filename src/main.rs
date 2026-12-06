@@ -137,6 +137,8 @@ fn main() {
         });
         cx.on_action(|_: &Quit, cx| cx.quit());
         updater::AutoUpdater::init(cx);
+        #[cfg(target_os = "macos")]
+        platform::request_notification_permission();
         highlight::preload();
         cx.on_action(|_: &CheckForUpdates, cx| {
             updater::AutoUpdater::global(cx).update(cx, |updater, cx| updater.check(true, cx));
