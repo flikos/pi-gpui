@@ -1519,6 +1519,7 @@ impl Render for ChatView {
                     .size_full(),
                 )
                 .child(Scrollbar::vertical(&self.list_state))
+                .when_some(self.render_stages(cx), |this, stages| this.child(stages))
                 .into_any_element()
         };
 

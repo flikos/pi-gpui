@@ -17,6 +17,7 @@ mod plugin_view;
 mod remote;
 mod render;
 mod slash;
+mod stages;
 mod stash;
 mod transcript;
 mod tree;
@@ -489,6 +490,11 @@ pub struct ChatView {
     /// pi's records turned into rows; the reducer itself is `transcript`.
     transcript: Transcript,
     list_state: ListState,
+    /// The stage column's list of questions is open under the pointer.
+    stages_open: bool,
+    stages_scroll: ScrollHandle,
+    /// Closes the list a moment after the pointer leaves it.
+    stages_close: Option<Task<()>>,
     next_request_id: u64,
     composer: Entity<TextInput>,
     focus_handle: FocusHandle,
@@ -690,6 +696,9 @@ impl ChatView {
             picker_closed_at: None,
             transcript: Transcript::default(),
             list_state: ListState::new(0, ListAlignment::Bottom, px(LIST_OVERDRAW)),
+            stages_open: false,
+            stages_scroll: ScrollHandle::default(),
+            stages_close: None,
             next_request_id: 0,
             composer,
             focus_handle,
