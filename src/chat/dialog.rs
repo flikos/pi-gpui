@@ -379,10 +379,11 @@ impl ChatView {
         let Some(dialog) = self.dialog.take() else {
             return;
         };
+        let placeholder = self.composer_placeholder();
         if let Some(Row::Dialog(row)) = self.transcript.rows.get_mut(dialog.row) {
             if row.kind.uses_composer() {
                 self.composer.update(cx, |composer, cx| {
-                    composer.set_placeholder(COMPOSER_PLACEHOLDER, cx)
+                    composer.set_placeholder(placeholder.clone(), cx)
                 });
             }
             row.state = state;

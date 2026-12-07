@@ -1121,7 +1121,11 @@ impl HubView {
                 self.needs_input.insert(chat.entity_id());
                 cx.notify();
                 if settings::Settings::get(cx).should_notify(self.window_active) {
-                    let title = format!("pi needs you · {}", chat.read(cx).title());
+                    let title = format!(
+                        "{} needs you · {}",
+                        chat.read(cx).agent_label(),
+                        chat.read(cx).title()
+                    );
                     crate::platform::notify(&title, question);
                 }
             }
@@ -1138,7 +1142,10 @@ impl HubView {
                     && !chat.read(cx).is_running()
                     && self.notified.insert(chat.entity_id(), run) != Some(run)
                 {
-                    crate::platform::notify("pi is done", &chat.read(cx).title());
+                    crate::platform::notify(
+                        &format!("{} is done", chat.read(cx).agent_label()),
+                        &chat.read(cx).title(),
+                    );
                 }
             }
             ChatEvent::Settled => {

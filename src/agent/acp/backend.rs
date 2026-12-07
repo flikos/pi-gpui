@@ -22,7 +22,9 @@ use serde_json::{Value, json};
 
 use super::client::{ConnectionProfile, InitializeResult, initialize_params};
 use super::transport::{AcpError, PERMISSION_METHOD, RpcError, ServerRequest, Transport};
-use crate::agent::{AgentBackend, AgentEvent, PermissionOption, PermissionRequest, Spawned};
+use crate::agent::{
+    AgentBackend, AgentCapabilities, AgentEvent, PermissionOption, PermissionRequest, Spawned,
+};
 use crate::attachments;
 
 /// Capacity of the worker → UI queue. The UI slowing down blocks the worker,
@@ -41,8 +43,21 @@ const IDLE_SLICE: Duration = Duration::from_millis(100);
 /// The ACP backend: a handle to its worker thread.
 pub struct AcpBackend {
     commands: std_mpsc::Sender<Value>,
-    stop: Arc<AtomicBool>,
+    shared: Arc<Shared>,
     label: String,
+}
+
+/// What the handle and the worker share: the stop signal and whether the
+/// agent advertised session modes (the chat may then show a mode control).
+struct Shared {
+    stop: AtomicBool,
+    modes: AtomicBool,
+}
+
+impl Shared {
+    fn modes(&self) -> bool {
+        self.modes.load(Ordering::Relaxed)
+    }
 }
 
 impl AgentBackend for AcpBackend {
@@ -56,14 +71,17 @@ impl AgentBackend for AcpBackend {
         false
     }
 
-    fn label(&self) -> &str {
-        &self.label
+    fn capabilities(&self) -> AgentCapabilities {
+        AgentCapabilities {
+            thinking_level: self.shared.modes(),
+            ..AgentCapabilities::NONE
+        }
     }
 }
 
 impl Drop for AcpBackend {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.shared.stop.store(true, Ordering::Relaxed);
         // Wake a worker parked in its poll; a full queue is not possible
         // because this channel is unbounded.
         let _ = self.commands.send(json!({ "type": "__stop" }));
@@ -85,8 +103,11 @@ pub fn spawn(
     let transport = Transport::spawn(&mut command)?;
     let (sender, receiver) = futures_mpsc::channel(EVENT_QUEUE_CAPACITY);
     let (commands, command_receiver) = std_mpsc::channel();
-    let stop = Arc::new(AtomicBool::new(false));
-    let worker_stop = stop.clone();
+    let shared = Arc::new(Shared {
+        stop: AtomicBool::new(false),
+        modes: AtomicBool::new(false),
+    });
+    let worker_shared = shared.clone();
     let worker_label = label.clone();
     let workspace = workspace.to_path_buf();
     thread::spawn(move || {
@@ -94,7 +115,7 @@ pub fn spawn(
             transport,
             command_receiver,
             sender,
-            worker_stop,
+            worker_shared,
             worker_label,
             workspace,
             session,
@@ -103,7 +124,7 @@ pub fn spawn(
     Ok((
         Box::new(AcpBackend {
             commands,
-            stop,
+            shared,
             label,
         }),
         receiver,
@@ -272,7 +293,7 @@ fn run_worker(
     mut transport: Transport,
     commands: std_mpsc::Receiver<Value>,
     sender: futures_mpsc::Sender<AgentEvent>,
-    stop: Arc<AtomicBool>,
+    shared: Arc<Shared>,
     label: String,
     workspace: std::path::PathBuf,
     requested_session: Option<String>,
@@ -296,9 +317,13 @@ fn run_worker(
     let Opened {
         session_id,
         capabilities,
+        modes: advertises_modes,
         replay,
         notice,
     } = opened;
+    if advertises_modes {
+        shared.modes.store(true, Ordering::Relaxed);
+    }
     let close_supported = capabilities.session_capabilities.close;
     if let Some(notice) = notice
         && !events.send(AgentEvent::Notice(notice))
@@ -318,6 +343,15 @@ fn run_worker(
         finish_connection(transport, &session_id, close_supported);
         return;
     }
+    if advertises_modes
+        && !events.send(AgentEvent::Capabilities(AgentCapabilities {
+            thinking_level: true,
+            ..AgentCapabilities::NONE
+        }))
+    {
+        finish_connection(transport, &session_id, close_supported);
+        return;
+    }
     let mut mapper = UpdateMapper::new(session_id.clone());
     let mut queue: VecDeque<String> = VecDeque::new();
     let mut permissions = PermissionQueue::default();
@@ -325,7 +359,7 @@ fn run_worker(
     let mut exit: Option<(Option<std::process::ExitStatus>, String)> = None;
 
     'worker: loop {
-        if stop.load(Ordering::Relaxed) {
+        if shared.stop.load(Ordering::Relaxed) {
             cancel_permissions(&mut transport, &mut permissions, &mut events);
             break;
         }
@@ -539,6 +573,9 @@ fn finish_connection(mut transport: Transport, session_id: &str, close: bool) ->
 struct Opened {
     session_id: String,
     capabilities: InitializeResult,
+    /// The session advertised modes (`availableModes`), so the chat may show
+    /// a mode or thinking control.
+    modes: bool,
     replay: Vec<AgentEvent>,
     /// Set when the requested session could not be loaded and a new one was
     /// started instead; the notice says why.
@@ -568,11 +605,12 @@ fn handshake(
         mapper.begin_replay();
         let mut replay = Vec::new();
         match load_session(transport, workspace, session_id, &mut mapper, &mut replay) {
-            Ok(()) => {
+            Ok(modes) => {
                 replay.extend(mapper.finish_replay());
                 return Ok(Opened {
                     session_id: session_id.to_string(),
                     capabilities,
+                    modes,
                     replay,
                     notice: None,
                 });
@@ -586,10 +624,11 @@ fn handshake(
             }
         }
     }
-    let session_id = new_session(transport, label, workspace, &cancelled)?;
+    let (session_id, modes) = new_session(transport, label, workspace, &cancelled)?;
     Ok(Opened {
         session_id,
         capabilities,
+        modes,
         replay: Vec::new(),
         notice,
     })
@@ -603,7 +642,7 @@ fn load_session(
     session_id: &str,
     mapper: &mut UpdateMapper,
     replay: &mut Vec<AgentEvent>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let (request_id, mut response) = transport
         .begin(
             "session/load",
@@ -617,7 +656,7 @@ fn load_session(
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     loop {
         match response.try_recv() {
-            Ok(Some(Ok(_))) => return Ok(()),
+            Ok(Some(Ok(result))) => return Ok(advertises_modes(&result)),
             Ok(Some(Err(error))) => return Err(rpc_error_message(&error.error)),
             Ok(None) => {}
             Err(_) => return Err("the agent dropped the session/load request".to_string()),
@@ -654,7 +693,7 @@ fn new_session(
     label: &str,
     workspace: &Path,
     cancelled: &AtomicBool,
-) -> Result<String, String> {
+) -> Result<(String, bool), String> {
     let result = transport
         .request(
             "session/new",
@@ -671,7 +710,14 @@ fn new_session(
         .filter(|id| !id.is_empty())
         .ok_or_else(|| format!("{label} did not return a session id"))?
         .to_string();
-    Ok(session_id)
+    Ok((session_id, advertises_modes(&result)))
+}
+
+/// Whether a `session/new` or `session/load` answer offers modes to switch.
+fn advertises_modes(result: &Value) -> bool {
+    result["modes"]["availableModes"]
+        .as_array()
+        .is_some_and(|modes| !modes.is_empty())
 }
 
 fn describe_exit(error: AcpError) -> (Option<std::process::ExitStatus>, String) {
@@ -1409,6 +1455,17 @@ mod tests {
             "title": "shell · echo hello",
             "rawInput": { "command": "echo hello" },
         })
+    }
+
+    #[test]
+    fn only_a_session_with_modes_turns_on_the_thinking_control() {
+        assert!(!advertises_modes(&json!({})));
+        assert!(!advertises_modes(
+            &json!({ "modes": { "availableModes": [] } })
+        ));
+        assert!(advertises_modes(&json!({
+            "modes": { "availableModes": [{ "id": "auto", "name": "Auto" }] }
+        })));
     }
 
     fn temp_image() -> std::path::PathBuf {

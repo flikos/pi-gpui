@@ -279,6 +279,11 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // pi-only commands stay out of reach on an ACP agent: without a
+        // built-in they go to the agent as a prompt, as its own commands do.
+        if slash::pi_only(name) && !self.capabilities.pi_commands {
+            return false;
+        }
         let previous_len = self.transcript.rows.len();
         match name {
             "compact" => self.start_compaction(arguments),
@@ -338,7 +343,8 @@ impl ChatView {
     }
 
     pub(super) fn can_compact(&self) -> bool {
-        matches!(self.connection, Connection::Ready(_))
+        self.capabilities.compact
+            && matches!(self.connection, Connection::Ready(_))
             && !self.transcript.compacting
             && !self.is_running()
             && !self.loading_history
@@ -346,7 +352,7 @@ impl ChatView {
     }
 
     pub(super) fn start_compaction(&mut self, instructions: &str) {
-        if self.transcript.compacting {
+        if !self.capabilities.compact || self.transcript.compacting {
             return;
         }
         if self.is_running() || self.loading_history {

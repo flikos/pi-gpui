@@ -33,10 +33,13 @@ impl ChatView {
                         .child(Label::new(message).size(LabelSize::Small))
                         .child(
                             h_flex().child(
-                                Button::new("restart-pi", "Restart pi")
-                                    .icon(IconName::Refresh)
-                                    .style(ButtonStyle::Filled)
-                                    .on_click(cx.listener(|this, _, _, cx| this.start_process(cx))),
+                                Button::new(
+                                    "restart-agent",
+                                    format!("Restart {}", self.agent_label()),
+                                )
+                                .icon(IconName::Refresh)
+                                .style(ButtonStyle::Filled)
+                                .on_click(cx.listener(|this, _, _, cx| this.start_process(cx))),
                             ),
                         ),
                 )
@@ -770,6 +773,7 @@ impl ChatView {
         };
 
         let current_level = self.thinking_level.clone().unwrap_or_default();
+        let show_thinking = self.capabilities.thinking_level && self.thinking_levels.len() > 1;
         v_flex()
             .id("model-picker")
             .key_context(MODEL_PICKER_CONTEXT)
@@ -799,7 +803,7 @@ impl ChatView {
                     .child(picker.filter.clone()),
             )
             .child(body)
-            .when(self.thinking_levels.len() > 1, |this| {
+            .when(show_thinking, |this| {
                 this.child(
                     h_flex()
                         .flex_wrap()
@@ -1199,7 +1203,9 @@ impl ChatView {
 
         let actions = h_flex()
             .gap(px(4.))
-            .children(plugin_buttons)
+            .when(self.capabilities.plugins, |this| {
+                this.children(plugin_buttons)
+            })
             .when(self.transcript.running, |this| {
                 this.child(
                     IconButton::new("stop-run", IconName::Stop)
@@ -1281,30 +1287,38 @@ impl ChatView {
                                             .flex_1()
                                             .min_w(px(0.))
                                             .gap(px(2.))
-                                            .children(self.render_mode_switch(cx))
-                                            .child(self.render_experience_chip(cx))
-                                            .child(self.render_model_chip(cx))
-                                            .child(self.render_permission_chip(cx))
+                                            // Permission modes and the pi
+                                            // experience are pi's own.
+                                            .when(!self.is_acp(), |this| {
+                                                this.children(self.render_mode_switch(cx))
+                                                    .child(self.render_experience_chip(cx))
+                                                    .child(self.render_permission_chip(cx))
+                                            })
+                                            .when(self.capabilities.model_selection, |this| {
+                                                this.child(self.render_model_chip(cx))
+                                            })
                                             .children(self.render_usage_ring(cx))
                                             .when_some(
                                                 self.render_stash_button(cx),
                                                 |this, button| this.child(button),
                                             )
-                                            .child(
-                                                IconButton::new("compact", IconName::Compact)
-                                                    .icon_size(IconSize::Small)
-                                                    .disabled(!self.can_compact())
-                                                    .loading(self.transcript.compacting)
-                                                    .tooltip(Tooltip::with_keys(
-                                                        "Compact context",
-                                                        "⌘⇧C",
-                                                    ))
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.compact(&Compact, window, cx)
-                                                        },
-                                                    )),
-                                            ),
+                                            .when(self.capabilities.compact, |this| {
+                                                this.child(
+                                                    IconButton::new("compact", IconName::Compact)
+                                                        .icon_size(IconSize::Small)
+                                                        .disabled(!self.can_compact())
+                                                        .loading(self.transcript.compacting)
+                                                        .tooltip(Tooltip::with_keys(
+                                                            "Compact context",
+                                                            "⌘⇧C",
+                                                        ))
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.compact(&Compact, window, cx)
+                                                            },
+                                                        )),
+                                                )
+                                            }),
                                     )
                                     .child(actions),
                             ),
@@ -1493,9 +1507,12 @@ impl Render for ChatView {
                     )
                     .child(Label::new("Ready").color(Color::Muted))
                     .child(
-                        Label::new("Describe a task below. Enter sends it to pi.")
-                            .size(LabelSize::Small)
-                            .color(Color::Placeholder),
+                        Label::new(format!(
+                            "Describe a task below. Enter sends it to {}.",
+                            self.agent_label()
+                        ))
+                        .size(LabelSize::Small)
+                        .color(Color::Placeholder),
                     ),
                 Connection::Failed(_) | Connection::Exited(_) => v_flex(),
             };

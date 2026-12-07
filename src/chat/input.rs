@@ -6,6 +6,9 @@ use crate::pi;
 impl ChatView {
     /// Opens or closes the session tree (also from the title bar).
     pub fn toggle_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.capabilities.tree {
+            return;
+        }
         if self.tree.is_some() {
             self.close_tree(window, cx);
         } else {
@@ -23,7 +26,10 @@ impl ChatView {
     }
 
     pub(super) fn open_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.connection, Connection::Ready(_)) || self.tree.is_some() {
+        if !self.capabilities.tree
+            || !matches!(self.connection, Connection::Ready(_))
+            || self.tree.is_some()
+        {
             return;
         }
         let focus = cx.focus_handle();
@@ -265,7 +271,8 @@ impl ChatView {
 
     /// Forks are possible only while pi is idle and the transcript is final.
     pub(super) fn can_fork(&self) -> bool {
-        matches!(self.connection, Connection::Ready(_))
+        self.capabilities.fork
+            && matches!(self.connection, Connection::Ready(_))
             && !self.is_running()
             && !self.loading_history
             && self.forking.is_none()

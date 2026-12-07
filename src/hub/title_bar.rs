@@ -19,13 +19,14 @@ impl HubView {
         let (breadcrumb, status) = match &self.active_chat {
             Some(chat) => {
                 // Read before the listeners below take the context mutably.
-                let (workspace, title, chat_status, branch) = {
+                let (workspace, title, chat_status, branch, agent_label) = {
                     let chat = chat.read(cx);
                     (
                         chat.workspace().to_path_buf(),
                         chat.title(),
                         chat.status(),
                         chat.branch().cloned(),
+                        chat.agent_label().to_string(),
                     )
                 };
                 let workspace = workspace.as_path();
@@ -126,6 +127,19 @@ impl HubView {
                                 .color(text_color)
                                 .truncate(),
                         ),
+                    )
+                    // The agent this chat talks to: `pi` or the ACP name.
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(5.))
+                            .rounded(px(4.))
+                            .bg(colors.text.opacity(0.06))
+                            .child(
+                                Label::new(agent_label)
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted),
+                            ),
                     )
                     .into_any_element();
                 let status = match chat_status {

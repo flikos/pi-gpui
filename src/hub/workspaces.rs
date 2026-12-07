@@ -427,10 +427,14 @@ impl HubView {
         let installation = match &self.installation {
             InstallationState::Ready(installation) => installation.clone(),
             // An ACP chat never runs pi, so a missing pi cannot block it.
-            _ if sidebar_lists_acp(Settings::get(cx)) => pi::Installation {
-                executable: PathBuf::from(&Settings::get(cx).acp_command),
-                version: pi::MIN_PI,
-            },
+            _ if crate::agent::BackendProfile::choose(Settings::get(cx), session.as_ref())
+                .is_acp() =>
+            {
+                pi::Installation {
+                    executable: PathBuf::from(&Settings::get(cx).acp_command),
+                    version: pi::MIN_PI,
+                }
+            }
             InstallationState::Checking => {
                 self.notice = Some((
                     "pi is still being checked, try again in a moment.".to_string(),

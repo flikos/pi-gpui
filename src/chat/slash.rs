@@ -8,6 +8,8 @@
 use gpui::SharedString;
 use serde_json::Value;
 
+use crate::agent::AgentCapabilities;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Source {
     /// Implemented by the app.
@@ -40,8 +42,30 @@ pub(super) struct SlashCommand {
     pub keys: Option<&'static str>,
 }
 
-/// The app's commands. Names follow pi's terminal UI.
-pub(super) fn builtin() -> Vec<SlashCommand> {
+/// Commands that only make sense in a pi chat: they drive pi's session file,
+/// model, tree or export. `/new` is the app's own and stays for every agent.
+pub(super) fn pi_only(name: &str) -> bool {
+    matches!(
+        name,
+        "btw"
+            | "clone"
+            | "compact"
+            | "copy"
+            | "export"
+            | "fork"
+            | "login"
+            | "logout"
+            | "model"
+            | "name"
+            | "session"
+            | "tree"
+    )
+}
+
+/// The app's commands a chat with these capabilities offers. Names follow
+/// pi's terminal UI; an ACP chat keeps the universal ones and gets the
+/// agent's own commands from `available_commands_update`.
+pub(super) fn builtin(capabilities: AgentCapabilities) -> Vec<SlashCommand> {
     let command = |name: &'static str,
                    description: &'static str,
                    arguments: Option<&'static str>,
@@ -52,7 +76,7 @@ pub(super) fn builtin() -> Vec<SlashCommand> {
         arguments,
         keys,
     };
-    vec![
+    let commands = vec![
         command(
             "btw",
             "Ask a side question in a copy of this session, in a new tab",
@@ -91,7 +115,11 @@ pub(super) fn builtin() -> Vec<SlashCommand> {
         command("session", "Show session info, usage and cost", None, None),
         command("copy", "Copy the last answer", None, None),
         command("export", "Export the session to HTML", None, None),
-    ]
+    ];
+    commands
+        .into_iter()
+        .filter(|command| capabilities.pi_commands || !pi_only(&command.name))
+        .collect()
 }
 
 /// pi's commands from a `get_commands` response.
@@ -206,7 +234,7 @@ mod tests {
 
     #[test]
     fn prefixes_rank_first_and_skills_match_short_names() {
-        let mut commands = builtin();
+        let mut commands = builtin(AgentCapabilities::PI);
         commands.push(SlashCommand {
             name: "skill:commit".into(),
             description: "Create a git commit".into(),
@@ -233,5 +261,29 @@ mod tests {
         assert_eq!(parse("/tree"), Some(("tree", "")));
         assert_eq!(parse("/"), None);
         assert_eq!(parse("plain"), None);
+    }
+
+    #[test]
+    fn an_acp_chat_keeps_only_universal_and_agent_commands() {
+        let names = |commands: &[SlashCommand]| -> Vec<String> {
+            commands
+                .iter()
+                .map(|command| command.name.to_string())
+                .collect()
+        };
+
+        let pi = builtin(AgentCapabilities::PI);
+        assert!(names(&pi).iter().any(|name| name == "export"));
+        assert!(names(&pi).iter().any(|name| name == "tree"));
+        assert!(names(&pi).iter().any(|name| name == "model"));
+
+        let mut acp = builtin(AgentCapabilities::NONE);
+        assert_eq!(names(&acp), ["new"]);
+
+        // The agent's own commands are added on top, pi-only ones are not.
+        acp.extend(from_acp(&serde_json::json!({
+            "commands": [{ "name": "/compact", "description": "Compact" }]
+        })));
+        assert_eq!(names(&acp), ["new", "compact"]);
     }
 }

@@ -385,6 +385,9 @@ impl HubView {
         let Some(chat) = &self.active_chat else {
             return Vec::new();
         };
+        if chat.read(cx).is_acp() {
+            return Vec::new();
+        }
         let current = chat.read(cx).permission_mode().to_string();
         ChatView::permission_modes(cx)
             .into_iter()

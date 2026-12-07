@@ -125,6 +125,10 @@ impl ChatView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Permission modes are pi's own; an ACP agent manages permissions.
+        if self.is_acp() {
+            return;
+        }
         let current = self.permission_mode.clone();
         let values: Vec<&str> = available_modes(cx)
             .iter()

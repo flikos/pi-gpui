@@ -39,7 +39,9 @@ use gpui::{
 };
 use serde_json::{Value, json};
 
-use crate::agent::{AgentBackend, AgentEvent, PermissionRequest};
+use crate::agent::{
+    AgentBackend, AgentCapabilities, AgentEvent, BackendProfile, PermissionRequest, SpawnRequest,
+};
 use crate::attachments::{self, Picture};
 use crate::file_tree::DraggedFile;
 use crate::markdown::{self, Node};
@@ -99,7 +101,7 @@ const KEY_CONTEXT: &str = "Chat";
 const MODEL_PICKER_CONTEXT: &str = "ModelPicker";
 const TREE_CONTEXT: &str = "SessionTree";
 const SLASH_CONTEXT: &str = "SlashMenu";
-const COMPOSER_PLACEHOLDER: &str = "Message pi…";
+
 /// Ignore the chip click that arrives right after a click outside closed the picker.
 const PICKER_REOPEN_GUARD: Duration = Duration::from_millis(250);
 /// Upper bound of pi records applied per UI update, so a burst cannot hold
@@ -433,9 +435,11 @@ pub struct ChatView {
     /// Local branches, for the title bar menu; read with `branch`.
     branches: Vec<SharedString>,
     session_file: Option<PathBuf>,
-    /// The ACP service this chat talks to, when it is not a pi chat; with
-    /// `acp_session_id` it forms the chat's session key.
-    acp_agent: Option<String>,
+    /// The protocol this chat speaks, chosen when it opened. A setting change
+    /// applies to new chats, never to this one.
+    profile: BackendProfile,
+    /// What the agent offers, snapshotted with the backend; the UI gates on it.
+    capabilities: AgentCapabilities,
     /// The ACP session to continue; `None` until `session/new` answers.
     acp_session_id: Option<String>,
     session_name: Option<String>,
@@ -601,18 +605,20 @@ impl ChatView {
         plugins: Entity<PluginRegistry>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (session_file, acp_agent, acp_session_id) = match session {
-            Some(SessionKey::Pi(path)) => (Some(path), None, None),
-            Some(SessionKey::Acp { agent, id }) => (None, Some(agent), Some(id)),
-            None => (None, None, None),
-        };
         let settings = crate::settings::Settings::get(cx);
+        let profile = BackendProfile::choose(settings, session.as_ref());
+        let capabilities = profile.capabilities();
+        let (session_file, acp_session_id) = match session {
+            Some(SessionKey::Pi(path)) => (Some(path), None),
+            Some(SessionKey::Acp { id, .. }) => (None, Some(id)),
+            None => (None, None),
+        };
         let permission_mode = settings.permission_mode.clone();
         let experience = settings.pi_experience.clone();
         let autopilot = settings.autopilot;
         let permission_file = permission_file_path();
         write_modes(&permission_file, &permission_mode, &experience, autopilot);
-        let composer = cx.new(|cx| TextInput::new(COMPOSER_PLACEHOLDER, cx).with_attachments());
+        let composer = cx.new(|cx| TextInput::new(profile.placeholder(), cx).with_attachments());
         // The send button's state depends on the composer text.
         let composer_subscription = cx.observe(&composer, |this, composer, cx| {
             this.slash_highlight = 0;
@@ -674,7 +680,8 @@ impl ChatView {
             branch: None,
             branches: Vec::new(),
             session_file,
-            acp_agent,
+            profile,
+            capabilities,
             acp_session_id,
             session_name: None,
             installation,
@@ -683,7 +690,7 @@ impl ChatView {
             forking: None,
             jumping: None,
             forked: false,
-            slash_commands: slash::builtin(),
+            slash_commands: slash::builtin(capabilities),
             slash_highlight: 0,
             slash_dismissed: None,
             slash_scroll: ScrollHandle::new(),
@@ -830,6 +837,10 @@ impl ChatView {
     }
 
     fn run_plugin_command(&mut self, command: &str, cx: &mut Context<Self>) {
+        // Plugin buttons and views belong to pi's extension stream.
+        if !self.capabilities.plugins {
+            return;
+        }
         let context = CommandContext {
             workspace: Some(self.workspace.clone()),
             session: self.session_file.clone(),
@@ -1107,16 +1118,26 @@ impl ChatView {
         if let Some(file) = &self.session_file {
             return Some(SessionKey::Pi(file.clone()));
         }
-        match (&self.acp_agent, &self.acp_session_id) {
-            (Some(agent), Some(id)) => Some(SessionKey::acp(agent, id)),
+        match (&self.profile, &self.acp_session_id) {
+            (BackendProfile::Acp { label }, Some(id)) => Some(SessionKey::acp(label, id)),
             _ => None,
         }
+    }
+
+    /// The agent as the header, notices and the session key name it.
+    pub fn agent_label(&self) -> &str {
+        self.profile.label()
+    }
+
+    /// The composer placeholder, restored after a dialog used the field.
+    pub(super) fn composer_placeholder(&self) -> String {
+        self.profile.placeholder()
     }
 
     /// True once this chat has an ACP backend, even if the setting has
     /// changed since.
     pub fn is_acp(&self) -> bool {
-        self.acp_agent.is_some()
+        self.profile.is_acp()
     }
 
     /// Runs started so far: the hub announces each finished one once, however
@@ -1184,106 +1205,58 @@ impl ChatView {
         self._events_task = Task::ready(());
         self.transcript.running = false;
         let settings = crate::settings::Settings::get(cx).clone();
-        if self.acp_agent.is_some() || settings.agent_kind == crate::settings::AGENT_ACP {
-            self.start_acp_process(&settings, cx);
-            cx.emit(ChatEvent::Changed);
-            cx.notify();
-            return;
-        }
-        let extensions = self.plugins.read(cx).pi_extensions().to_vec();
-        let spawned = crate::agent::pi::spawn(
-            &self.installation,
-            &self.workspace,
-            self.session_file.as_deref(),
-            &extensions,
-            &self.permission_mode,
-            Some(&self.permission_file),
-        );
-        match spawned {
+        let extensions = match &self.profile {
+            BackendProfile::Pi => self.plugins.read(cx).pi_extensions().to_vec(),
+            BackendProfile::Acp { .. } => Vec::new(),
+        };
+        match crate::agent::spawn_agent(
+            &self.profile,
+            SpawnRequest {
+                settings: &settings,
+                workspace: &self.workspace,
+                installation: &self.installation,
+                session_file: self.session_file.as_deref(),
+                acp_session: self.acp_session_id.as_deref(),
+                extensions: &extensions,
+                permission_mode: &self.permission_mode,
+                permission_file: Some(&self.permission_file),
+            },
+        ) {
             Ok((backend, receiver)) => {
+                self.capabilities = backend.capabilities();
                 eprintln!(
-                    "pi-gpui: started pi in {} ({})",
-                    self.workspace.display(),
-                    self.session_file.as_deref().map_or_else(
-                        || "new session".to_string(),
-                        |file| file.display().to_string()
-                    )
+                    "pi-gpui: started {} in {}",
+                    self.agent_label(),
+                    self.workspace.display()
                 );
                 self.connection = Connection::Ready(backend);
                 self._events_task =
                     cx.spawn(async move |this, cx| pump_events(this, receiver, cx).await);
-                let mut commands = vec![
-                    json!({ "type": "get_state" }),
-                    json!({ "type": "get_commands" }),
-                ];
-                if self.transcript.rows.is_empty() && self.session_file.is_some() {
-                    self.loading_history = true;
-                    commands.push(json!({ "type": "get_messages" }));
-                    self.load_checkpoints(cx);
-                }
-                for command in commands {
-                    if let Err(error) = self.send(command) {
-                        self.push_notice(Tone::Error, error);
+                // pi's state, commands and history; an ACP agent owns them.
+                if !self.is_acp() {
+                    let mut commands = vec![
+                        json!({ "type": "get_state" }),
+                        json!({ "type": "get_commands" }),
+                    ];
+                    if self.transcript.rows.is_empty() && self.session_file.is_some() {
+                        self.loading_history = true;
+                        commands.push(json!({ "type": "get_messages" }));
+                        self.load_checkpoints(cx);
+                    }
+                    for command in commands {
+                        if let Err(error) = self.send(command) {
+                            self.push_notice(Tone::Error, error);
+                        }
                     }
                 }
             }
-            Err(error) => {
-                let message = format!(
-                    "Could not start {}: {error}",
-                    self.installation.executable.display()
-                );
+            Err(message) => {
                 eprintln!("pi-gpui: {message}");
                 self.connection = Connection::Failed(message);
             }
         }
         cx.emit(ChatEvent::Changed);
         cx.notify();
-    }
-
-    /// Starts the configured ACP agent instead of pi. The conversation's
-    /// history and pi-only commands do not apply: the agent owns the session.
-    fn start_acp_process(&mut self, settings: &crate::settings::Settings, cx: &mut Context<Self>) {
-        let profile = match crate::agent::acp::client::ConnectionProfile::from_settings(
-            settings,
-            Some(self.workspace.clone()),
-        ) {
-            Ok(profile) => profile,
-            Err(error) => {
-                let message = format!("Could not start the ACP agent: {error}");
-                eprintln!("pi-gpui: {message}");
-                self.connection = Connection::Failed(message);
-                return;
-            }
-        };
-        let label = match settings.acp_name.trim() {
-            "" => profile.command.clone(),
-            name => name.to_string(),
-        };
-        if self.acp_agent.is_none() {
-            self.acp_agent = Some(label.clone());
-        }
-        match crate::agent::acp::backend::spawn(
-            &profile,
-            &self.workspace,
-            label.clone(),
-            self.acp_session_id.clone(),
-        ) {
-            Ok((backend, receiver)) => {
-                eprintln!(
-                    "pi-gpui: started {label} ({}) in {}",
-                    profile.label(),
-                    self.workspace.display()
-                );
-                self.connection = Connection::Ready(backend);
-                self._events_task =
-                    cx.spawn(async move |this, cx| pump_events(this, receiver, cx).await);
-            }
-            Err(error) => {
-                let message = format!("Could not start {}: {error}", profile.label());
-                eprintln!("pi-gpui: {message}");
-                self.connection = Connection::Failed(message);
-            }
-        }
     }
 
     /// Sends a command with a fresh request id and returns the id.
@@ -1307,10 +1280,7 @@ impl ChatView {
             self.session_file.clone(),
             self.session_key(),
         );
-        let agent_label = match &self.connection {
-            Connection::Ready(backend) => backend.label().to_string(),
-            _ => "pi".to_string(),
-        };
+        let agent_label = self.agent_label().to_string();
         let mut changed = Vec::new();
         let mut settled = false;
         let mut stopped = false;
@@ -1332,13 +1302,16 @@ impl ChatView {
                 AgentEvent::Failed(message) => self.on_backend_failed(message, &mut changed, cx),
                 AgentEvent::Notice(message) => self.push_notice(Tone::Error, message),
                 AgentEvent::Commands(record) => {
-                    self.slash_commands = slash::builtin();
+                    self.slash_commands = slash::builtin(self.capabilities);
                     self.slash_commands.extend(slash::from_acp(&record));
                 }
                 AgentEvent::Usage(usage) => self.apply_acp_usage(&usage, cx),
                 AgentEvent::PermissionRequest(request) => self.show_permission_request(request, cx),
                 AgentEvent::PermissionClosed(id) => self.close_permission(id, cx),
                 AgentEvent::SessionOpened(id) => self.acp_session_id = Some(id),
+                AgentEvent::Capabilities(capabilities) => {
+                    self.capabilities = capabilities;
+                }
                 AgentEvent::UserMessage(record) => self.apply_replayed_user(&record),
                 AgentEvent::Exited {
                     status,
@@ -1586,7 +1559,7 @@ impl ChatView {
                 }
             }
             "get_commands" => {
-                self.slash_commands = slash::builtin();
+                self.slash_commands = slash::builtin(self.capabilities);
                 self.slash_commands.extend(slash::from_pi(data));
             }
             "get_entries" => {
@@ -1742,6 +1715,9 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.capabilities.model_selection {
+            return;
+        }
         if self.model_picker.is_some() {
             self.close_model_picker(window, cx);
             return;

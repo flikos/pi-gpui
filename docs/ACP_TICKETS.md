@@ -283,6 +283,12 @@ turn until the client answers. Without it, a tool-first turn hangs.
 **Estimate:** 1 week
 **Branch:** `feat/acp-switch`
 
+**Status:** done, 2026-12-07. `cargo fmt --check`, `cargo clippy --all-targets`,
+`cargo test` (215 passed, 4 ignored). The UI harness showed a pi chat and a
+goose chat side by side across a setting switch: badges, `Message goose…`, no
+model/thinking/compact/plugin controls or pi-only shortcuts in the ACP chat,
+and a pi chat restarted while the setting was ACP stayed pi.
+
 ### Context
 
 The setting must change what new chats do without breaking chats that are

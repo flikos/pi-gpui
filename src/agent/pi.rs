@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{AgentBackend, AgentEvent, Spawned};
+use super::{AgentBackend, AgentCapabilities, AgentEvent, Spawned};
 use crate::jsonl::{JsonlMessage, JsonlProcess};
 use crate::pi::Installation;
 
@@ -24,6 +24,10 @@ impl AgentBackend for PiBackend {
 
     fn forwards_records(&self) -> bool {
         true
+    }
+
+    fn capabilities(&self) -> AgentCapabilities {
+        AgentCapabilities::PI
     }
 }
 
