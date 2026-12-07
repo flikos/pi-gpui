@@ -43,6 +43,15 @@ pub struct JsonlProcess {
 impl JsonlProcess {
     /// Spawns `command` with piped stdio and starts the reader/writer threads.
     pub fn spawn(command: &mut Command) -> std::io::Result<(Self, mpsc::Receiver<JsonlMessage>)> {
+        Self::spawn_mapped(command, |message| message)
+    }
+
+    /// Like [`spawn`](Self::spawn), but each message is turned into `T` on the
+    /// reader thread, so the UI channel carries its own event type.
+    pub fn spawn_mapped<T: Send + 'static>(
+        command: &mut Command,
+        map: fn(JsonlMessage) -> T,
+    ) -> std::io::Result<(Self, mpsc::Receiver<T>)> {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -66,7 +75,7 @@ impl JsonlProcess {
         let (sender, receiver) = mpsc::channel(EVENT_QUEUE_CAPACITY);
         thread::spawn({
             let child = child.clone();
-            move || read_records(stdout, sender, child, stderr_tail)
+            move || read_records(stdout, sender, child, stderr_tail, map)
         });
 
         Ok((
@@ -149,11 +158,12 @@ fn collect_stderr(stderr: impl Read, tail: Arc<Mutex<VecDeque<String>>>) {
 
 /// Splits stdout strictly on LF, as pi's protocol (and ours) requires. `lines()` would
 /// be fine too, but byte splitting keeps invalid UTF-8 from ending the stream.
-fn read_records(
+fn read_records<T: Send + 'static>(
     stdout: impl Read,
-    mut sender: mpsc::Sender<JsonlMessage>,
+    mut sender: mpsc::Sender<T>,
     child: Arc<Mutex<Child>>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    map: fn(JsonlMessage) -> T,
 ) {
     let mut reader = BufReader::new(stdout);
     let mut buffer = Vec::new();
@@ -178,7 +188,7 @@ fn read_records(
             Err(_) => JsonlMessage::Malformed(String::from_utf8_lossy(&buffer).into_owned()),
         };
         // Blocking here is the backpressure path: the UI is behind, so stop reading.
-        if futures::executor::block_on(sender.send(message)).is_err() {
+        if futures::executor::block_on(sender.send(map(message))).is_err() {
             return;
         }
     }
@@ -190,9 +200,9 @@ fn read_records(
         .lock()
         .map(|tail| tail.iter().cloned().collect::<Vec<_>>().join("\n"))
         .unwrap_or_default();
-    futures::executor::block_on(sender.send(JsonlMessage::Exited {
+    futures::executor::block_on(sender.send(map(JsonlMessage::Exited {
         status,
         stderr_tail,
-    }))
+    })))
     .ok();
 }

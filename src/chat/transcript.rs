@@ -16,6 +16,7 @@ use super::{
     Row, SummaryKind, SummaryState, Tone, ToolLog, ToolStatus, assistant_blocks, content_text,
     is_shell, now_ms, preview_lines, stop_error, tail_lines, tool_detail,
 };
+use crate::agent::AgentEvent;
 use crate::attachments::Picture;
 use crate::session_links::{self, LinkSpec, SessionLinkRule};
 
@@ -292,22 +293,21 @@ impl Transcript {
     /// `extension_ui_request` stay with `ChatView`: they drive the composer,
     /// dialogs and session state, not rows. Effects are returned in the order
     /// the UI must apply them.
-    pub(super) fn apply_record(
+    pub(super) fn apply_event(
         &mut self,
-        record: &Value,
+        event: &AgentEvent,
         rules: &[SessionLinkRule],
         log_viewer: Option<usize>,
         changed: &mut Vec<usize>,
     ) -> Vec<Effect> {
-        let record_type = record["type"].as_str().unwrap_or_default();
         let mut effects = Vec::new();
-        match record_type {
-            "agent_start" => {
+        match event {
+            AgentEvent::TurnStarted(_) => {
                 self.running = true;
                 self.runs += 1;
                 self.pending_prompt = false;
             }
-            "agent_settled" => {
+            AgentEvent::TurnEnded(record) => {
                 self.running = false;
                 self.pending_prompt = false;
                 if let Some(index) = self.finish_streaming() {
@@ -319,25 +319,25 @@ impl Transcript {
                     effects.push(Effect::Notice(Tone::Warning, "Run stopped.".into()));
                 }
             }
-            "message_start" if record["message"]["role"] == "assistant" => {
+            AgentEvent::AssistantStarted(record) => {
                 if let Some(index) = self.finish_streaming() {
                     changed.push(index);
                 }
                 self.start_assistant(&record["message"]);
             }
-            "message_update" => {
+            AgentEvent::AssistantUpdate(record) => {
                 if self.update_assistant(&record["assistantMessageEvent"])
                     && let Some(index) = self.active_assistant
                 {
                     changed.push(index);
                 }
             }
-            "message_end" if record["message"]["role"] == "assistant" => {
+            AgentEvent::AssistantEnded(record) => {
                 if let Some(index) = self.end_assistant(&record["message"]) {
                     changed.push(index);
                 }
             }
-            "tool_execution_start" => {
+            AgentEvent::ToolStarted(record) => {
                 let tool = record["toolName"].as_str().unwrap_or_default();
                 let links = session_links::collect(rules, tool, &record["args"], &Value::Null);
                 let index = self.start_tool(record, links);
@@ -355,8 +355,8 @@ impl Transcript {
                     });
                 }
             }
-            "tool_execution_update" | "tool_execution_end" => {
-                let finished = record_type == "tool_execution_end";
+            AgentEvent::ToolUpdated(record) | AgentEvent::ToolEnded(record) => {
+                let finished = matches!(event, AgentEvent::ToolEnded(_));
                 let index = record["toolCallId"]
                     .as_str()
                     .and_then(|call_id| self.tool_rows.get(call_id).copied());
@@ -373,7 +373,7 @@ impl Transcript {
                     effects.push(Effect::CloseCallPrompts(call_id.to_string()));
                 }
             }
-            "auto_retry_start" => effects.push(Effect::Notice(
+            AgentEvent::RetryStarted(record) => effects.push(Effect::Notice(
                 Tone::Warning,
                 format!(
                     "Retry {}/{}: {}",
@@ -382,7 +382,7 @@ impl Transcript {
                     record["errorMessage"].as_str().unwrap_or("provider error")
                 ),
             )),
-            "auto_retry_end" if record["success"].as_bool() == Some(false) => {
+            AgentEvent::RetryEnded(record) if record["success"].as_bool() == Some(false) => {
                 effects.push(Effect::Notice(
                     Tone::Error,
                     record["finalError"]
@@ -391,13 +391,13 @@ impl Transcript {
                         .to_string(),
                 ));
             }
-            "compaction_start" => {
+            AgentEvent::CompactionStarted(_) => {
                 self.compacting = true;
                 if self.running_summary().is_none() {
                     self.start_compaction();
                 }
             }
-            "compaction_end" => {
+            AgentEvent::CompactionEnded(record) => {
                 self.compacting = false;
                 let state = if record["result"].is_object() {
                     SummaryState::Done
@@ -416,7 +416,7 @@ impl Transcript {
                 }
                 effects.push(Effect::RequestStats);
             }
-            "extension_error" => effects.push(Effect::Notice(
+            AgentEvent::ExtensionError(record) => effects.push(Effect::Notice(
                 Tone::Error,
                 format!(
                     "Extension error in {}: {}",
@@ -783,7 +783,12 @@ mod tests {
         let mut changed = Vec::new();
         let rules = [];
         let apply = |transcript: &mut Transcript, record: Value, changed: &mut Vec<usize>| {
-            transcript.apply_record(&record, &rules, None, changed)
+            transcript.apply_event(
+                &crate::agent::pi::event_from_record(record),
+                &rules,
+                None,
+                changed,
+            )
         };
 
         assert!(
@@ -841,13 +846,13 @@ mod tests {
         let mut transcript = Transcript::default();
         let mut changed = Vec::new();
         let rules = [];
-        let effects = transcript.apply_record(
-            &json!({
+        let effects = transcript.apply_event(
+            &crate::agent::pi::event_from_record(json!({
                 "type": "tool_execution_start",
                 "toolCallId": "call-1",
                 "toolName": "bash",
                 "args": { "command": "ls" }
-            }),
+            })),
             &rules,
             None,
             &mut changed,
@@ -856,14 +861,14 @@ mod tests {
         assert!(matches!(effects[0], Effect::OpenPluginView { .. }));
         assert!(matches!(effects[1], Effect::PluginToolStarted { .. }));
 
-        let effects = transcript.apply_record(
-            &json!({
+        let effects = transcript.apply_event(
+            &crate::agent::pi::event_from_record(json!({
                 "type": "tool_execution_end",
                 "toolCallId": "call-1",
                 "args": { "command": "ls" },
                 "result": { "content": [{ "type": "text", "text": "src" }] },
                 "isError": false
-            }),
+            })),
             &rules,
             Some(0),
             &mut changed,
@@ -871,8 +876,8 @@ mod tests {
         assert!(matches!(effects[0], Effect::LogFinished(0)));
         assert!(matches!(&effects[1], Effect::CloseCallPrompts(id) if id == "call-1"));
 
-        let effects = transcript.apply_record(
-            &json!({ "type": "compaction_start" }),
+        let effects = transcript.apply_event(
+            &crate::agent::pi::event_from_record(json!({ "type": "compaction_start" })),
             &rules,
             None,
             &mut changed,
@@ -880,8 +885,10 @@ mod tests {
         assert!(effects.is_empty());
         assert!(transcript.compacting);
         assert_eq!(transcript.running_summary(), Some(1));
-        let effects = transcript.apply_record(
-            &json!({ "type": "compaction_end", "result": { "summary": "s" } }),
+        let effects = transcript.apply_event(
+            &crate::agent::pi::event_from_record(
+                json!({ "type": "compaction_end", "result": { "summary": "s" } }),
+            ),
             &rules,
             None,
             &mut changed,

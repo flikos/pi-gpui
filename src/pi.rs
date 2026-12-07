@@ -465,15 +465,16 @@ fn run_with_input(
     }
 }
 
-/// Starts `pi --mode rpc` in `workspace`: a new session, or `session` resumed.
-pub fn spawn_pi(
+/// The command for one chat: `pi --mode rpc` with the app's extensions and
+/// this chat's permission mode.
+pub(crate) fn chat_command(
     installation: &Installation,
     workspace: &Path,
     session: Option<&Path>,
     extensions: &[PathBuf],
     permission_mode: &str,
     permission_file: Option<&Path>,
-) -> std::io::Result<(JsonlProcess, mpsc::Receiver<JsonlMessage>)> {
+) -> Command {
     let mut command = Command::new(&installation.executable);
     command.args(["--mode", "rpc"]);
     if let Some(bridge) = bridge_extension() {
@@ -501,6 +502,26 @@ pub fn spawn_pi(
         .env("PATH", path_with_executable_dir(&installation.executable))
         // The agent extension reads the modes from here, and may edit it.
         .env("PI_GPUI_SETTINGS", crate::settings::path());
+    command
+}
+
+/// Starts `pi --mode rpc` in `workspace`: a new session, or `session` resumed.
+pub fn spawn_pi(
+    installation: &Installation,
+    workspace: &Path,
+    session: Option<&Path>,
+    extensions: &[PathBuf],
+    permission_mode: &str,
+    permission_file: Option<&Path>,
+) -> std::io::Result<(JsonlProcess, mpsc::Receiver<JsonlMessage>)> {
+    let mut command = chat_command(
+        installation,
+        workspace,
+        session,
+        extensions,
+        permission_mode,
+        permission_file,
+    );
     JsonlProcess::spawn(&mut command)
 }
 

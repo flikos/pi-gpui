@@ -39,11 +39,11 @@ use gpui::{
 };
 use serde_json::{Value, json};
 
+use crate::agent::{AgentBackend, AgentEvent};
 use crate::attachments::{self, Picture};
 use crate::file_tree::DraggedFile;
-use crate::jsonl::{JsonlMessage, JsonlProcess};
 use crate::markdown::{self, Node};
-use crate::pi::{self, Installation};
+use crate::pi::Installation;
 use crate::plugins::{self, CommandContext, PluginEvent, PluginRegistry};
 use crate::selectable::{SelectableText, TextSelection};
 use crate::session_links::{self, KnownProjects, LinkSpec, LinkState, SessionLinkRule};
@@ -249,7 +249,7 @@ struct ModelPicker {
 }
 
 enum Connection {
-    Ready(JsonlProcess),
+    Ready(Box<dyn AgentBackend>),
     Failed(String),
     Exited(String),
 }
@@ -1142,7 +1142,7 @@ impl ChatView {
         self._events_task = Task::ready(());
         self.transcript.running = false;
         let extensions = self.plugins.read(cx).pi_extensions().to_vec();
-        let spawned = pi::spawn_pi(
+        let spawned = crate::agent::pi::spawn(
             &self.installation,
             &self.workspace,
             self.session_file.as_deref(),
@@ -1151,7 +1151,7 @@ impl ChatView {
             Some(&self.permission_file),
         );
         match spawned {
-            Ok((process, receiver)) => {
+            Ok((backend, receiver)) => {
                 eprintln!(
                     "pi-gpui: started pi in {} ({})",
                     self.workspace.display(),
@@ -1160,7 +1160,7 @@ impl ChatView {
                         |file| file.display().to_string()
                     )
                 );
-                self.connection = Connection::Ready(process);
+                self.connection = Connection::Ready(backend);
                 self._events_task =
                     cx.spawn(async move |this, cx| pump_events(this, receiver, cx).await);
                 let mut commands = vec![
@@ -1193,7 +1193,7 @@ impl ChatView {
 
     /// Sends a command with a fresh request id and returns the id.
     fn send(&mut self, mut command: Value) -> Result<String, String> {
-        let Connection::Ready(process) = &self.connection else {
+        let Connection::Ready(backend) = &self.connection else {
             return Err("pi is not connected".to_string());
         };
         self.next_request_id += 1;
@@ -1201,32 +1201,35 @@ impl ChatView {
         if let Some(object) = command.as_object_mut() {
             object.insert("id".into(), json!(id));
         }
-        process.send(command).map(|()| id)
+        backend.send(command).map(|()| id)
     }
 
-    fn apply_batch(&mut self, batch: Vec<JsonlMessage>, cx: &mut Context<Self>) {
+    fn apply_batch(&mut self, batch: Vec<AgentEvent>, cx: &mut Context<Self>) {
         let previous_len = self.transcript.rows.len();
         let summary_before = (self.is_running(), self.title(), self.session_file.clone());
         let mut changed = Vec::new();
         let mut settled = false;
         let mut stopped = false;
         self.forward_to_plugins(&batch, cx);
-        for message in batch {
-            match message {
-                JsonlMessage::Record(record) => {
-                    settled |= record["type"] == "agent_settled";
-                    stopped |= record["type"] == "agent_settled"
-                        && record["aborted"].as_bool() == Some(true);
-                    self.apply_record(&record, &mut changed, cx);
+        for event in batch {
+            if let AgentEvent::TurnEnded(record) = &event {
+                settled = true;
+                stopped |= record["aborted"].as_bool() == Some(true);
+            }
+            match event {
+                AgentEvent::Response(record) => self.apply_response(&record, cx),
+                AgentEvent::UiRequest(record) => {
+                    self.apply_extension_request(&record, &mut changed, cx)
                 }
-                JsonlMessage::Malformed(line) => self.push_notice(
+                AgentEvent::Malformed(line) => self.push_notice(
                     Tone::Warning,
                     format!("Unrecognized line from pi: {}", truncate_chars(&line, 300)),
                 ),
-                JsonlMessage::Exited {
+                AgentEvent::Exited {
                     status,
                     stderr_tail,
                 } => self.on_process_exited(status, stderr_tail, &mut changed, cx),
+                event => self.apply_event(event, &mut changed, cx),
             }
         }
         self.inspect_new_links(cx);
@@ -1273,40 +1276,35 @@ impl ChatView {
         }
     }
 
-    fn apply_record(&mut self, record: &Value, changed: &mut Vec<usize>, cx: &mut Context<Self>) {
-        let record_type = record["type"].as_str().unwrap_or_default();
-        if record_type == "response" {
-            self.apply_response(record, cx);
-            return;
-        }
-        if record_type == "extension_ui_request" {
-            self.apply_extension_request(record, changed, cx);
-            return;
-        }
-        // Only tool records read link rules; streaming deltas must not copy them.
-        let effects = if matches!(
-            record_type,
-            "tool_execution_start" | "tool_execution_update" | "tool_execution_end"
-        ) {
+    /// Applies what the reducer owns; responses, dialogs and exits were handled
+    /// before the event got here.
+    fn apply_event(&mut self, event: AgentEvent, changed: &mut Vec<usize>, cx: &mut Context<Self>) {
+        // Only tool events read link rules; streaming deltas must not copy them.
+        let reads_rules = matches!(
+            event,
+            AgentEvent::ToolStarted(_) | AgentEvent::ToolUpdated(_) | AgentEvent::ToolEnded(_)
+        );
+        let effects = if reads_rules {
             let rules = self.plugins.read(cx).session_link_rules();
-            self.transcript.apply_record(
-                record,
+            self.transcript.apply_event(
+                &event,
                 rules,
                 self.log_viewer.as_ref().map(|viewer| viewer.row),
                 changed,
             )
         } else {
-            self.transcript.apply_record(
-                record,
+            self.transcript.apply_event(
+                &event,
                 &[],
                 self.log_viewer.as_ref().map(|viewer| viewer.row),
                 changed,
             )
         };
+        let ended = matches!(event, AgentEvent::TurnEnded(_));
         for effect in effects {
             self.apply_effect(effect, changed, cx);
         }
-        if record_type == "agent_settled" {
+        if ended {
             self.queued_dialog_answer = None;
         }
     }
@@ -1893,7 +1891,7 @@ impl ChatView {
 
 async fn pump_events(
     this: WeakEntity<ChatView>,
-    mut receiver: mpsc::Receiver<JsonlMessage>,
+    mut receiver: mpsc::Receiver<AgentEvent>,
     cx: &mut AsyncApp,
 ) {
     while let Some(first) = receiver.next().await {

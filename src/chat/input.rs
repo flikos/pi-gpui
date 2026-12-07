@@ -1,6 +1,7 @@
 //! Keyboard and pointer actions outside the composer: the tree, forks, rows.
 
 use super::*;
+use crate::pi;
 
 impl ChatView {
     /// Opens or closes the session tree (also from the title bar).

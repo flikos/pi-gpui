@@ -229,23 +229,26 @@ impl ChatView {
     }
 
     /// Hands this batch's pi records to the plugins that follow the session.
-    pub(super) fn forward_to_plugins(&mut self, batch: &[JsonlMessage], cx: &mut Context<Self>) {
+    pub(super) fn forward_to_plugins(&mut self, batch: &[AgentEvent], cx: &mut Context<Self>) {
+        // A backend that speaks another protocol has no pi records to hand over.
+        if let Connection::Ready(backend) = &self.connection
+            && !backend.forwards_records()
+        {
+            return;
+        }
         if !self.plugins.read(cx).wants_session_events(&self.handle) {
             return;
         }
         let events: Vec<Value> = batch
             .iter()
-            .filter_map(|message| match message {
+            .filter_map(|event| match event {
                 // Answers to commands go to whoever sent them.
-                JsonlMessage::Record(record) if record["type"] != "response" => {
-                    Some(record.clone())
-                }
-                JsonlMessage::Record(_) => None,
-                JsonlMessage::Malformed(_) => None,
-                JsonlMessage::Exited { status, .. } => Some(json!({
+                AgentEvent::Response(_) | AgentEvent::Malformed(_) => None,
+                AgentEvent::Exited { status, .. } => Some(json!({
                     "type": "process_exited",
-                    "code": status.and_then(|status| status.code()),
+                    "code": status.as_ref().and_then(|status| status.code()),
                 })),
+                event => event.record().cloned(),
             })
             .collect();
         let handle = self.handle.clone();

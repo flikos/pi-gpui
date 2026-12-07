@@ -1,3 +1,4 @@
+mod agent;
 mod attachments;
 #[cfg(all(debug_assertions, target_os = "macos"))]
 mod automation;
