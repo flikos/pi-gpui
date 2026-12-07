@@ -2,9 +2,10 @@
 //!
 //! One message per line on stdin and stdout; requests carry an id and are
 //! matched to responses, notifications carry none. The agent may send requests
-//! of its own, which are answered here (with `-32601` while the client exposes
-//! no methods) so they never block the request in flight. Malformed lines are
-//! reported, not parsed, and never panic.
+//! of its own. Permission requests are handed to the caller; the rest are
+//! answered here (with `-32601` while the client exposes no other methods) so
+//! they never block the request in flight. Malformed lines are reported, not
+//! parsed, and never panic.
 
 use std::collections::HashMap;
 use std::process::{Command, ExitStatus};
@@ -22,6 +23,9 @@ use crate::jsonl::{JsonlMessage, JsonlProcess};
 pub const JSONRPC_VERSION: &str = "2.0";
 /// JSON-RPC error code for a method the client does not implement.
 pub const METHOD_NOT_FOUND: i64 = -32601;
+/// The agent's request for permission to run a tool. It is not answered here:
+/// the backend queues it until the user chooses.
+pub const PERMISSION_METHOD: &str = "session/request_permission";
 /// How long the wait loop sleeps before checking cancellation again.
 const WAIT_SLICE: Duration = Duration::from_millis(50);
 /// How long the agent gets to exit after its stdin closes before it is killed.
@@ -133,8 +137,26 @@ fn write_detail(
 pub struct Dispatch {
     /// Replies to server-to-client requests, ready to write.
     pub replies: Vec<Value>,
+    /// Requests the caller answers later (permissions).
+    pub requests: Vec<ServerRequest>,
     /// Notifications from the agent, by method.
     pub notifications: Vec<(String, Value)>,
+}
+
+/// A request the agent sent to the client, kept whole so the backend can
+/// answer it with the same JSON-RPC id.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServerRequest {
+    pub id: i64,
+    pub method: String,
+    pub params: Value,
+}
+
+/// What one poll produced: notifications to map and requests to answer.
+#[derive(Debug, Default)]
+pub struct Incoming {
+    pub notifications: Vec<(String, Value)>,
+    pub requests: Vec<ServerRequest>,
 }
 
 /// The JSON-RPC state: id allocation, pending requests, and the answers to the
@@ -191,8 +213,15 @@ impl Dispatcher {
         let id = message.get("id").and_then(Value::as_i64);
         if let Some(method) = message.get("method").and_then(Value::as_str) {
             match id {
-                // A request from the agent. The client implements no methods
-                // yet, so every one is answered as not found.
+                // Permission is the one request the client answers later.
+                Some(id) if method == PERMISSION_METHOD => {
+                    dispatch.requests.push(ServerRequest {
+                        id,
+                        method: method.to_string(),
+                        params: params_of(&message),
+                    });
+                }
+                // Every other request is answered as not found.
                 Some(id) => dispatch.replies.push(error_reply(
                     id,
                     METHOD_NOT_FOUND,
@@ -259,6 +288,15 @@ pub fn error_reply(id: i64, code: i64, message: String) -> Value {
     })
 }
 
+/// A result answer to the agent's own request.
+pub fn result_reply(id: i64, result: Value) -> Value {
+    json!({
+        "jsonrpc": JSONRPC_VERSION,
+        "id": id,
+        "result": result,
+    })
+}
+
 fn params_of(message: &Value) -> Value {
     message.get("params").cloned().unwrap_or(Value::Null)
 }
@@ -280,6 +318,9 @@ pub struct Transport {
     process: Option<JsonlProcess>,
     inbox: std_mpsc::Receiver<JsonlMessage>,
     dispatcher: Dispatcher,
+    /// Requests that arrived while a blocking `request` was waiting; the next
+    /// `poll` hands them to the caller instead of answering them here.
+    deferred: Vec<ServerRequest>,
 }
 
 impl Transport {
@@ -300,6 +341,7 @@ impl Transport {
             process: Some(process),
             inbox,
             dispatcher: Dispatcher::new(),
+            deferred: Vec::new(),
         })
     }
 
@@ -349,23 +391,33 @@ impl Transport {
         self.write(&notification(method, params))
     }
 
+    /// Answers a request from the agent with a result.
+    pub fn respond(&mut self, id: i64, result: Value) -> Result<(), AcpError> {
+        self.write(&result_reply(id, result))
+    }
+
     /// Handles at most one incoming message, waiting up to `timeout` for it.
     /// Responses resolve their request; notifications and malformed lines are
     /// returned or recorded. An ended agent is an error on every path.
-    pub fn poll(&mut self, timeout: Duration) -> Result<Vec<(String, Value)>, AcpError> {
+    pub fn poll(&mut self, timeout: Duration) -> Result<Incoming, AcpError> {
         match self.inbox.recv_timeout(timeout) {
             Ok(JsonlMessage::Record(message)) => {
                 let dispatch = self.dispatcher.accept(message);
                 for reply in dispatch.replies {
                     self.write(&reply)?;
                 }
-                Ok(dispatch.notifications)
+                let mut requests = std::mem::take(&mut self.deferred);
+                requests.extend(dispatch.requests);
+                Ok(Incoming {
+                    notifications: dispatch.notifications,
+                    requests,
+                })
             }
             Ok(JsonlMessage::Malformed(line)) => {
                 self.dispatcher
                     .errors
                     .push(format!("a stdout line is not JSON: {}", truncate(&line)));
-                Ok(Vec::new())
+                Ok(Incoming::default())
             }
             Ok(JsonlMessage::Exited {
                 status,
@@ -375,7 +427,10 @@ impl Transport {
                 stderr_tail,
                 detail: self.detail(),
             }),
-            Err(std_mpsc::RecvTimeoutError::Timeout) => Ok(Vec::new()),
+            Err(std_mpsc::RecvTimeoutError::Timeout) => Ok(Incoming {
+                requests: std::mem::take(&mut self.deferred),
+                ..Incoming::default()
+            }),
             Err(std_mpsc::RecvTimeoutError::Disconnected) => Err(AcpError::Exited {
                 status: None,
                 stderr_tail: String::new(),
@@ -435,6 +490,7 @@ impl Transport {
                     for reply in dispatch.replies {
                         self.write(&reply)?;
                     }
+                    self.deferred.extend(dispatch.requests);
                 }
                 Ok(JsonlMessage::Malformed(line)) => self
                     .dispatcher
@@ -538,6 +594,32 @@ mod tests {
         assert_eq!(dispatch.replies[0]["id"], 7);
         assert_eq!(dispatch.replies[0]["error"]["code"], METHOD_NOT_FOUND);
         assert!(dispatcher.errors().is_empty());
+    }
+
+    #[test]
+    fn a_permission_request_is_surfaced_with_its_id() {
+        let mut dispatcher = Dispatcher::new();
+        let dispatch = dispatcher.accept_line(
+            r#"{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"c1"},"options":[{"optionId":"a","name":"Allow","kind":"allow_once"}]}}"#,
+        );
+        assert!(dispatch.replies.is_empty());
+        assert_eq!(
+            dispatch.requests,
+            vec![ServerRequest {
+                id: 7,
+                method: PERMISSION_METHOD.to_string(),
+                params: json!({
+                    "sessionId": "s1",
+                    "toolCall": { "toolCallId": "c1" },
+                    "options": [{ "optionId": "a", "name": "Allow", "kind": "allow_once" }],
+                }),
+            }]
+        );
+        assert_eq!(
+            result_reply(7, json!({ "outcome": { "outcome": "cancelled" } }))["result"]["outcome"]
+                ["outcome"],
+            "cancelled"
+        );
     }
 
     #[test]

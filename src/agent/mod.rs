@@ -15,6 +15,26 @@ use serde_json::Value;
 pub mod acp;
 pub mod pi;
 
+/// One choice a permission request offers. `kind` is ACP's hint for the UI:
+/// `allow_once`, `allow_always`, `reject_once` or `reject_always`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionOption {
+    pub option_id: String,
+    pub name: String,
+    pub kind: String,
+}
+
+/// A `session/request_permission` the agent is blocked on. `id` is the
+/// JSON-RPC request id, which the backend answers exactly once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionRequest {
+    pub id: i64,
+    pub title: String,
+    pub kind: Option<String>,
+    pub tool_call_id: Option<String>,
+    pub options: Vec<PermissionOption>,
+}
+
 /// One thing an agent did, as the chat understands it.
 pub enum AgentEvent {
     /// A run began (`agent_start`).
@@ -61,6 +81,11 @@ pub enum AgentEvent {
     Commands(Value),
     /// Context usage: `used`, `size` and optionally `cost` tokens.
     Usage(Value),
+    /// The agent asks permission to run a tool and waits for the answer.
+    PermissionRequest(PermissionRequest),
+    /// A permission request was answered or cancelled by the backend; the id
+    /// is the JSON-RPC request id.
+    PermissionClosed(i64),
     /// The agent process ended.
     Exited {
         status: Option<ExitStatus>,
@@ -79,6 +104,8 @@ impl AgentEvent {
             | Self::Notice(_)
             | Self::Commands(_)
             | Self::Usage(_)
+            | Self::PermissionRequest(_)
+            | Self::PermissionClosed(_)
             | Self::Exited { .. } => None,
             Self::TurnStarted(record)
             | Self::TurnEnded(record)

@@ -20,8 +20,8 @@ use futures::channel::{mpsc as futures_mpsc, oneshot};
 use serde_json::{Value, json};
 
 use super::client::{ConnectionProfile, InitializeResult, initialize_params};
-use super::transport::{AcpError, RpcError, Transport};
-use crate::agent::{AgentBackend, AgentEvent, Spawned};
+use super::transport::{AcpError, PERMISSION_METHOD, RpcError, ServerRequest, Transport};
+use crate::agent::{AgentBackend, AgentEvent, PermissionOption, PermissionRequest, Spawned};
 use crate::attachments;
 
 /// Capacity of the worker → UI queue. The UI slowing down blocks the worker,
@@ -124,6 +124,140 @@ struct PromptRun {
     cancel_deadline: Option<Instant>,
 }
 
+/// Permission requests the agent is blocked on, in arrival order. Removing a
+/// request when it is answered is what guarantees each one is answered once.
+#[derive(Default)]
+struct PermissionQueue {
+    pending: VecDeque<PermissionRequest>,
+}
+
+impl PermissionQueue {
+    fn push(&mut self, request: PermissionRequest) {
+        self.pending.push_back(request);
+    }
+
+    /// Removes `id` and returns its answer. A missing id means it was already
+    /// answered or cancelled. An option the request did not offer is treated
+    /// as a cancel, never as an allow.
+    fn answer(&mut self, id: i64, option_id: Option<&str>) -> Option<(i64, Value)> {
+        let position = self.pending.iter().position(|request| request.id == id)?;
+        let request = self.pending.remove(position)?;
+        let selected = option_id.filter(|option_id| {
+            request
+                .options
+                .iter()
+                .any(|option| option.option_id == *option_id)
+        });
+        let result = match selected {
+            Some(option_id) => selected_permission(option_id),
+            None => cancelled_permission(),
+        };
+        Some((id, result))
+    }
+
+    /// Answers every pending request as cancelled, in arrival order.
+    fn cancel_all(&mut self) -> Vec<(i64, Value)> {
+        self.pending
+            .drain(..)
+            .map(|request| (request.id, cancelled_permission()))
+            .collect()
+    }
+}
+
+/// The ACP result for a chosen option.
+fn selected_permission(option_id: &str) -> Value {
+    json!({ "outcome": { "outcome": "selected", "optionId": option_id } })
+}
+
+/// The ACP result for a request the client cancels.
+fn cancelled_permission() -> Value {
+    json!({ "outcome": { "outcome": "cancelled" } })
+}
+
+/// Parses the `session/request_permission` params. A request without a usable
+/// option is answered as cancelled instead of leaving the agent blocked.
+fn parse_permission(request: &ServerRequest) -> Result<PermissionRequest, String> {
+    if request.method != PERMISSION_METHOD {
+        return Err(format!("not a permission request: {}", request.method));
+    }
+    let params = &request.params;
+    let tool_call = &params["toolCall"];
+    let title = tool_call["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .or_else(|| tool_call["kind"].as_str())
+        .unwrap_or("Tool call")
+        .to_string();
+    let options: Vec<PermissionOption> = params["options"]
+        .as_array()
+        .ok_or_else(|| "the permission request has no options".to_string())?
+        .iter()
+        .filter_map(|option| {
+            let option_id = option["optionId"].as_str()?.to_string();
+            let name = option["name"]
+                .as_str()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or(&option_id)
+                .to_string();
+            let kind = option["kind"].as_str().unwrap_or("allow_once").to_string();
+            Some(PermissionOption {
+                option_id,
+                name,
+                kind,
+            })
+        })
+        .collect();
+    if options.is_empty() {
+        return Err("the permission request has no usable options".to_string());
+    }
+    Ok(PermissionRequest {
+        id: request.id,
+        title,
+        kind: tool_call["kind"].as_str().map(str::to_string),
+        tool_call_id: tool_call["toolCallId"].as_str().map(str::to_string),
+        options,
+    })
+}
+
+/// Answers one permission request and closes it in the UI. Returns false when
+/// the chat is gone. A request whose id is no longer pending is ignored, so an
+/// answer can never be written twice.
+fn answer_permission(
+    transport: &mut Transport,
+    permissions: &mut PermissionQueue,
+    events: &mut Emitter,
+    id: i64,
+    option_id: Option<&str>,
+) -> bool {
+    let Some((id, result)) = permissions.answer(id, option_id) else {
+        return true;
+    };
+    if let Err(error) = transport.respond(id, result)
+        && !events.send(AgentEvent::Notice(format!(
+            "could not answer the permission request: {error}"
+        )))
+    {
+        return false;
+    }
+    events.send(AgentEvent::PermissionClosed(id))
+}
+
+/// Cancels every pending request and tells the UI to close them. Returns false
+/// when the chat is gone.
+fn cancel_permissions(
+    transport: &mut Transport,
+    permissions: &mut PermissionQueue,
+    events: &mut Emitter,
+) -> bool {
+    let mut alive = true;
+    for (id, result) in permissions.cancel_all() {
+        let _ = transport.respond(id, result);
+        alive &= events.send(AgentEvent::PermissionClosed(id));
+    }
+    alive
+}
+
 enum Settlement {
     Response(Value),
     Error(String),
@@ -152,11 +286,13 @@ fn run_worker(
     eprintln!("pi-gpui: ACP session {session_id} ready ({label})");
     let mut mapper = UpdateMapper::new(session_id.clone());
     let mut queue: VecDeque<String> = VecDeque::new();
+    let mut permissions = PermissionQueue::default();
     let mut active: Option<PromptRun> = None;
     let mut exit: Option<(Option<std::process::ExitStatus>, String)> = None;
 
     'worker: loop {
         if stop.load(Ordering::Relaxed) {
+            cancel_permissions(&mut transport, &mut permissions, &mut events);
             break;
         }
 
@@ -174,6 +310,10 @@ fn run_worker(
                     }
                 }
                 Some("abort") => {
+                    // A cancel must never leave the agent blocked on a dialog.
+                    if !cancel_permissions(&mut transport, &mut permissions, &mut events) {
+                        break 'worker;
+                    }
                     if let Some(run) = &mut active
                         && !run.cancel_sent
                     {
@@ -194,12 +334,31 @@ fn run_worker(
                         }
                     }
                 }
+                Some("permission_response") => {
+                    if let Some(request_id) = command["requestId"].as_i64() {
+                        let option_id = if command["cancel"].as_bool() == Some(true) {
+                            None
+                        } else {
+                            command["optionId"].as_str()
+                        };
+                        if !answer_permission(
+                            &mut transport,
+                            &mut permissions,
+                            &mut events,
+                            request_id,
+                            option_id,
+                        ) {
+                            break 'worker;
+                        }
+                    }
+                }
                 // get_*, compact, set_model and the rest have no ACP answer
                 // in this ticket.
                 _ => {}
             }
         }
         if shut_down {
+            cancel_permissions(&mut transport, &mut permissions, &mut events);
             break;
         }
 
@@ -234,16 +393,41 @@ fn run_worker(
             IDLE_SLICE
         };
         match transport.poll(timeout) {
-            Ok(notifications) => {
-                for (method, params) in notifications {
+            Ok(incoming) => {
+                for (method, params) in incoming.notifications {
                     for event in mapper.map_notification(&method, &params) {
                         if !events.send(event) {
                             break 'worker;
                         }
                     }
                 }
+                for request in incoming.requests {
+                    let permission = match parse_permission(&request) {
+                        Ok(permission) => permission,
+                        Err(error) => {
+                            let _ = transport.respond(request.id, cancelled_permission());
+                            if !events.send(AgentEvent::Notice(format!(
+                                "{label}: ignored a permission request: {error}"
+                            ))) {
+                                break 'worker;
+                            }
+                            continue;
+                        }
+                    };
+                    // Outside a prompt turn there is no one to ask; the turn
+                    // that would have consumed it is gone.
+                    if active.is_none() {
+                        let _ = transport.respond(permission.id, cancelled_permission());
+                        continue;
+                    }
+                    permissions.push(permission.clone());
+                    if !events.send(AgentEvent::PermissionRequest(permission)) {
+                        break 'worker;
+                    }
+                }
             }
             Err(error) => {
+                cancel_permissions(&mut transport, &mut permissions, &mut events);
                 if active.is_some() {
                     for event in mapper.stop_stream() {
                         events.send(event);
@@ -273,6 +457,10 @@ fn run_worker(
         let Some(settlement) = settlement else {
             continue;
         };
+        // The prompt answer is final: nothing may stay blocked on a dialog.
+        if !cancel_permissions(&mut transport, &mut permissions, &mut events) {
+            break 'worker;
+        }
         active = None;
         let events_for_turn = match settlement {
             Settlement::Response(result) => {
@@ -292,6 +480,7 @@ fn run_worker(
         }
     }
 
+    cancel_permissions(&mut transport, &mut permissions, &mut events);
     let tail = transport.finish();
     if let Some((status, stderr_tail)) = exit {
         events.send(AgentEvent::Exited {
@@ -1419,6 +1608,115 @@ mod tests {
         }));
         assert!(text.contains("Invalid params"));
         assert!(text.contains("prompt"));
+    }
+
+    fn permission_params(id: &str) -> Value {
+        json!({
+            "sessionId": "s1",
+            "toolCall": {
+                "toolCallId": id,
+                "title": "shell · rm -rf build",
+                "kind": "execute",
+            },
+            "options": [
+                { "optionId": "allow-once", "name": "Allow once", "kind": "allow_once" },
+                { "optionId": "allow-always", "name": "Always allow", "kind": "allow_always" },
+                { "optionId": "reject-once", "name": "Reject", "kind": "reject_once" },
+            ],
+        })
+    }
+
+    fn permission_request(id: i64) -> PermissionRequest {
+        PermissionRequest {
+            id,
+            title: "shell · rm -rf build".to_string(),
+            kind: Some("execute".to_string()),
+            tool_call_id: Some("call-1".to_string()),
+            options: vec![
+                PermissionOption {
+                    option_id: "allow-once".to_string(),
+                    name: "Allow once".to_string(),
+                    kind: "allow_once".to_string(),
+                },
+                PermissionOption {
+                    option_id: "reject-once".to_string(),
+                    name: "Reject".to_string(),
+                    kind: "reject_once".to_string(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn a_permission_request_keeps_its_id_tool_and_options() {
+        let request = parse_permission(&ServerRequest {
+            id: 7,
+            method: PERMISSION_METHOD.to_string(),
+            params: permission_params("call-1"),
+        })
+        .unwrap();
+        assert_eq!(request.id, 7);
+        assert_eq!(request.title, "shell · rm -rf build");
+        assert_eq!(request.kind.as_deref(), Some("execute"));
+        assert_eq!(request.tool_call_id.as_deref(), Some("call-1"));
+        assert_eq!(request.options.len(), 3);
+        assert_eq!(request.options[2].option_id, "reject-once");
+        assert_eq!(request.options[2].kind, "reject_once");
+
+        let missing = parse_permission(&ServerRequest {
+            id: 8,
+            method: PERMISSION_METHOD.to_string(),
+            params: json!({ "toolCall": {}, "options": [] }),
+        });
+        assert!(missing.is_err());
+    }
+
+    #[test]
+    fn permission_outcomes_use_the_acp_envelopes() {
+        assert_eq!(
+            selected_permission("allow-once"),
+            json!({ "outcome": { "outcome": "selected", "optionId": "allow-once" } })
+        );
+        assert_eq!(
+            cancelled_permission(),
+            json!({ "outcome": { "outcome": "cancelled" } })
+        );
+    }
+
+    #[test]
+    fn permission_queue_answers_in_order_and_only_once() {
+        let mut queue = PermissionQueue::default();
+        queue.push(permission_request(10));
+        queue.push(permission_request(11));
+
+        // The second request is answered first; nothing about order is lost.
+        assert_eq!(
+            queue.answer(11, Some("reject-once")),
+            Some((
+                11,
+                json!({ "outcome": { "outcome": "selected", "optionId": "reject-once" } })
+            ))
+        );
+        // A second answer for the same request is dropped.
+        assert_eq!(queue.answer(11, Some("allow-once")), None);
+        // An option the request did not offer cancels, never allows.
+        assert_eq!(
+            queue.answer(10, Some("allow-once-forged")),
+            Some((10, cancelled_permission()))
+        );
+        assert_eq!(queue.answer(10, None), None);
+    }
+
+    #[test]
+    fn cancelling_drains_every_pending_permission_in_order() {
+        let mut queue = PermissionQueue::default();
+        queue.push(permission_request(1));
+        queue.push(permission_request(2));
+        assert_eq!(
+            queue.cancel_all(),
+            vec![(1, cancelled_permission()), (2, cancelled_permission())]
+        );
+        assert_eq!(queue.answer(1, Some("allow-once")), None);
     }
 
     #[test]

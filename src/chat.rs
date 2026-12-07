@@ -23,7 +23,7 @@ mod transcript;
 mod tree;
 mod usage;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -39,7 +39,7 @@ use gpui::{
 };
 use serde_json::{Value, json};
 
-use crate::agent::{AgentBackend, AgentEvent};
+use crate::agent::{AgentBackend, AgentEvent, PermissionRequest};
 use crate::attachments::{self, Picture};
 use crate::file_tree::DraggedFile;
 use crate::markdown::{self, Node};
@@ -516,6 +516,10 @@ pub struct ChatView {
     animation: AnimationTicker,
     /// The extension dialog pi is waiting on.
     dialog: Option<dialog::PendingDialog>,
+    /// The ACP permission request the agent is blocked on.
+    permission: Option<dialog::PendingPermission>,
+    /// Permission requests that arrived while another one was open.
+    permission_queue: VecDeque<PermissionRequest>,
     /// Prompt history (↑/↓ in the composer): steps back from the newest
     /// prompt to the draft.
     history: Option<(usize, SharedString)>,
@@ -715,6 +719,8 @@ impl ChatView {
             _selection_subscription: selection_subscription,
             animation: AnimationTicker::default(),
             dialog: None,
+            permission: None,
+            permission_queue: VecDeque::new(),
             history: None,
             external_runs: HashMap::new(),
             external_polling: false,
@@ -1281,6 +1287,8 @@ impl ChatView {
                     self.slash_commands.extend(slash::from_acp(&record));
                 }
                 AgentEvent::Usage(usage) => self.apply_acp_usage(&usage, cx),
+                AgentEvent::PermissionRequest(request) => self.show_permission_request(request, cx),
+                AgentEvent::PermissionClosed(id) => self.close_permission(id, cx),
                 AgentEvent::Exited {
                     status,
                     stderr_tail,

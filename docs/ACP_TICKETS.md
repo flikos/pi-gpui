@@ -242,6 +242,11 @@ Migrating pi sessions into goose or the reverse.
 **Estimate:** 0.5 week
 **Branch:** `feat/acp-permissions`
 
+**Status:** done, 2026-12-07. `cargo fmt --check`, `cargo clippy --all-targets`,
+`cargo test` (199 passed, 2 ignored). A scripted ACP child through the UI
+harness showed Allow, Reject (`Rejected by the user.`), a queued second request,
+Stop with `Cancelled.`, exactly one reply per request and no leaked child.
+
 ### Context
 
 ACP agents call `session/request_permission` from the agent side and block the

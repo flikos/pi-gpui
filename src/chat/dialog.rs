@@ -53,6 +53,13 @@ pub(super) struct PendingDialog {
     _timeout: Task<()>,
 }
 
+/// ACP's `session/request_permission` as a modal. Unlike pi dialogs it is not
+/// a transcript row: the agent is blocked until one of its options is chosen.
+pub(super) struct PendingPermission {
+    pub request: PermissionRequest,
+    pub highlight: usize,
+}
+
 impl DialogKind {
     fn choices(&self) -> Vec<String> {
         match self {
@@ -68,6 +75,187 @@ impl DialogKind {
 }
 
 impl ChatView {
+    /// Shows a permission request, or queues it behind the open one.
+    pub(super) fn show_permission_request(
+        &mut self,
+        request: PermissionRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let duplicate = self
+            .permission
+            .as_ref()
+            .is_some_and(|current| current.request.id == request.id)
+            || self
+                .permission_queue
+                .iter()
+                .any(|queued| queued.id == request.id);
+        if duplicate {
+            return;
+        }
+        if self.permission.is_none() && self.dialog.is_none() {
+            self.open_permission(request, cx);
+        } else {
+            self.permission_queue.push_back(request);
+        }
+    }
+
+    fn open_permission(&mut self, request: PermissionRequest, cx: &mut Context<Self>) {
+        let title = request.title.clone();
+        self.permission = Some(PendingPermission {
+            request,
+            highlight: 0,
+        });
+        self.focus_dialog = true;
+        cx.emit(ChatEvent::NeedsInput(title));
+    }
+
+    /// Opens the next queued request once no other modal is in the way.
+    pub(super) fn show_next_permission(&mut self, cx: &mut Context<Self>) {
+        if self.permission.is_some() || self.dialog.is_some() {
+            return;
+        }
+        if let Some(request) = self.permission_queue.pop_front() {
+            self.open_permission(request, cx);
+        }
+    }
+
+    /// The backend answered or cancelled a request by itself (an abort, a
+    /// finished turn or a dead agent), so the modal just closes.
+    pub(super) fn close_permission(&mut self, id: i64, cx: &mut Context<Self>) {
+        let closed = self
+            .permission
+            .as_ref()
+            .is_some_and(|current| current.request.id == id);
+        if closed {
+            let request = self.permission.take().expect("checked above").request;
+            self.fail_permission_tool(&request, "Cancelled.");
+            self.show_next_permission(cx);
+            cx.notify();
+        } else {
+            self.permission_queue.retain(|queued| queued.id != id);
+        }
+    }
+
+    /// Choses one option for the open request.
+    pub(super) fn answer_permission(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(pending) = &self.permission else {
+            return;
+        };
+        let Some(option) = pending.request.options.get(index) else {
+            return;
+        };
+        let request = pending.request.clone();
+        let command = json!({
+            "type": "permission_response",
+            "requestId": request.id,
+            "optionId": option.option_id,
+        });
+        let rejected = option.kind.starts_with("reject");
+        if let Err(error) = self.send(command) {
+            self.push_notice(Tone::Error, error);
+        }
+        self.permission = None;
+        if rejected {
+            self.fail_permission_tool(&request, "Rejected.");
+        }
+        self.show_next_permission(cx);
+        cx.notify();
+    }
+
+    /// Esc: reject once when the request offers it, otherwise cancel.
+    pub(super) fn cancel_permission(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = &self.permission else {
+            return;
+        };
+        if let Some(index) = pending
+            .request
+            .options
+            .iter()
+            .position(|option| option.kind == "reject_once")
+        {
+            self.answer_permission(index, cx);
+            return;
+        }
+        let request = pending.request.clone();
+        if let Err(error) = self.send(json!({
+            "type": "permission_response",
+            "requestId": request.id,
+            "cancel": true,
+        })) {
+            self.push_notice(Tone::Error, error);
+        }
+        self.permission = None;
+        self.fail_permission_tool(&request, "Cancelled.");
+        self.show_next_permission(cx);
+        cx.notify();
+    }
+
+    /// Marks the tool row the request guards as failed at once, so no stale
+    /// spinner survives the dialog's close. A later ACP update may replace it.
+    fn fail_permission_tool(&mut self, request: &PermissionRequest, text: &str) {
+        let Some(call_id) = request.tool_call_id.as_deref() else {
+            return;
+        };
+        let Some(index) = self.transcript.tool_rows.get(call_id).copied() else {
+            return;
+        };
+        let record = json!({
+            "type": "tool_execution_end",
+            "toolCallId": call_id,
+            "result": { "content": [{ "type": "text", "text": text }] },
+            "isError": true,
+        });
+        if self
+            .transcript
+            .apply_tool_result(index, &record, true, &[], None)
+            .is_some()
+        {
+            let previous_len = self.transcript.rows.len();
+            self.sync_list(previous_len, vec![index]);
+        }
+    }
+
+    fn move_permission_highlight(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(pending) = &mut self.permission else {
+            return;
+        };
+        let count = pending.request.options.len();
+        if count == 0 {
+            return;
+        }
+        pending.highlight =
+            (pending.highlight as isize + delta).rem_euclid(count as isize) as usize;
+        cx.notify();
+    }
+
+    pub(super) fn permission_key_down(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let modifiers = &event.keystroke.modifiers;
+        if modifiers.platform || modifiers.control || modifiers.alt || modifiers.function {
+            return false;
+        }
+        let count = self
+            .permission
+            .as_ref()
+            .map_or(0, |pending| pending.request.options.len());
+        let Some(index) = event
+            .keystroke
+            .key
+            .parse::<usize>()
+            .ok()
+            .filter(|number| (1..=count.min(9)).contains(number))
+            .map(|number| number - 1)
+        else {
+            return false;
+        };
+        cx.stop_propagation();
+        self.answer_permission(index, cx);
+        true
+    }
+
     /// Shows a dialog request in the transcript. Returns false for other methods.
     pub(super) fn open_dialog(
         &mut self,
@@ -214,6 +402,7 @@ impl ChatView {
         self.respond_dialog(&id, response);
         let mut changed = Vec::new();
         self.close_dialog(state, &mut changed, cx);
+        self.show_next_permission(cx);
         self.sync_list(self.transcript.rows.len(), changed);
         cx.emit(ChatEvent::Changed);
         cx.notify();
@@ -368,7 +557,7 @@ impl ChatView {
 
     /// The card takes the keys while a select or confirm waits.
     pub(super) fn dialog_takes_keys(&self) -> bool {
-        self.pending_choices().is_some()
+        self.permission.is_some() || self.pending_choices().is_some()
     }
 
     /// Enter in the composer while a dialog waits. Returns true when the text
@@ -419,11 +608,19 @@ impl ChatView {
     }
 
     pub(super) fn dialog_up(&mut self, _: &DialogUp, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_dialog_highlight(-1, cx);
+        if self.permission.is_some() {
+            self.move_permission_highlight(-1, cx);
+        } else {
+            self.move_dialog_highlight(-1, cx);
+        }
     }
 
     pub(super) fn dialog_down(&mut self, _: &DialogDown, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_dialog_highlight(1, cx);
+        if self.permission.is_some() {
+            self.move_permission_highlight(1, cx);
+        } else {
+            self.move_dialog_highlight(1, cx);
+        }
     }
 
     fn move_dialog_highlight(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -448,6 +645,10 @@ impl ChatView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(highlight) = self.permission.as_ref().map(|pending| pending.highlight) {
+            self.answer_permission(highlight, cx);
+            return;
+        }
         if let Some(highlight) = self.dialog.as_ref().map(|dialog| dialog.highlight) {
             self.pick_choice(highlight, cx);
         }
@@ -459,11 +660,18 @@ impl ChatView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.cancel_dialog(cx);
+        if self.permission.is_some() {
+            self.cancel_permission(cx);
+        } else {
+            self.cancel_dialog(cx);
+        }
     }
 
     /// Digits pick a choice, Y and N answer a confirm.
     pub(super) fn dialog_key_down(&mut self, event: &gpui::KeyDownEvent, cx: &mut Context<Self>) {
+        if self.permission.is_some() && self.permission_key_down(event, cx) {
+            return;
+        }
         let modifiers = &event.keystroke.modifiers;
         if modifiers.platform || modifiers.control || modifiers.alt || modifiers.function {
             return;
@@ -489,7 +697,14 @@ impl ChatView {
 
     /// Moves focus where the new dialog is answered. Called from render.
     pub(super) fn focus_pending_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !std::mem::take(&mut self.focus_dialog) || self.dialog.is_none() {
+        if !std::mem::take(&mut self.focus_dialog) {
+            return;
+        }
+        if self.permission.is_some() {
+            window.focus(&self.focus_handle, cx);
+            return;
+        }
+        if self.dialog.is_none() {
             return;
         }
         if self.dialog_takes_keys() {
@@ -693,5 +908,139 @@ impl ChatView {
             .child(body)
             .children(hints)
             .into_any_element()
+    }
+
+    /// The permission modal: one request at a time, in the dialog card's look.
+    pub(super) fn render_permission_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pending = self.permission.as_ref()?;
+        let request = &pending.request;
+        let colors = cx.theme().colors.clone();
+        let key = |part: &str| SharedString::from(format!("permission:{part}"));
+        let count = request.options.len();
+
+        let options = request.options.iter().enumerate().map(|(index, option)| {
+            let active = index == pending.highlight;
+            let reject = option.kind.starts_with("reject");
+            h_flex()
+                .id(("permission-option", index))
+                .items_center()
+                .gap(px(8.))
+                .px(px(8.))
+                .py(px(6.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .when(active, |this| this.bg(colors.element_selected))
+                .hover(|style| style.bg(colors.element_hover))
+                .child(KeyHint::new(format!("{}", index + 1)))
+                .child(
+                    Label::new(option.name.clone())
+                        .size(LabelSize::Small)
+                        .color(if reject { Color::Muted } else { Color::Default }),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.answer_permission(index, cx)))
+        });
+
+        let hint = |keys: &'static str, text: &'static str| {
+            h_flex().gap(px(4.)).child(KeyHint::new(keys)).child(
+                Label::new(text)
+                    .size(LabelSize::XSmall)
+                    .color(Color::Placeholder),
+            )
+        };
+        let kind = request.kind.as_deref().map(permission_kind_label);
+        let queued = self.permission_queue.len();
+
+        Some(
+            v_flex()
+                .absolute()
+                .top(px(12.))
+                .left(px(0.))
+                .right(px(0.))
+                .items_center()
+                .child(
+                    v_flex()
+                        .id("permission-dialog")
+                        .w(px(560.))
+                        .max_w_full()
+                        .m(px(16.))
+                        .gap(px(8.))
+                        .px(px(12.))
+                        .py(px(10.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(colors.border_focused)
+                        .bg(crate::ui::overlay_background(&colors))
+                        .shadow_lg()
+                        .occlude()
+                        .child(
+                            h_flex()
+                                .gap(px(6.))
+                                .child(
+                                    Icon::new(IconName::Tool)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Accent),
+                                )
+                                .child(
+                                    Label::new("Permission needed")
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Muted)
+                                        .weight(FontWeight::MEDIUM),
+                                )
+                                .when_some(kind, |this, kind| {
+                                    this.child(
+                                        Label::new(kind)
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Placeholder),
+                                    )
+                                }),
+                        )
+                        .child(
+                            SelectableText::new(
+                                key("title"),
+                                SharedString::from(request.title.clone()),
+                                &self.selection,
+                            )
+                            .size(LabelSize::Small),
+                        )
+                        .child(v_flex().gap(px(2.)).children(options))
+                        .child(
+                            h_flex()
+                                .gap(px(12.))
+                                .child(hint("↑↓", "choose"))
+                                .child(hint("Enter", "answer"))
+                                .child(hint("Esc", "reject"))
+                                .when(count == 0, |this| {
+                                    this.child(
+                                        Label::new("No options were supplied")
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Muted),
+                                    )
+                                })
+                                .when(queued > 0, |this| {
+                                    this.child(
+                                        Label::new(format!("{queued} more waiting"))
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Placeholder),
+                                    )
+                                }),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+fn permission_kind_label(kind: &str) -> &'static str {
+    match kind {
+        "execute" => "command",
+        "edit" => "file edit",
+        "read" => "file read",
+        "delete" => "file delete",
+        "move" => "file move",
+        "search" => "search",
+        "fetch" => "fetch",
+        "think" => "thinking",
+        "switch_mode" => "mode switch",
+        _ => "tool call",
     }
 }

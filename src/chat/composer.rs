@@ -108,6 +108,11 @@ impl ChatView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A permission request is the agent's question: reject it first.
+        if self.permission.is_some() {
+            self.cancel_permission(cx);
+            return;
+        }
         // Esc first dismisses the question pi waits on, then stops the run.
         if self.dialog.is_some() {
             self.cancel_dialog(cx);
