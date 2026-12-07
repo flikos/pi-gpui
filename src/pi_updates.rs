@@ -208,7 +208,8 @@ mod tests {
         assert!(!is_newer("1.0.0", "1.0.0"));
         let version = |text| Version::find_in(text).unwrap();
         assert_eq!(compatibility(version("1.5.9")), PiCompatibility::Supported);
-        assert_eq!(compatibility(version("1.6.0")), PiCompatibility::Untested);
+        assert_eq!(compatibility(version("1.8.9")), PiCompatibility::Supported);
+        assert_eq!(compatibility(version("1.9.0")), PiCompatibility::Untested);
         assert_eq!(
             compatibility(version("2.0.0")),
             PiCompatibility::NeedsAppUpdate
