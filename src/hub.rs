@@ -376,6 +376,7 @@ enum SettingsSection {
     Appearance,
     Notifications,
     Fonts,
+    Version,
     /// A plugin's own settings, named after the plugin.
     Plugin(SharedString),
 }
@@ -389,6 +390,7 @@ impl SettingsSection {
             Self::Appearance => "appearance".into(),
             Self::Notifications => "notifications".into(),
             Self::Fonts => "fonts".into(),
+            Self::Version => "version".into(),
             Self::Plugin(name) => format!("plugin:{name}").into(),
         }
     }
@@ -400,6 +402,7 @@ impl SettingsSection {
             Self::Appearance => "Appearance".into(),
             Self::Notifications => "Notifications".into(),
             Self::Fonts => "Fonts".into(),
+            Self::Version => "Version".into(),
             Self::Plugin(name) => name.clone(),
         }
     }
@@ -411,6 +414,7 @@ impl SettingsSection {
             Self::Appearance => IconName::Eye,
             Self::Notifications => IconName::Info,
             Self::Fonts => IconName::File,
+            Self::Version => IconName::Fork,
             Self::Plugin(_) => IconName::Tool,
         }
     }
@@ -739,7 +743,7 @@ impl HubView {
                 this.ensure_plugin_fields(cx);
                 cx.notify();
             }),
-            // The update chip lives in the title bar; manual checks report here.
+            // Upstream news lives in the footer; manual checks report here.
             cx.observe(&AutoUpdater::global(cx), |this, updater, cx| {
                 let result = updater.update(cx, |updater, _| updater.take_manual_result());
                 if let Some(result) = result {

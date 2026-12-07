@@ -431,8 +431,8 @@ impl HubView {
         )
     }
 
-    /// Zed-style: quiet while downloading, a button once the update is ready;
-    /// while this build only watches upstream, a quiet marker.
+    /// Zed-style: quiet while downloading, a button once the update is ready.
+    /// Upstream news is a quiet row in the sidebar footer, not a title-bar chip.
     pub(super) fn render_update_chip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         match AutoUpdater::global(cx).read(cx).status().clone() {
             UpdateStatus::Downloading(version) => Some(
@@ -455,18 +455,6 @@ impl HubView {
                     .on_click(cx.listener(|this, _, window, cx| this.restart_to_update(window, cx)))
                     .into_any_element(),
             ),
-            UpdateStatus::Upstream { version, url } => {
-                let chip = self
-                    .update_chip(
-                        "upstream-release",
-                        format!("upstream {version}"),
-                        false,
-                        UpdatePopover::Upstream,
-                        cx,
-                    )
-                    .tooltip(Tooltip::text(format!("Upstream {version}: {url}")));
-                Some(self.with_update_popover(chip, UpdatePopover::Upstream, cx))
-            }
             _ => None,
         }
     }

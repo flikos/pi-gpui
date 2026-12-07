@@ -149,7 +149,11 @@ impl HubView {
             );
             return buttons;
         }
-        if let Some(version) = self.pi_updates.pi {
+        let installed = match &self.installation {
+            InstallationState::Ready(installation) => Some(installation.version),
+            _ => None,
+        };
+        if let Some(version) = pi_update_news(installed, self.pi_updates.pi) {
             let accent =
                 pi_updates::compatibility(version) != pi_updates::PiCompatibility::NeedsAppUpdate;
             let element = self.update_chip(
@@ -267,24 +271,22 @@ impl HubView {
             .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_update_popover(cx)))
     }
 
-    /// The upstream marker's popover: what came out, and the two ways to deal
-    /// with it. Nothing is downloaded.
+    /// The upstream news marker's popover: what is new, and the two ways to
+    /// deal with it. Nothing is downloaded.
     pub(super) fn render_upstream_popover(&self, cx: &mut Context<Self>) -> AnyElement {
         let UpdateStatus::Upstream { version, .. } =
             AutoUpdater::global(cx).read(cx).status().clone()
         else {
             return div().into_any_element();
         };
-        let compare = format!(
-            "https://github.com/{UPSTREAM_REPOSITORY}/compare/v{UPSTREAM_BASE}...v{version}"
-        );
+        let compare = upstream_compare_url(&version);
         self.update_popover_frame(cx)
             .child(
-                Label::new("upstream release")
+                Label::new("upstream news")
                     .size(LabelSize::Small)
                     .color(Color::Placeholder),
             )
-            .child(Label::new(format!("Upstream released v{version}")).weight(FontWeight::MEDIUM))
+            .child(Label::new(format!("Upstream v{version} is out")).weight(FontWeight::MEDIUM))
             .child(
                 Label::new("This build is a fork with its own features; nothing is downloaded.")
                     .size(LabelSize::Small)
@@ -311,13 +313,13 @@ impl HubView {
     }
 
     pub(super) fn render_pi_update_popover(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(latest) = self.pi_updates.pi else {
+        let InstallationState::Ready(installation) = &self.installation else {
             return div().into_any_element();
         };
-        let current = match &self.installation {
-            InstallationState::Ready(installation) => installation.version.to_string(),
-            _ => "?".to_string(),
+        let Some(latest) = pi_update_news(Some(installation.version), self.pi_updates.pi) else {
+            return div().into_any_element();
         };
+        let current = installation.version.to_string();
         let (note, color, allowed) = match pi_updates::compatibility(latest) {
             pi_updates::PiCompatibility::Supported => (
                 "Works with this version of Pi GPUI.".to_string(),
@@ -437,5 +439,45 @@ impl HubView {
                 )
             })
             .into_any_element()
+    }
+}
+
+/// The GitHub comparison from the upstream base this build includes to
+/// `version`, used by the popover and the Version settings section.
+pub(super) fn upstream_compare_url(version: &crate::pi::Version) -> String {
+    format!("https://github.com/{UPSTREAM_REPOSITORY}/compare/v{UPSTREAM_BASE}...v{version}")
+}
+
+/// The pi update worth offering: only when pi is installed and the cached
+/// version is newer. The cache can outlive a pi upgraded outside the app.
+pub(super) fn pi_update_news(
+    installed: Option<pi::Version>,
+    available: Option<pi::Version>,
+) -> Option<pi::Version> {
+    available.filter(|available| installed.is_some_and(|installed| *available > installed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn version(major: u64, minor: u64, patch: u64) -> pi::Version {
+        pi::Version {
+            major,
+            minor,
+            patch,
+        }
+    }
+
+    #[test]
+    fn a_pi_update_is_only_news_when_newer() {
+        let installed = Some(version(1, 8, 0));
+        assert_eq!(pi_update_news(installed, Some(version(1, 8, 0))), None);
+        assert_eq!(pi_update_news(installed, Some(version(1, 7, 9))), None);
+        assert_eq!(
+            pi_update_news(installed, Some(version(1, 9, 0))),
+            Some(version(1, 9, 0))
+        );
+        assert_eq!(pi_update_news(None, Some(version(1, 9, 0))), None);
     }
 }

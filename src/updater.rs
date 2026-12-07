@@ -1,9 +1,9 @@
-//! Updates: this build watches upstream releases and installs nothing.
+//! Upstream news: this build watches upstream releases and installs nothing.
 //!
 //! This build is a fork of `bytesbay/pi-gpui` with its own features, so it
 //! never installs an upstream release: a check compares versions, and a newer
-//! upstream release shows a quiet marker in the title bar until it is marked
-//! as reviewed. Nothing is downloaded, staged or swapped.
+//! upstream release shows a quiet marker in the sidebar footer until it is
+//! marked as reviewed. Nothing is downloaded, staged or swapped.
 //!
 //! The download-and-stage path is kept for the day this fork publishes its own
 //! releases; `RELEASES` picks which of the two a check does.

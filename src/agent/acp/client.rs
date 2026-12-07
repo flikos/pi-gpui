@@ -427,8 +427,7 @@ mod tests {
         };
         let error = missing
             .command()
-            .err()
-            .expect("a missing command must not produce a spawnable process");
+            .expect_err("a missing command must not produce a spawnable process");
         assert!(error.contains("full path"), "{error}");
 
         // A bare name that exists resolves to an absolute program; this is

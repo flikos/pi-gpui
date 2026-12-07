@@ -13,7 +13,7 @@ static NEXT_ACP_TEST: AtomicU64 = AtomicU64::new(0);
 impl HubView {
     pub(super) fn render_installation_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors.clone();
-        let footer = v_flex()
+        let mut footer = v_flex()
             .flex_none()
             .gap(px(6.))
             .px(px(12.))
@@ -21,22 +21,24 @@ impl HubView {
             .border_t_1()
             .border_color(colors.border_variant);
         match &self.installation {
-            InstallationState::Checking => footer.child(
-                h_flex()
-                    .gap(px(6.))
-                    .child(Spinner::new().size(IconSize::XSmall))
-                    .child(LoadingLabel::new("Checking pi…").size(LabelSize::Small)),
-            ),
+            InstallationState::Checking => {
+                footer = footer.child(
+                    h_flex()
+                        .gap(px(6.))
+                        .child(Spinner::new().size(IconSize::XSmall))
+                        .child(LoadingLabel::new("Checking pi…").size(LabelSize::Small)),
+                );
+            }
             InstallationState::Ready(installation) => {
                 let untested = installation.is_untested();
                 let buttons = self.render_update_buttons(cx);
-                footer.child(
+                footer = footer.child(
                     h_flex()
                         .gap(px(6.))
                         .child(self.render_pi_version(installation, untested))
                         .child(div().flex_1())
                         .children(buttons),
-                )
+                );
             }
             InstallationState::Failed(error) => {
                 let (color, label) = match error {
@@ -57,14 +59,32 @@ impl HubView {
                         format!("pi {} · not supported yet", installation.version),
                     ),
                 };
-                footer.child(
+                footer = footer.child(
                     h_flex()
                         .gap(px(6.))
                         .child(Indicator::dot(color))
                         .child(Label::new(label).size(LabelSize::Small).color(Color::Muted)),
-                )
+                );
             }
         }
+        // Upstream news sits under the pi row, whatever state pi is in. The
+        // popover is anchored by its bottom edge, so it opens upward and stays
+        // on screen at the bottom of the window.
+        if let UpdateStatus::Upstream { version, url } =
+            AutoUpdater::global(cx).read(cx).status().clone()
+        {
+            let chip = self
+                .update_chip(
+                    "upstream-release",
+                    format!("upstream news {version}"),
+                    false,
+                    UpdatePopover::Upstream,
+                    cx,
+                )
+                .tooltip(Tooltip::text(format!("Upstream {version}: {url}")));
+            footer = footer.child(self.with_update_popover(chip, UpdatePopover::Upstream, cx));
+        }
+        footer
     }
 
     /// Shown instead of the main area while pi cannot be used: what is wrong
@@ -372,9 +392,15 @@ impl HubView {
                     let Some(page) = &mut this.settings_page else {
                         return;
                     };
-                    if page.section != section {
+                    let switched = page.section != section;
+                    if switched {
                         page.section = section.clone();
                         cx.notify();
+                    }
+                    // Refresh the pi cache when the Version section opens;
+                    // rendering every frame must not touch the network.
+                    if switched && section == SettingsSection::Version {
+                        this.check_pi_updates(cx);
                     }
                 }))
                 .child(Label::new(title).size(LabelSize::Small).color(if selected {
@@ -390,6 +416,7 @@ impl HubView {
             item(SettingsSection::Appearance, cx),
             item(SettingsSection::Notifications, cx),
             item(SettingsSection::Fonts, cx),
+            item(SettingsSection::Version, cx),
         ];
         rows.extend(
             plugin_sections
@@ -1342,6 +1369,10 @@ impl HubView {
                 "Fonts".into(),
                 "Font families and text sizes for the interface, the conversation and code.".into(),
             ),
+            SettingsSection::Version => (
+                "Version".into(),
+                "This fork's own versioning, the installed pi, and what is new upstream. Upstream is watched for news only; nothing is installed.".into(),
+            ),
             SettingsSection::Plugin(name) => (
                 name.clone(),
                 format!("Settings that {name} declares in its plugin manifest.").into(),
@@ -1464,6 +1495,159 @@ impl HubView {
                     "Code size".into(),
                     "Text size of code blocks and tool output.".into(),
                     stepper("buffer_font_size", current.buffer_font_size, cx),
+                ));
+            }
+            SettingsSection::Version => {
+                let status = AutoUpdater::global(cx).read(cx).status().clone();
+                let installed = match &self.installation {
+                    InstallationState::Ready(installation) => Some(installation.version),
+                    _ => None,
+                };
+                let pi_news = super::updater::pi_update_news(installed, self.pi_updates.pi);
+                let base_line = crate::pi::Version::find_in(UPSTREAM_BASE)
+                    .map(|version| format!("{}.{}", version.major, version.minor))
+                    .unwrap_or_else(|| UPSTREAM_BASE.to_string());
+                let own_line = format!(
+                    "{}.{}",
+                    env!("CARGO_PKG_VERSION_MAJOR"),
+                    env!("CARGO_PKG_VERSION_MINOR")
+                );
+                rows.push(row(
+                    "App version".into(),
+                    format!(
+                        "Pi GPUI is a fork with its own version, independent of the upstream {base_line}.x line."
+                    )
+                    .into(),
+                    Label::new(format!("Pi GPUI {}", env!("CARGO_PKG_VERSION")))
+                        .weight(FontWeight::MEDIUM)
+                        .into_any_element(),
+                ));
+                rows.push(row(
+                    "Release line".into(),
+                    "This fork numbers its own releases. They do not follow upstream's numbers, and an upstream release never changes this line."
+                        .into(),
+                    Label::new(format!("{own_line}.x"))
+                        .weight(FontWeight::MEDIUM)
+                        .into_any_element(),
+                ));
+                let mut pi_control = v_flex()
+                    .items_end()
+                    .gap(px(6.))
+                    .child(
+                        Label::new(match installed {
+                            Some(version) => format!("pi {version}"),
+                            None => "pi not installed".to_string(),
+                        })
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                    );
+                if let Some(label) = &self.pi_updating {
+                    pi_control = pi_control.child(
+                        h_flex()
+                            .gap(px(4.))
+                            .child(Spinner::new().size(IconSize::XSmall))
+                            .child(LoadingLabel::new(label.clone()).size(LabelSize::XSmall)),
+                    );
+                } else if let Some(latest) = pi_news {
+                    let compatibility = pi_updates::compatibility(latest);
+                    let allowed = compatibility != pi_updates::PiCompatibility::NeedsAppUpdate;
+                    pi_control = pi_control.child(
+                        Button::new("update-pi-version", format!("Update pi to {latest}"))
+                            .style(ButtonStyle::Tinted(TintColor::Accent))
+                            .disabled(!allowed)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.run_pi_update(
+                                    format!("Updating pi to {latest}"),
+                                    Vec::new(),
+                                    cx,
+                                );
+                            })),
+                    );
+                    let note = match compatibility {
+                        pi_updates::PiCompatibility::Supported => None,
+                        pi_updates::PiCompatibility::Untested => Some(format!(
+                            "Not tested with this app yet (tested up to {}.{}.x).",
+                            pi::TESTED_PI.major,
+                            pi::TESTED_PI.minor
+                        )),
+                        pi_updates::PiCompatibility::NeedsAppUpdate => Some(format!(
+                            "This app supports pi {}.x; update Pi GPUI first.",
+                            pi::MIN_PI.major
+                        )),
+                    };
+                    if let Some(note) = note {
+                        pi_control = pi_control.child(
+                            Label::new(note).size(LabelSize::XSmall).color(if allowed {
+                                Color::Warning
+                            } else {
+                                Color::Error
+                            }),
+                        );
+                    }
+                }
+                rows.push(row(
+                    "pi".into(),
+                    "The pi coding agent this build runs. The version shown here is the one installed right now; only a newer pi is offered as an update."
+                        .into(),
+                    pi_control.into_any_element(),
+                ));
+                rows.push(row(
+                    "Upstream base".into(),
+                    format!(
+                        "The upstream code this build includes. Upstream is watched for news only; nothing from {UPSTREAM_REPOSITORY} is downloaded or installed."
+                    )
+                    .into(),
+                    Label::new(UPSTREAM_BASE)
+                        .weight(FontWeight::MEDIUM)
+                        .into_any_element(),
+                ));
+                let status_color = match &status {
+                    UpdateStatus::Failed(_) => Color::Warning,
+                    _ => Color::Muted,
+                };
+                let mut buttons = h_flex()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("check-for-news", "Check for news")
+                            .style(ButtonStyle::Filled)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.check_pi_updates(cx);
+                                AutoUpdater::global(cx)
+                                    .update(cx, |updater, cx| updater.check(true, cx));
+                            })),
+                    );
+                if let UpdateStatus::Upstream { version, .. } = &status {
+                    let compare = super::updater::upstream_compare_url(version);
+                    buttons = buttons
+                        .child(
+                            Button::new("compare-upstream-settings", "Compare on GitHub")
+                                .on_click(move |_, _, cx| cx.open_url(&compare)),
+                        )
+                        .child(
+                            Button::new("review-upstream-settings", "Mark as reviewed")
+                                .style(ButtonStyle::Tinted(TintColor::Accent))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.update_popover = None;
+                                    AutoUpdater::global(cx)
+                                        .update(cx, |updater, cx| updater.mark_reviewed(cx));
+                                })),
+                        );
+                }
+                rows.push(row(
+                    "Upstream news".into(),
+                    "What is new in upstream. Asking refreshes pi availability and looks at GitHub releases; nothing is installed automatically.".into(),
+                    v_flex()
+                        .items_end()
+                        .gap(px(8.))
+                        .child(
+                            Label::new(update_status_label(&status))
+                                .size(LabelSize::Small)
+                                .color(status_color),
+                        )
+                        .child(buttons)
+                        .into_any_element(),
                 ));
             }
             SettingsSection::Plugin(name) => {
@@ -1700,4 +1884,48 @@ fn trailing_lines(text: &str, count: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let start = lines.len().saturating_sub(count);
     lines[start..].join("\n")
+}
+
+/// The updater's state for the Version section, in plain words.
+fn update_status_label(status: &UpdateStatus) -> String {
+    match status {
+        UpdateStatus::Idle => "Not checked yet".to_string(),
+        UpdateStatus::Checking => "Checking…".to_string(),
+        UpdateStatus::Upstream { version, .. } => format!("Upstream v{version} is out"),
+        UpdateStatus::Downloading(version) => format!("Downloading v{version}…"),
+        UpdateStatus::Ready(version) => format!("v{version} is ready to install"),
+        UpdateStatus::UpToDate => "No upstream news".to_string(),
+        UpdateStatus::Failed(error) => format!("Check failed: {error}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pi::Version;
+
+    #[test]
+    fn update_status_reads_in_plain_words() {
+        assert_eq!(update_status_label(&UpdateStatus::Idle), "Not checked yet");
+        assert_eq!(update_status_label(&UpdateStatus::Checking), "Checking…");
+        assert_eq!(
+            update_status_label(&UpdateStatus::UpToDate),
+            "No upstream news"
+        );
+        assert_eq!(
+            update_status_label(&UpdateStatus::Upstream {
+                version: Version {
+                    major: 0,
+                    minor: 2,
+                    patch: 18,
+                },
+                url: "https://example.test".to_string(),
+            }),
+            "Upstream v0.2.18 is out"
+        );
+        assert_eq!(
+            update_status_label(&UpdateStatus::Failed("offline".to_string())),
+            "Check failed: offline"
+        );
+    }
 }

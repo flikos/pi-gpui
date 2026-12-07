@@ -109,8 +109,8 @@ const DEFAULT_FILE: &str = r#"// Pi GPUI settings.
   "notifications": "always",
 
   // The newest upstream release (bytesbay/pi-gpui) you looked at. This build
-  // is a fork and only watches upstream: a newer release shows in the title
-  // bar until it is marked as reviewed here.
+  // is a fork and only watches upstream: a newer release shows in the sidebar
+  // footer until it is marked as reviewed here.
   "upstream_reviewed": "",
 }
 "#;
@@ -151,7 +151,7 @@ pub struct Settings {
     /// empty is the first editor found.
     pub open_in: String,
     /// The newest upstream release the user reviewed; newer ones show a
-    /// marker in the title bar until they are reviewed too.
+    /// marker in the sidebar footer until they are reviewed too.
     pub upstream_reviewed: String,
     /// How much of pi's work the transcript shows.
     pub verbosity: String,
