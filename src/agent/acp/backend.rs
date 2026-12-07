@@ -1615,6 +1615,7 @@ fn live_output_text(update: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::acp::fake::collect_until;
 
     #[test]
     fn auth_errors_are_recognized_by_the_agents_own_words() {
@@ -2345,258 +2346,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    fn scripted_agent(
-        name: &str,
-        script: &str,
-    ) -> (std::path::PathBuf, ConnectionProfile, std::path::PathBuf) {
-        let directory = std::env::temp_dir().join(format!(
-            "pi-gpui-acp-{name}-{}-{}",
-            std::process::id(),
-            now_ms()
-        ));
-        std::fs::create_dir_all(&directory).unwrap();
-        let log = directory.join("requests.log");
-        let script_path = directory.join("agent.sh");
-        let script = script.replace("__LOG__", &log.to_string_lossy());
-        std::fs::write(&script_path, script).unwrap();
-        let profile = ConnectionProfile {
-            command: "/bin/sh".to_string(),
-            args: vec![script_path.to_string_lossy().into_owned()],
-            env: Vec::new(),
-            cwd: Some(directory.clone()),
-        };
-        (directory, profile, log)
-    }
-
-    #[cfg(unix)]
-    fn collect_until(
-        receiver: &mut futures_mpsc::Receiver<AgentEvent>,
-        timeout: Duration,
-        done: impl Fn(&AgentEvent) -> bool,
-    ) -> Vec<AgentEvent> {
-        let deadline = Instant::now() + timeout;
-        let mut events = Vec::new();
-        while Instant::now() < deadline {
-            while let Ok(event) = receiver.try_recv() {
-                let finished = done(&event);
-                events.push(event);
-                if finished {
-                    return events;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        panic!("the scripted agent did not deliver the expected event");
-    }
-
-    /// A load that the agent refuses leaves a notice and a new, usable session.
-    #[cfg(unix)]
-    #[test]
-    fn a_failed_load_starts_a_new_session() {
-        let script = r#"
-read line
-printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"close":{}}}}}'
-read line
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"unknown session"}}'
-read line
-printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"fresh-1"}}'
-while read line; do printf '%s\n' "$line" >> "__LOG__"; done
-"#;
-        let (directory, profile, log) = scripted_agent("load-error", script);
-        let (backend, mut events) = spawn(
-            &profile,
-            &directory,
-            "fake".to_string(),
-            Some("missing".to_string()),
-        )
-        .unwrap();
-        let seen = collect_until(
-            &mut events,
-            Duration::from_secs(5),
-            |event| matches!(event, AgentEvent::SessionOpened(id) if id == "fresh-1"),
-        );
-        assert!(seen.iter().any(|event| matches!(
-            event,
-            AgentEvent::Notice(text)
-                if text.contains("could not load session missing") && text.contains("unknown session")
-        )));
-        assert!(
-            !seen
-                .iter()
-                .any(|event| matches!(event, AgentEvent::Failed(_)))
-        );
-        drop(backend);
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline {
-            if std::fs::read_to_string(&log).is_ok_and(|text| text.contains("session/close")) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let requests = std::fs::read_to_string(&log).unwrap_or_default();
-        assert!(requests.contains("session/close"), "requests: {requests}");
-        let _ = std::fs::remove_dir_all(&directory);
-    }
-
-    /// A load replays history before the chat is usable, and the follow-up
-    /// prompt keeps the loaded session id.
-    #[cfg(unix)]
-    #[test]
-    fn a_load_replays_history_and_the_prompt_keeps_the_session() {
-        let script = r#"
-read line
-printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"close":{}}}}}'
-read line
-printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"hello"}}}}'
-printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi there"}}}}'
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"configOptions":[{"id":"provider","currentValue":"openai"},{"id":"model","currentValue":"gpt-5"}]}}'
-read line
-printf '%s\n' "$line" >> "__LOG__"
-case "$line" in
-  *'"sessionId":"s1"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}' ;;
-  *) printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"wrong session"}}' ;;
-esac
-while read line; do printf '%s\n' "$line" >> "__LOG__"; done
-"#;
-        let (directory, profile, log) = scripted_agent("load", script);
-        let (backend, mut events) = spawn(
-            &profile,
-            &directory,
-            "fake".to_string(),
-            Some("s1".to_string()),
-        )
-        .unwrap();
-        let replay = collect_until(&mut events, Duration::from_secs(5), |event| {
-            matches!(event, AgentEvent::SessionMeta(_))
-        });
-        assert!(
-            replay
-                .iter()
-                .any(|event| matches!(event, AgentEvent::SessionOpened(_)))
-        );
-        assert!(replay.iter().any(|event| matches!(
-            event,
-            AgentEvent::UserMessage(record)
-                if record["message"]["content"][0]["text"] == "hello"
-        )));
-        assert!(replay.iter().any(|event| matches!(
-            event,
-            AgentEvent::AssistantEnded(record)
-                if record["message"]["content"][0]["text"] == "hi there"
-        )));
-        let meta = replay
-            .iter()
-            .find_map(|event| match event {
-                AgentEvent::SessionMeta(meta) => Some(meta),
-                _ => None,
-            })
-            .expect("the session's provider and model are reported");
-        assert_eq!(meta.label().as_deref(), Some("openai/gpt-5"));
-        assert!(
-            !replay
-                .iter()
-                .any(|event| matches!(event, AgentEvent::Failed(_)))
-        );
-
-        backend
-            .send(json!({ "type": "prompt", "message": "again" }))
-            .unwrap();
-        let turn = collect_until(&mut events, Duration::from_secs(5), |event| {
-            matches!(event, AgentEvent::TurnEnded(_))
-        });
-        assert!(!turn.iter().any(|event| matches!(
-            event,
-            AgentEvent::Notice(text) if text.contains("prompt failed")
-        )));
-        drop(backend);
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline {
-            if std::fs::read_to_string(&log).is_ok_and(|text| text.contains("session/close")) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let requests = std::fs::read_to_string(&log).unwrap_or_default();
-        assert!(
-            requests.contains("\"sessionId\":\"s1\""),
-            "the prompt kept the loaded session: {requests}"
-        );
-        assert!(requests.contains("session/close"), "requests: {requests}");
-        let _ = std::fs::remove_dir_all(&directory);
-    }
-
-    /// Unconfigured goose: `session/new` fails with its provider error, and
-    /// the chat gets the agent's auth method instead of a bare failure.
-    #[cfg(unix)]
-    #[test]
-    fn a_provider_error_while_opening_asks_for_authentication() {
-        let script = r#"
-read line
-printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"authMethods":[{"id":"goose-provider","name":"Configure Provider","description":"Run `goose configure` to set up your AI provider and API key"}]}}'
-read line
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"Internal error","data":"Failed to resolve provider and model: Configuration value not found: GOOSE_PROVIDER"}}'
-while read line; do :; done
-"#;
-        let (directory, profile, _) = scripted_agent("auth-open", script);
-        let (backend, mut events) = spawn(&profile, &directory, "goose".to_string(), None).unwrap();
-        let seen = collect_until(&mut events, Duration::from_secs(5), |event| {
-            matches!(event, AgentEvent::AuthRequired(_))
-        });
-        let auth = seen
-            .iter()
-            .find_map(|event| match event {
-                AgentEvent::AuthRequired(auth) => Some(auth),
-                _ => None,
-            })
-            .expect("an auth request, not a plain failure");
-        assert!(auth.message.contains("provider and model"));
-        assert_eq!(
-            auth.methods[0].command().as_deref(),
-            Some("goose configure")
-        );
-        assert!(
-            !seen
-                .iter()
-                .any(|event| matches!(event, AgentEvent::Failed(_)))
-        );
-        drop(backend);
-        let _ = std::fs::remove_dir_all(&directory);
-    }
-
-    /// A prompt that fails for a missing provider surfaces the auth method and
-    /// still settles the turn.
-    #[cfg(unix)]
-    #[test]
-    fn a_provider_error_in_a_prompt_asks_for_authentication() {
-        let script = r#"
-read line
-printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"authMethods":[{"id":"goose-provider","name":"Configure Provider","description":"Run `goose configure`"}]}}'
-read line
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s1"}}'
-read line
-printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"Internal error","data":"Failed to resolve provider and model: Configuration value not found: GOOSE_PROVIDER"}}'
-while read line; do :; done
-"#;
-        let (directory, profile, _) = scripted_agent("auth-prompt", script);
-        let (backend, mut events) = spawn(&profile, &directory, "goose".to_string(), None).unwrap();
-        collect_until(&mut events, Duration::from_secs(5), |event| {
-            matches!(event, AgentEvent::SessionOpened(_))
-        });
-        backend
-            .send(json!({ "type": "prompt", "message": "hi" }))
-            .unwrap();
-        let settled = collect_until(&mut events, Duration::from_secs(5), |event| {
-            matches!(event, AgentEvent::TurnEnded(_))
-        });
-        assert!(settled.iter().any(|event| matches!(
-            event,
-            AgentEvent::AuthRequired(auth) if auth.methods[0].command().as_deref() == Some("goose configure")
-        )));
-        drop(backend);
-        let _ = std::fs::remove_dir_all(&directory);
-    }
-
     /// Run with `cargo test live_goose_prompt -- --ignored --nocapture`.
     /// It needs `goose` in PATH and a configured provider; the workspace is
     /// temporary and the backend reaps the child when dropped.
@@ -2613,8 +2362,11 @@ while read line; do :; done
             .expect("goose lists its sessions");
         let session = sessions
             .iter()
-            .find(|session| session.message_count.unwrap_or(0) > 0)
-            .expect("a goose session with history");
+            .find(|session| {
+                session.message_count.unwrap_or(0) > 0
+                    && session.cwd.as_ref().is_none_or(|cwd| cwd.is_dir())
+            })
+            .expect("a goose session with history and a working directory");
         let workspace = session.cwd.clone().unwrap_or_else(std::env::temp_dir);
         let (backend, mut events) = spawn(
             &profile,
@@ -2626,7 +2378,7 @@ while read line; do :; done
         let seen = collect_until(
             &mut events,
             Duration::from_secs(60),
-            |event| matches!(event, AgentEvent::SessionOpened(id) if id == &session.id),
+            |event| matches!(event, AgentEvent::SessionOpened(id) if id.as_str() == session.id.as_str()),
         );
         let replayed = seen.iter().any(|event| {
             matches!(

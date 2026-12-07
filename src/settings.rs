@@ -1040,6 +1040,8 @@ mod tests {
             split_args(r##"one "two three" 'x'"##),
             ["one", "\"two", "three\"", "'x'"]
         );
+        // A backslash is not an escape either: the shell never sees it.
+        assert_eq!(split_args(r"one\ two"), ["one\\", "two"]);
         assert!(split_args("   ").is_empty());
     }
 
@@ -1051,6 +1053,15 @@ mod tests {
             [
                 ("A".to_string(), "1".to_string()),
                 ("B".to_string(), "two words".to_string()),
+            ]
+        );
+        // Only the first `=` separates: a token may contain more, and an
+        // empty value is a value.
+        assert_eq!(
+            parse_env("TOKEN=a=b\nEMPTY=\n").unwrap(),
+            [
+                ("TOKEN".to_string(), "a=b".to_string()),
+                ("EMPTY".to_string(), String::new()),
             ]
         );
         let error = parse_env("A=1\nBROKEN\nC=3").unwrap_err();

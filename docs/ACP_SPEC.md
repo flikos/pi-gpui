@@ -1,8 +1,9 @@
 # Agent protocol switch: pi RPC or an external ACP agent
 
-Status: spec, 2026-12-07. Reference agent: goose 1.61.1 (`goose acp`),
-verified against `initialize` and `session/list` on this machine.
-Tickets: [ACP_TICKETS.md](ACP_TICKETS.md).
+Status: implemented, 2026-12-07. Reference agent: goose 1.61.1 (`goose acp`),
+verified against `initialize`, `session/list`, prompt streaming, permissions
+and replay on this machine. All nine tickets in [ACP_TICKETS.md](ACP_TICKETS.md)
+are done; their branches are stacked and await the merge to `main`.
 
 The app talks to pi over `pi --mode rpc` (`src/pi.rs:469`). The goal is a
 settings switch that keeps pi as the default and lets a new chat talk to an

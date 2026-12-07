@@ -358,6 +358,15 @@ the keys and setup.
 **Estimate:** 1 week
 **Branch:** `feat/acp-tests`
 
+**Status:** done, 2026-12-07. `cargo fmt --check`, `cargo clippy --all-targets`
+with `-D warnings`, `cargo test` (241 passed, 4 ignored) and all four ignored
+live tests pass. The fixture is `tests/fake_acp.py` plus the in-crate
+`src/agent/acp/fake.rs` (18 scenarios, exactly-once replies, no leaked
+children). E2E: goose Test connection; scripted allow/reject/cancel; scripted
+list/load with zero prompts; read-only real goose list/load with an unchanged
+session DB; one pi prompt in an isolated HOME streamed normally. No
+`_goose/unstable` method is used.
+
 ### Scope
 
 - `tests/fake_acp.rs`: a scripted ACP agent over pipes — initialize, new,
@@ -381,6 +390,9 @@ the keys and setup.
 ---
 
 ## Epic definition of done
+
+Status: all nine tickets are done (2026-12-07); the branches are stacked on
+`feat/acp-tests` and wait for the merge to `main`.
 
 - Spec acceptance criteria 1–8 all observed on the installed bundle.
 - pi remains the default; a user who never opens the Agent section sees no

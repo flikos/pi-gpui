@@ -3,6 +3,8 @@
 
 pub mod backend;
 pub mod client;
+#[cfg(test)]
+pub mod fake;
 pub mod sessions;
 pub mod transport;
 
