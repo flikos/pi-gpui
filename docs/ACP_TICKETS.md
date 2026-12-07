@@ -110,6 +110,12 @@ Test connection (ACP-3), any spawn change (ACP-7).
 **Estimate:** 1 week
 **Branch:** `feat/acp-handshake`
 
+**Status:** done, 2026-12-07. `cargo fmt --check`, `cargo clippy --all-targets`,
+`cargo test` (176 passed, 1 ignored live test); the live test and the UI
+`Test connection` report `goose 1.61.1`, protocol 1, `loadSession`, sessions
+`list/delete/close`; bad command, non-zero exit with stderr, timeout and page
+close were checked; the child is reaped on every path.
+
 ### Context
 
 ACP stdio is NDJSON JSON-RPC 2.0: requests carry ids, notifications do not,

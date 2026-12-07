@@ -9,6 +9,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use gpui::{
     AnyElement, AnyView, App, Bounds, ClickEvent, Context, CursorStyle, ElementId, Entity,
@@ -18,6 +20,7 @@ use gpui::{
 };
 use serde_json::{Value, json};
 
+use crate::agent::acp;
 use crate::browser::BrowserView;
 use crate::chat::{ChatEvent, ChatStatus, ChatView, DetailsExpanded};
 use crate::diff::DiffPanel;
@@ -326,6 +329,32 @@ struct SettingsPage {
     acp_args: Entity<TextInput>,
     /// One `KEY=VALUE` per line.
     acp_env: Entity<TextInput>,
+    /// Test connection: idle, running, or its last outcome.
+    acp_test: AcpTest,
+}
+
+/// The ACP Test connection as the settings page shows it.
+enum AcpTest {
+    Idle,
+    Running { id: u64, cancel: Arc<AtomicBool> },
+    Done { report: acp::TestReport },
+}
+
+impl AcpTest {
+    fn is_running(&self) -> bool {
+        matches!(self, Self::Running { .. })
+    }
+
+    fn is_running_id(&self, id: u64) -> bool {
+        matches!(self, Self::Running { id: running, .. } if *running == id)
+    }
+
+    /// Tells the handshake thread to stop; it kills and reaps the agent.
+    fn cancel(&self) {
+        if let Self::Running { cancel, .. } = self {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 /// Sections of the Settings page: the left panel lists them and the main

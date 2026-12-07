@@ -12,6 +12,7 @@ use std::process::ExitStatus;
 use futures::channel::mpsc;
 use serde_json::Value;
 
+pub mod acp;
 pub mod pi;
 
 /// One thing an agent did, as the chat understands it.

@@ -1,8 +1,14 @@
 //! The settings page and the pi setup it shows.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 
 use super::*;
+
+/// Distinguishes Test connection runs across reopened settings pages, so a
+/// cancelled run cannot overwrite the state of a newer one.
+static NEXT_ACP_TEST: AtomicU64 = AtomicU64::new(0);
 
 impl HubView {
     pub(super) fn render_installation_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -334,6 +340,7 @@ impl HubView {
                 acp_command: text_field(settings.acp_command.clone().into(), "goose", cx),
                 acp_args: text_field(settings.acp_args.clone().into(), "acp", cx),
                 acp_env: text_area(settings.acp_env.clone().into(), "KEY=VALUE", cx),
+                acp_test: AcpTest::Idle,
             });
             self.ensure_plugin_fields(cx);
         }
@@ -503,7 +510,10 @@ impl HubView {
     }
 
     pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
-        if self.settings_page.take().is_some() {
+        if let Some(page) = self.settings_page.take() {
+            // A handshake in flight stops within a polling slice and reaps the
+            // agent; its outcome is dropped with the page.
+            page.acp_test.cancel();
             self.focus_active_chat = true;
             cx.notify();
         }
@@ -555,6 +565,75 @@ impl HubView {
         }
     }
 
+    /// Starts the ACP service off the UI thread and sends `initialize`. The
+    /// page keeps repainting while the agent answers; every outcome (success,
+    /// error, timeout, and closing the page) stops and reaps the child.
+    pub(super) fn test_acp_connection(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = &self.settings_page else {
+            return;
+        };
+        if page.acp_test.is_running() {
+            return;
+        }
+        // Test what the fields show, even before they lose focus and save.
+        let mut profile_settings = Settings::get(cx).clone();
+        profile_settings.acp_command = page.acp_command.read(cx).text().to_string();
+        profile_settings.acp_args = page.acp_args.read(cx).text().to_string();
+        profile_settings.acp_env = page.acp_env.read(cx).text().to_string();
+        // The active project is where the agent would run a session; Test
+        // connection uses the same directory so a profile-relative command
+        // behaves as it will in a chat.
+        let cwd = self
+            .active_chat
+            .as_ref()
+            .map(|chat| chat.read(cx).workspace().to_path_buf());
+        let Some(page) = &mut self.settings_page else {
+            return;
+        };
+        let id = NEXT_ACP_TEST.fetch_add(1, Ordering::Relaxed);
+        let profile = match acp::ConnectionProfile::from_settings(&profile_settings, cwd) {
+            Ok(profile) => profile,
+            Err(message) => {
+                page.acp_test = AcpTest::Done {
+                    report: acp::TestReport {
+                        result: Err(acp::TestError::Configuration(message)),
+                        stderr_tail: String::new(),
+                    },
+                };
+                cx.notify();
+                return;
+            }
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        page.acp_test = AcpTest::Running {
+            id,
+            cancel: cancel.clone(),
+        };
+        cx.notify();
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let report = acp::test_connection(&profile, acp::TEST_TIMEOUT, &cancel);
+            let _ = sender.send(report);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(report) = receiver.await else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                let Some(page) = this.settings_page.as_mut() else {
+                    return;
+                };
+                if !page.acp_test.is_running_id(id) {
+                    return;
+                }
+                page.acp_test = AcpTest::Done { report };
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// How much room the chat has for its column: the width of the pane the
     /// chat (or this page) sits in, measured when it was last drawn.
     pub(super) fn chat_room(&self) -> f32 {
@@ -583,6 +662,87 @@ impl HubView {
         // share that was typed, not the one still in memory.
         page.chat_width
             .update(cx, |input, cx| input.set_text(label, cx));
+    }
+
+    /// Test connection: the button, a spinner while the handshake runs, and
+    /// the agent's summary or error with its stderr tail.
+    fn render_acp_test(&self, test: &AcpTest, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors.clone();
+        let buffer_font = Settings::get(cx).buffer_font_family.clone();
+        let buffer_size = Settings::get(cx).scaled(11.);
+        let button = |label: &'static str, cx: &mut Context<Self>| {
+            Button::new("acp-test", label)
+                .icon(IconName::Refresh)
+                .on_click(cx.listener(|this, _, _, cx| this.test_acp_connection(cx)))
+        };
+        let mut column = v_flex().gap(px(6.)).max_w(px(420.));
+        match test {
+            AcpTest::Idle => {
+                column = column.child(button("Test connection", cx));
+            }
+            AcpTest::Running { .. } => {
+                column = column.child(
+                    h_flex()
+                        .gap(px(6.))
+                        .child(Spinner::new().size(IconSize::XSmall))
+                        .child(LoadingLabel::new("Connecting…").size(LabelSize::Small)),
+                );
+            }
+            AcpTest::Done { report, .. } => {
+                column = column.child(button("Test again", cx));
+                match &report.result {
+                    Ok(result) => {
+                        let headline = match &result.agent_info {
+                            Some(info) => format!("{} {}", info.name, info.version),
+                            None => "Connected".to_string(),
+                        };
+                        column = column
+                            .child(
+                                Label::new(format!(
+                                    "{headline} · protocol {}",
+                                    result.protocol_version
+                                ))
+                                .size(LabelSize::Small)
+                                .color(Color::Success),
+                            )
+                            .child(
+                                Label::new(result.capability_summary())
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted),
+                            );
+                    }
+                    Err(error) => {
+                        column = column.child(
+                            Label::new(error.to_string())
+                                .size(LabelSize::Small)
+                                .color(Color::Error),
+                        );
+                    }
+                }
+                if !report.stderr_tail.is_empty() {
+                    column = column
+                        .child(
+                            Label::new("The agent's stderr:")
+                                .size(LabelSize::XSmall)
+                                .color(Color::Placeholder),
+                        )
+                        .child(
+                            div()
+                                .id("acp-test-stderr")
+                                .max_h(px(160.))
+                                .overflow_y_scroll()
+                                .p(px(6.))
+                                .rounded(px(5.))
+                                .bg(colors.element_background)
+                                .font_family(buffer_font.clone())
+                                .text_size(buffer_size)
+                                .text_color(colors.text_muted)
+                                .child(trailing_lines(&report.stderr_tail, 12)),
+                        );
+                }
+            }
+        }
+        column.into_any_element()
     }
 
     /// Zed-style settings: each row explains a setting and changes it in
@@ -1232,6 +1392,11 @@ impl HubView {
                             env_error,
                         ),
                     ));
+                    rows.push(row(
+                        "Connection".into(),
+                        "Starts the command, sends the ACP initialize handshake and stops it again. This checks the protocol and the capabilities the agent reports; the agent's own config owns its providers and models.".into(),
+                        self.render_acp_test(&page.acp_test, cx),
+                    ));
                 }
             }
             SettingsSection::Appearance => {
@@ -1528,4 +1693,11 @@ fn effective_settings_section(
         }
         other => other.clone(),
     }
+}
+
+/// The last `count` lines of `text`, for a stderr box that stays small.
+fn trailing_lines(text: &str, count: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(count);
+    lines[start..].join("\n")
 }

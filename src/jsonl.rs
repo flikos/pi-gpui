@@ -38,6 +38,9 @@ pub enum JsonlMessage {
 pub struct JsonlProcess {
     commands: Option<std_mpsc::Sender<String>>,
     child: Arc<Mutex<Child>>,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    /// [`terminate`](Self::terminate) already waited for the child.
+    stopped: bool,
 }
 
 impl JsonlProcess {
@@ -75,6 +78,7 @@ impl JsonlProcess {
         let (sender, receiver) = mpsc::channel(EVENT_QUEUE_CAPACITY);
         thread::spawn({
             let child = child.clone();
+            let stderr_tail = stderr_tail.clone();
             move || read_records(stdout, sender, child, stderr_tail, map)
         });
 
@@ -82,9 +86,47 @@ impl JsonlProcess {
             Self {
                 commands: Some(commands),
                 child,
+                stderr_tail,
+                stopped: false,
             },
             receiver,
         ))
+    }
+
+    /// Closes stdin, waits up to `grace` for the child to exit, then kills it.
+    /// The child is waited for either way, so no zombie is left behind.
+    /// Returns the last lines it wrote to stderr.
+    pub fn terminate(mut self, grace: Duration) -> String {
+        self.commands.take();
+        let deadline = Instant::now() + grace;
+        if let Ok(mut child) = self.child.lock() {
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Ok(None) => {
+                        if let Err(error) = child.kill() {
+                            eprintln!("pi-gpui: failed to stop a child process: {error}");
+                        }
+                        let _ = child.wait();
+                        break;
+                    }
+                    Err(error) => {
+                        eprintln!("pi-gpui: waiting for a child process failed: {error}");
+                        break;
+                    }
+                }
+            }
+        }
+        self.stopped = true;
+        // Give the stderr thread a moment to drain the last lines.
+        thread::sleep(Duration::from_millis(50));
+        self.stderr_tail
+            .lock()
+            .map(|tail| tail.iter().cloned().collect::<Vec<_>>().join("\n"))
+            .unwrap_or_default()
     }
 
     /// Queues one command. Writing happens on a dedicated thread, so a full
@@ -107,6 +149,9 @@ impl JsonlProcess {
 
 impl Drop for JsonlProcess {
     fn drop(&mut self) {
+        if self.stopped {
+            return;
+        }
         self.commands.take();
         let child = self.child.clone();
         thread::spawn(move || {

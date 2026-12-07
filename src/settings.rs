@@ -652,7 +652,6 @@ pub fn parse_chat_share(text: &str) -> Option<f32> {
 
 /// Splits `acp_args` into arguments: whitespace separates them, and there is
 /// no shell, so quotes and backslashes stay part of the argument.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn split_args(text: &str) -> Vec<String> {
     text.split_whitespace().map(str::to_string).collect()
 }
