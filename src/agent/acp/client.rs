@@ -6,7 +6,7 @@
 //! initialize result is kept as capabilities for the parts of the app that
 //! need them (attachments, session lists).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -263,9 +263,20 @@ impl ConnectionProfile {
         label
     }
 
-    pub(crate) fn command(&self) -> Command {
-        let mut command = Command::new(&self.command);
+    /// The command to start. A bare name is looked up in the PATH our children
+    /// get (a Finder-started app has a bare PATH); a path is used as typed.
+    pub(crate) fn command(&self) -> Result<Command, String> {
+        let executable = resolve_executable(&self.command).ok_or_else(|| {
+            format!(
+                "`{}` was not found in PATH or the usual install folders; set Command to its full path",
+                self.command
+            )
+        })?;
+        let mut command = Command::new(executable);
         command.args(&self.args);
+        // The agent starts its own tools (node, shells): give it the same
+        // folders pi's children get, whether or not the app came from Finder.
+        command.env("PATH", crate::pi::standard_path());
         for (key, value) in &self.env {
             command.env(key, value);
         }
@@ -274,8 +285,18 @@ impl ConnectionProfile {
         {
             command.current_dir(cwd);
         }
-        command
+        Ok(command)
     }
+}
+
+/// The executable for a command line: a name with a slash is taken as typed
+/// (relative to its cwd), a bare name comes from the child PATH.
+fn resolve_executable(command: &str) -> Option<PathBuf> {
+    let path = Path::new(command);
+    if path.components().count() > 1 {
+        return Some(path.to_path_buf());
+    }
+    crate::pi::find_on_standard_path(command)
 }
 
 /// The result of Test connection, including stderr for the failure banner.
@@ -291,7 +312,7 @@ pub enum TestError {
     Configuration(String),
     Spawn {
         command: String,
-        error: std::io::Error,
+        error: String,
     },
     Initialize(AcpError),
 }
@@ -314,14 +335,25 @@ pub fn test_connection(
     timeout: Duration,
     cancelled: &AtomicBool,
 ) -> TestReport {
-    let mut command = profile.command();
+    let mut command = match profile.command() {
+        Ok(command) => command,
+        Err(error) => {
+            return TestReport {
+                result: Err(TestError::Spawn {
+                    command: profile.label(),
+                    error,
+                }),
+                stderr_tail: String::new(),
+            };
+        }
+    };
     let transport = match Transport::spawn(&mut command) {
         Ok(transport) => transport,
         Err(error) => {
             return TestReport {
                 result: Err(TestError::Spawn {
                     command: profile.label(),
-                    error,
+                    error: error.to_string(),
                 }),
                 stderr_tail: String::new(),
             };
@@ -384,6 +416,38 @@ pub fn initialize_params() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bare_command_resolves_through_the_child_path() {
+        let missing = ConnectionProfile {
+            command: "pi-gpui-no-such-acp-agent".into(),
+            args: Vec::new(),
+            env: Vec::new(),
+            cwd: None,
+        };
+        let error = missing
+            .command()
+            .err()
+            .expect("a missing command must not produce a spawnable process");
+        assert!(error.contains("full path"), "{error}");
+
+        // A bare name that exists resolves to an absolute program; this is
+        // what Finder-started apps need, since they inherit launchd's PATH.
+        let shell = ConnectionProfile {
+            command: "sh".into(),
+            args: vec!["-c".into(), "true".into()],
+            env: Vec::new(),
+            cwd: None,
+        };
+        let command = shell.command().expect("sh is on the standard PATH");
+        assert!(Path::new(command.get_program()).is_absolute());
+        assert!(
+            command
+                .get_envs()
+                .any(|(key, value)| key == std::ffi::OsStr::new("PATH") && value.is_some()),
+            "the agent gets the app's child PATH"
+        );
+    }
 
     const GOOSE_INITIALIZE: &str = r#"{
         "protocolVersion": 1,

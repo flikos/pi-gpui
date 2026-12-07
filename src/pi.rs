@@ -222,6 +222,16 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
+/// Looks a program up in the PATH our children get: the inherited one plus
+/// the folders apps started from Finder do not see (`~/.local/bin`,
+/// `/opt/homebrew/bin`, `~/.bun/bin`, ...). Never runs a login shell, so it is
+/// safe on the UI thread.
+pub(crate) fn find_on_standard_path(name: &str) -> Option<PathBuf> {
+    std::env::split_paths(&standard_path())
+        .map(|directory| directory.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
 fn find_in_login_shell(name: &str) -> Option<PathBuf> {
     // `name` comes from our code or a plugin manifest: only plain names are looked up.
     if !name

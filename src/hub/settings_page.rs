@@ -1373,7 +1373,7 @@ impl HubView {
                     ));
                     rows.push(row(
                         "Command".into(),
-                        "The executable to start; it speaks the Agent Client Protocol over stdio.".into(),
+                        "The executable to start; it speaks the Agent Client Protocol over stdio. A bare name is looked up in PATH and the usual install folders; use a full path for anything else.".into(),
                         with_agent_error(
                             agent_field("acp_command", &page.acp_command, 220., cx),
                             command_error,

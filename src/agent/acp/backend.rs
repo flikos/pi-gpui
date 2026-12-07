@@ -103,7 +103,7 @@ pub fn spawn(
 ) -> std::io::Result<Spawned> {
     let mut profile = profile.clone();
     profile.cwd = Some(workspace.to_path_buf());
-    let mut command = profile.command();
+    let mut command = profile.command().map_err(std::io::Error::other)?;
     let transport = Transport::spawn(&mut command)?;
     let (sender, receiver) = futures_mpsc::channel(EVENT_QUEUE_CAPACITY);
     let (commands, command_receiver) = std_mpsc::channel();

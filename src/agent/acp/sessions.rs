@@ -77,7 +77,9 @@ pub fn list_sessions(
     agent: &str,
     limit: usize,
 ) -> Result<Vec<AcpSessionSummary>, String> {
-    let mut command = profile.command();
+    let mut command = profile
+        .command()
+        .map_err(|error| format!("could not start `{}`: {error}", profile.label()))?;
     let transport = Transport::spawn(&mut command)
         .map_err(|error| format!("could not start `{}`: {error}", profile.label()))?;
     let mut transport = transport;

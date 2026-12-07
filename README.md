@@ -138,7 +138,7 @@ On Linux `⌘` is `Ctrl` and `⌥` is `Alt`, with one exception: compact is `Ctr
   "open_in": "",                  // ⌘E: "zed", "cursor", "vscode", "sublime", "nova", "px0" (a code viewer), "files" or "terminal"; empty is the first editor found
   "agent_kind": "pi",             // "pi" or "acp": the backend new chats use
   "acp_name": "goose",            // the agent's badge and notice label
-  "acp_command": "goose",         // the ACP service executable
+  "acp_command": "goose",         // the ACP service executable; a bare name is looked up in PATH and the usual install folders, otherwise give a full path
   "acp_args": "acp",              // arguments, split on whitespace
   "acp_env": "",                  // KEY=VALUE per line, added to the child's environment
   "acp_cwd": "workspace"          // session/new working directory
