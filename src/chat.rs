@@ -1141,6 +1141,13 @@ impl ChatView {
         // Replacing the task drops the previous pump before a new process starts.
         self._events_task = Task::ready(());
         self.transcript.running = false;
+        let settings = crate::settings::Settings::get(cx).clone();
+        if settings.agent_kind == crate::settings::AGENT_ACP {
+            self.start_acp_process(&settings, cx);
+            cx.emit(ChatEvent::Changed);
+            cx.notify();
+            return;
+        }
         let extensions = self.plugins.read(cx).pi_extensions().to_vec();
         let spawned = crate::agent::pi::spawn(
             &self.installation,
@@ -1191,10 +1198,48 @@ impl ChatView {
         cx.notify();
     }
 
+    /// Starts the configured ACP agent instead of pi. The conversation's
+    /// history and pi-only commands do not apply: the agent owns the session.
+    fn start_acp_process(&mut self, settings: &crate::settings::Settings, cx: &mut Context<Self>) {
+        let profile = match crate::agent::acp::client::ConnectionProfile::from_settings(
+            settings,
+            Some(self.workspace.clone()),
+        ) {
+            Ok(profile) => profile,
+            Err(error) => {
+                let message = format!("Could not start the ACP agent: {error}");
+                eprintln!("pi-gpui: {message}");
+                self.connection = Connection::Failed(message);
+                return;
+            }
+        };
+        let label = match settings.acp_name.trim() {
+            "" => profile.command.clone(),
+            name => name.to_string(),
+        };
+        match crate::agent::acp::backend::spawn(&profile, &self.workspace, label.clone()) {
+            Ok((backend, receiver)) => {
+                eprintln!(
+                    "pi-gpui: started {label} ({}) in {}",
+                    profile.label(),
+                    self.workspace.display()
+                );
+                self.connection = Connection::Ready(backend);
+                self._events_task =
+                    cx.spawn(async move |this, cx| pump_events(this, receiver, cx).await);
+            }
+            Err(error) => {
+                let message = format!("Could not start {}: {error}", profile.label());
+                eprintln!("pi-gpui: {message}");
+                self.connection = Connection::Failed(message);
+            }
+        }
+    }
+
     /// Sends a command with a fresh request id and returns the id.
     fn send(&mut self, mut command: Value) -> Result<String, String> {
         let Connection::Ready(backend) = &self.connection else {
-            return Err("pi is not connected".to_string());
+            return Err("the agent is not connected".to_string());
         };
         self.next_request_id += 1;
         let id = format!("ui-{}", self.next_request_id);
@@ -1207,6 +1252,10 @@ impl ChatView {
     fn apply_batch(&mut self, batch: Vec<AgentEvent>, cx: &mut Context<Self>) {
         let previous_len = self.transcript.rows.len();
         let summary_before = (self.is_running(), self.title(), self.session_file.clone());
+        let agent_label = match &self.connection {
+            Connection::Ready(backend) => backend.label().to_string(),
+            _ => "pi".to_string(),
+        };
         let mut changed = Vec::new();
         let mut settled = false;
         let mut stopped = false;
@@ -1225,10 +1274,17 @@ impl ChatView {
                     Tone::Warning,
                     format!("Unrecognized line from pi: {}", truncate_chars(&line, 300)),
                 ),
+                AgentEvent::Failed(message) => self.on_backend_failed(message, &mut changed, cx),
+                AgentEvent::Notice(message) => self.push_notice(Tone::Error, message),
+                AgentEvent::Commands(record) => {
+                    self.slash_commands = slash::builtin();
+                    self.slash_commands.extend(slash::from_acp(&record));
+                }
+                AgentEvent::Usage(usage) => self.apply_acp_usage(&usage, cx),
                 AgentEvent::Exited {
                     status,
                     stderr_tail,
-                } => self.on_process_exited(status, stderr_tail, &mut changed, cx),
+                } => self.on_process_exited(&agent_label, status, stderr_tail, &mut changed, cx),
                 event => self.apply_event(event, &mut changed, cx),
             }
         }
@@ -1780,6 +1836,7 @@ impl ChatView {
 
     fn on_process_exited(
         &mut self,
+        agent: &str,
         status: Option<std::process::ExitStatus>,
         stderr_tail: String,
         changed: &mut Vec<usize>,
@@ -1793,7 +1850,7 @@ impl ChatView {
         self.fail_plugin_calls(cx);
         let status =
             status.map_or_else(|| "unknown status".to_string(), |status| status.to_string());
-        let mut text = format!("pi exited ({status}).");
+        let mut text = format!("{agent} exited ({status}).");
         let stderr_tail = stderr_tail.trim();
         if !stderr_tail.is_empty() {
             text.push('\n');
@@ -1801,6 +1858,40 @@ impl ChatView {
         }
         self.connection = Connection::Exited(text.clone());
         self.push_notice(Tone::Error, text);
+    }
+
+    /// The backend gave up before a session existed: show its stderr tail in
+    /// the banner, the same way a missing pi does.
+    fn on_backend_failed(
+        &mut self,
+        message: String,
+        changed: &mut Vec<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.transcript.running = false;
+        self.transcript.pending_prompt = false;
+        self.finish_streaming(changed);
+        self.close_dialog(dialog::DialogState::Closed, changed, cx);
+        self.queued_dialog_answer = None;
+        self.fail_plugin_calls(cx);
+        self.connection = Connection::Failed(message.clone());
+        self.push_notice(Tone::Error, message);
+    }
+
+    /// ACP `usage_update`: context tokens and, when the agent reports it, cost.
+    fn apply_acp_usage(&mut self, usage: &Value, cx: &mut Context<Self>) {
+        let mut stats = self.usage_stats.take().unwrap_or_default();
+        if let Some(used) = usage["used"].as_u64() {
+            stats.context_tokens = Some(used);
+        }
+        if let Some(size) = usage["size"].as_u64() {
+            stats.context_window = Some(size);
+        }
+        if let Some(cost) = usage["cost"].as_f64() {
+            stats.cost = cost;
+        }
+        self.usage_stats = Some(stats);
+        cx.notify();
     }
 
     fn push_notice(&mut self, tone: Tone, text: String) {

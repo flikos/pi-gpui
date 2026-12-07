@@ -242,7 +242,6 @@ pub fn request(id: i64, method: &str, params: Value) -> Value {
 }
 
 /// A JSON-RPC notification: no id, no answer.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn notification(method: &str, params: Value) -> Value {
     json!({
         "jsonrpc": JSONRPC_VERSION,
@@ -323,6 +322,66 @@ impl Transport {
             self.dispatcher.abandon(id);
         }
         result
+    }
+
+    /// Sends a request without waiting for its answer. The answer resolves
+    /// `response`; [`poll`](Self::poll) delivers it.
+    pub fn begin(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<(i64, oneshot::Receiver<Result<Value, RpcError>>), AcpError> {
+        let (id, wire, response) = self.dispatcher.begin(method, params);
+        if let Err(error) = self.write(&wire) {
+            self.dispatcher.abandon(id);
+            return Err(error);
+        }
+        Ok((id, response))
+    }
+
+    /// Forgets a request whose answer nobody reads any more.
+    pub fn abandon(&mut self, id: i64) {
+        self.dispatcher.abandon(id);
+    }
+
+    /// Sends a notification, which has no answer.
+    pub fn notify(&mut self, method: &str, params: Value) -> Result<(), AcpError> {
+        self.write(&notification(method, params))
+    }
+
+    /// Handles at most one incoming message, waiting up to `timeout` for it.
+    /// Responses resolve their request; notifications and malformed lines are
+    /// returned or recorded. An ended agent is an error on every path.
+    pub fn poll(&mut self, timeout: Duration) -> Result<Vec<(String, Value)>, AcpError> {
+        match self.inbox.recv_timeout(timeout) {
+            Ok(JsonlMessage::Record(message)) => {
+                let dispatch = self.dispatcher.accept(message);
+                for reply in dispatch.replies {
+                    self.write(&reply)?;
+                }
+                Ok(dispatch.notifications)
+            }
+            Ok(JsonlMessage::Malformed(line)) => {
+                self.dispatcher
+                    .errors
+                    .push(format!("a stdout line is not JSON: {}", truncate(&line)));
+                Ok(Vec::new())
+            }
+            Ok(JsonlMessage::Exited {
+                status,
+                stderr_tail,
+            }) => Err(AcpError::Exited {
+                status,
+                stderr_tail,
+                detail: self.detail(),
+            }),
+            Err(std_mpsc::RecvTimeoutError::Timeout) => Ok(Vec::new()),
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => Err(AcpError::Exited {
+                status: None,
+                stderr_tail: String::new(),
+                detail: self.detail(),
+            }),
+        }
     }
 
     fn write(&self, message: &Value) -> Result<(), AcpError> {

@@ -217,7 +217,7 @@ impl ConnectionProfile {
         label
     }
 
-    fn command(&self) -> Command {
+    pub(crate) fn command(&self) -> Command {
         let mut command = Command::new(&self.command);
         command.args(&self.args);
         for (key, value) in &self.env {

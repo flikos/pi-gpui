@@ -51,6 +51,16 @@ pub enum AgentEvent {
     Other(Value),
     /// A stdout line that was not JSON.
     Malformed(String),
+    /// The backend could not start, initialize or open a session. No process
+    /// is left to talk to.
+    Failed(String),
+    /// A problem worth a notice that is not fatal: an error answer to a
+    /// command, while the process keeps running.
+    Notice(String),
+    /// Slash commands the agent advertises, in the app's `commands` envelope.
+    Commands(Value),
+    /// Context usage: `used`, `size` and optionally `cost` tokens.
+    Usage(Value),
     /// The agent process ended.
     Exited {
         status: Option<ExitStatus>,
@@ -63,7 +73,13 @@ impl AgentEvent {
     /// protocol (the plugin bridge). `None` when there is nothing to forward.
     pub fn record(&self) -> Option<&Value> {
         match self {
-            Self::Response(_) | Self::Malformed(_) | Self::Exited { .. } => None,
+            Self::Response(_)
+            | Self::Malformed(_)
+            | Self::Failed(_)
+            | Self::Notice(_)
+            | Self::Commands(_)
+            | Self::Usage(_)
+            | Self::Exited { .. } => None,
             Self::TurnStarted(record)
             | Self::TurnEnded(record)
             | Self::AssistantStarted(record)
@@ -91,6 +107,11 @@ pub trait AgentBackend {
 
     /// Whether the plugin bridge should receive this backend's raw records.
     fn forwards_records(&self) -> bool;
+
+    /// What the app calls this agent in notices and exit banners.
+    fn label(&self) -> &str {
+        "pi"
+    }
 }
 
 /// What a backend hands the chat: the process to talk to and its events.

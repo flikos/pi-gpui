@@ -125,6 +125,33 @@ pub(super) fn from_pi(data: &Value) -> Vec<SlashCommand> {
         .collect()
 }
 
+/// ACP `available_commands_update`: the agent's own slash commands. Running
+/// one sends its text as a prompt, which the agent interprets.
+pub(super) fn from_acp(data: &Value) -> Vec<SlashCommand> {
+    data["commands"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|command| {
+            let name = command["name"].as_str()?.trim_start_matches('/');
+            if name.is_empty() {
+                return None;
+            }
+            Some(SlashCommand {
+                name: name.to_string().into(),
+                description: command["description"]
+                    .as_str()
+                    .map(|text| crate::sessions::one_line(text, 120))
+                    .unwrap_or_default()
+                    .into(),
+                source: Source::Extension,
+                arguments: None,
+                keys: None,
+            })
+        })
+        .collect()
+}
+
 /// The command name being typed: the text is `/` plus a name without spaces.
 pub(super) fn typed_query(text: &str) -> Option<&str> {
     let query = text.strip_prefix('/')?;

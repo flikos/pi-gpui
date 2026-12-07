@@ -1,0 +1,1528 @@
+//! The ACP prompt turn as one [`AgentBackend`]: `initialize`, `session/new`,
+//! `session/prompt`, and the `session/update` stream mapped into the app's
+//! records.
+//!
+//! A worker thread owns the child and the JSON-RPC connection, so the UI only
+//! hands over commands and reads [`AgentEvent`]s. When the worker ends, on any
+//! path, it finishes the connection, which reaps the child.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc as std_mpsc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use futures::SinkExt as _;
+use futures::channel::{mpsc as futures_mpsc, oneshot};
+use serde_json::{Value, json};
+
+use super::client::{ConnectionProfile, InitializeResult, initialize_params};
+use super::transport::{AcpError, RpcError, Transport};
+use crate::agent::{AgentBackend, AgentEvent, Spawned};
+use crate::attachments;
+
+/// Capacity of the worker → UI queue. The UI slowing down blocks the worker,
+/// which stops reading the agent's stdout and slows the agent instead of
+/// buffering without limit.
+const EVENT_QUEUE_CAPACITY: usize = 1024;
+/// How long `initialize` and `session/new` may take.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the turn waits for a prompt answer after `session/cancel`.
+const CANCEL_FALLBACK: Duration = Duration::from_secs(3);
+/// How long one poll waits while a turn runs.
+const TURN_SLICE: Duration = Duration::from_millis(50);
+/// How long one poll waits while no turn runs.
+const IDLE_SLICE: Duration = Duration::from_millis(100);
+
+/// The ACP backend: a handle to its worker thread.
+pub struct AcpBackend {
+    commands: std_mpsc::Sender<Value>,
+    stop: Arc<AtomicBool>,
+    label: String,
+}
+
+impl AgentBackend for AcpBackend {
+    fn send(&self, command: Value) -> Result<(), String> {
+        self.commands
+            .send(command)
+            .map_err(|_| format!("{} is not connected", self.label))
+    }
+
+    fn forwards_records(&self) -> bool {
+        false
+    }
+
+    fn label(&self) -> &str {
+        &self.label
+    }
+}
+
+impl Drop for AcpBackend {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // Wake a worker parked in its poll; a full queue is not possible
+        // because this channel is unbounded.
+        let _ = self.commands.send(json!({ "type": "__stop" }));
+    }
+}
+
+/// Starts the configured ACP agent and opens a session in `workspace`.
+/// `label` is what notices and the exit banner call the agent.
+pub fn spawn(
+    profile: &ConnectionProfile,
+    workspace: &Path,
+    label: String,
+) -> std::io::Result<Spawned> {
+    let mut profile = profile.clone();
+    profile.cwd = Some(workspace.to_path_buf());
+    let mut command = profile.command();
+    let transport = Transport::spawn(&mut command)?;
+    let (sender, receiver) = futures_mpsc::channel(EVENT_QUEUE_CAPACITY);
+    let (commands, command_receiver) = std_mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_stop = stop.clone();
+    let worker_label = label.clone();
+    let workspace = workspace.to_path_buf();
+    thread::spawn(move || {
+        run_worker(
+            transport,
+            command_receiver,
+            sender,
+            worker_stop,
+            worker_label,
+            workspace,
+        );
+    });
+    Ok((
+        Box::new(AcpBackend {
+            commands,
+            stop,
+            label,
+        }),
+        receiver,
+    ))
+}
+
+struct Emitter {
+    sender: futures_mpsc::Sender<AgentEvent>,
+}
+
+impl Emitter {
+    /// Queues one event; false means the chat dropped it.
+    fn send(&mut self, event: AgentEvent) -> bool {
+        futures::executor::block_on(self.sender.send(event)).is_ok()
+    }
+}
+
+struct PromptRun {
+    id: i64,
+    response: oneshot::Receiver<Result<Value, RpcError>>,
+    cancel_sent: bool,
+    cancel_deadline: Option<Instant>,
+}
+
+enum Settlement {
+    Response(Value),
+    Error(String),
+    Cancelled,
+}
+
+fn run_worker(
+    mut transport: Transport,
+    commands: std_mpsc::Receiver<Value>,
+    sender: futures_mpsc::Sender<AgentEvent>,
+    stop: Arc<AtomicBool>,
+    label: String,
+    workspace: std::path::PathBuf,
+) {
+    let mut events = Emitter { sender };
+    let (session_id, capabilities) = match handshake(&mut transport, &label, &workspace) {
+        Ok(handshake) => handshake,
+        Err(text) => {
+            let stderr_tail = transport.finish();
+            let text = with_stderr(text, &stderr_tail);
+            eprintln!("pi-gpui: {text}");
+            events.send(AgentEvent::Failed(text));
+            return;
+        }
+    };
+    eprintln!("pi-gpui: ACP session {session_id} ready ({label})");
+    let mut mapper = UpdateMapper::new(session_id.clone());
+    let mut queue: VecDeque<String> = VecDeque::new();
+    let mut active: Option<PromptRun> = None;
+    let mut exit: Option<(Option<std::process::ExitStatus>, String)> = None;
+
+    'worker: loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+
+        let mut shut_down = false;
+        while let Ok(command) = commands.try_recv() {
+            match command["type"].as_str() {
+                Some("__stop") => {
+                    shut_down = true;
+                    break;
+                }
+                Some("prompt") => {
+                    let message = command["message"].as_str().unwrap_or_default().trim();
+                    if !message.is_empty() {
+                        queue.push_back(message.to_string());
+                    }
+                }
+                Some("abort") => {
+                    if let Some(run) = &mut active
+                        && !run.cancel_sent
+                    {
+                        match transport
+                            .notify("session/cancel", json!({ "sessionId": session_id.clone() }))
+                        {
+                            Ok(()) => {
+                                run.cancel_sent = true;
+                                run.cancel_deadline = Some(Instant::now() + CANCEL_FALLBACK);
+                            }
+                            Err(error) => {
+                                if !events.send(AgentEvent::Notice(format!(
+                                    "{label}: could not cancel: {error}"
+                                ))) {
+                                    break 'worker;
+                                }
+                            }
+                        }
+                    }
+                }
+                // get_*, compact, set_model and the rest have no ACP answer
+                // in this ticket.
+                _ => {}
+            }
+        }
+        if shut_down {
+            break;
+        }
+
+        if active.is_none()
+            && let Some(message) = queue.pop_front()
+        {
+            match begin_prompt(&mut transport, &session_id, &message, &capabilities) {
+                Ok(run) => {
+                    mapper.begin_turn();
+                    active = Some(run);
+                    if !events.send(AgentEvent::TurnStarted(json!({ "type": "agent_start" }))) {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let text = format!("{label}: could not send the prompt: {error}");
+                    if !events.send(AgentEvent::Notice(text)) {
+                        break;
+                    }
+                    if !events.send(AgentEvent::TurnEnded(
+                        json!({ "type": "agent_settled", "aborted": false }),
+                    )) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let timeout = if active.is_some() {
+            TURN_SLICE
+        } else {
+            IDLE_SLICE
+        };
+        match transport.poll(timeout) {
+            Ok(notifications) => {
+                for (method, params) in notifications {
+                    for event in mapper.map_notification(&method, &params) {
+                        if !events.send(event) {
+                            break 'worker;
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                if active.is_some() {
+                    for event in mapper.stop_stream() {
+                        events.send(event);
+                    }
+                }
+                exit = Some(describe_exit(error));
+                break;
+            }
+        }
+
+        let mut settlement = None;
+        if let Some(run) = active.as_mut() {
+            match response_outcome(run) {
+                Some(Ok(result)) => settlement = Some(Settlement::Response(result)),
+                Some(Err(message)) => settlement = Some(Settlement::Error(message)),
+                None => {
+                    let expired = run
+                        .cancel_deadline
+                        .is_some_and(|deadline| Instant::now() >= deadline);
+                    if expired {
+                        transport.abandon(run.id);
+                        settlement = Some(Settlement::Cancelled);
+                    }
+                }
+            }
+        }
+        let Some(settlement) = settlement else {
+            continue;
+        };
+        active = None;
+        let events_for_turn = match settlement {
+            Settlement::Response(result) => {
+                let reason = result["stopReason"].as_str().unwrap_or("end_turn");
+                mapper.finish_turn(reason)
+            }
+            Settlement::Error(message) => {
+                let notice = format!("{label}: prompt failed: {message}");
+                mapper.fail_turn(&notice, &message)
+            }
+            Settlement::Cancelled => mapper.cancel_turn(),
+        };
+        for event in events_for_turn {
+            if !events.send(event) {
+                break 'worker;
+            }
+        }
+    }
+
+    let tail = transport.finish();
+    if let Some((status, stderr_tail)) = exit {
+        events.send(AgentEvent::Exited {
+            status,
+            stderr_tail: with_stderr(stderr_tail, &tail),
+        });
+    }
+}
+
+fn handshake(
+    transport: &mut Transport,
+    label: &str,
+    workspace: &Path,
+) -> Result<(String, InitializeResult), String> {
+    let cancelled = AtomicBool::new(false);
+    let result = transport
+        .request(
+            "initialize",
+            initialize_params(),
+            HANDSHAKE_TIMEOUT,
+            &cancelled,
+        )
+        .map_err(|error| format!("{label} could not initialize: {error}"))?;
+    let capabilities = InitializeResult::parse(&result)
+        .map_err(|error| format!("{label} sent an invalid initialize result: {error}"))?;
+    let result = transport
+        .request(
+            "session/new",
+            json!({
+                "cwd": workspace.to_string_lossy(),
+                "mcpServers": [],
+            }),
+            HANDSHAKE_TIMEOUT,
+            &cancelled,
+        )
+        .map_err(|error| format!("{label} could not open a session: {error}"))?;
+    let session_id = result["sessionId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| format!("{label} did not return a session id"))?
+        .to_string();
+    Ok((session_id, capabilities))
+}
+
+fn describe_exit(error: AcpError) -> (Option<std::process::ExitStatus>, String) {
+    match error {
+        AcpError::Exited {
+            status,
+            stderr_tail,
+            detail,
+        } => (status, with_detail(stderr_tail, detail)),
+        other => (None, other.to_string()),
+    }
+}
+
+fn with_detail(mut text: String, detail: Option<String>) -> String {
+    if let Some(detail) = detail.filter(|detail| !detail.is_empty()) {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&detail);
+    }
+    text
+}
+
+fn with_stderr(mut text: String, stderr: &str) -> String {
+    let stderr = stderr.trim();
+    if !stderr.is_empty() && !text.contains(stderr) {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(stderr);
+    }
+    text
+}
+
+fn begin_prompt(
+    transport: &mut Transport,
+    session_id: &str,
+    message: &str,
+    capabilities: &InitializeResult,
+) -> Result<PromptRun, String> {
+    let blocks = prompt_blocks(message, capabilities.prompt_capabilities.image);
+    let (id, response) = transport
+        .begin(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": blocks,
+            }),
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(PromptRun {
+        id,
+        response,
+        cancel_sent: false,
+        cancel_deadline: None,
+    })
+}
+
+fn response_outcome(run: &mut PromptRun) -> Option<Result<Value, String>> {
+    match run.response.try_recv() {
+        Ok(Some(Ok(result))) => Some(Ok(result)),
+        Ok(Some(Err(error))) => Some(Err(rpc_error_message(&error.error))),
+        Ok(None) => None,
+        Err(_) => Some(Err("the agent dropped the prompt request".to_string())),
+    }
+}
+
+fn rpc_error_message(error: &Value) -> String {
+    let message = error["message"]
+        .as_str()
+        .unwrap_or("the agent refused the request");
+    match &error["data"] {
+        Value::Null => message.to_string(),
+        data => format!("{message} ({data})"),
+    }
+}
+
+/// Content blocks for one prompt: the text, then the images its paths name.
+/// Images need `promptCapabilities.image`; a path that cannot be read is
+/// skipped, because a missing attachment must not fail the turn.
+pub(crate) fn prompt_blocks(message: &str, images: bool) -> Vec<Value> {
+    let mut blocks = vec![json!({ "type": "text", "text": message })];
+    if !images {
+        return blocks;
+    }
+    for path in attachments::image_paths_in(message) {
+        let Some(mime_type) = image_mime(&path) else {
+            continue;
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            eprintln!("pi-gpui: could not read an attachment: {}", path.display());
+            continue;
+        };
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        blocks.push(json!({
+            "type": "image",
+            "data": data,
+            "mimeType": mime_type,
+        }));
+    }
+    blocks
+}
+
+fn image_mime(path: &Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "tiff" => Some("image/tiff"),
+        "svg" => Some("image/svg+xml"),
+        _ => None,
+    }
+}
+
+/// True for the updates that belong to a prompt turn. Usage and command
+/// updates may arrive outside one.
+fn update_is_turn(update: &Value) -> bool {
+    matches!(
+        update["sessionUpdate"].as_str(),
+        Some(
+            "user_message_chunk"
+                | "agent_message_chunk"
+                | "agent_thought_chunk"
+                | "tool_call"
+                | "tool_call_update"
+                | "plan"
+        )
+    )
+}
+
+fn settled(aborted: bool) -> Value {
+    json!({ "type": "agent_settled", "aborted": aborted })
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|age| age.as_millis() as i64)
+        .unwrap_or_default()
+}
+
+#[derive(Default)]
+enum Block {
+    #[default]
+    Empty,
+    Text(String),
+    Thinking(String),
+}
+
+#[derive(Default)]
+struct AssistantMessage {
+    blocks: Vec<Block>,
+    thinking_started: bool,
+}
+
+struct ToolState {
+    args: Value,
+    started: Instant,
+    live_output: String,
+}
+
+/// ACP `session/update` → the app's records. Pure, so fixtures drive it.
+pub(crate) struct UpdateMapper {
+    session_id: String,
+    in_turn: bool,
+    assistant: Option<AssistantMessage>,
+    tools: HashMap<String, ToolState>,
+    plan_number: u64,
+}
+
+impl UpdateMapper {
+    pub(crate) fn new(session_id: String) -> Self {
+        Self {
+            session_id,
+            in_turn: false,
+            assistant: None,
+            tools: HashMap::new(),
+            plan_number: 0,
+        }
+    }
+
+    /// A prompt starts: turn updates are accepted again and stale tools go.
+    pub(crate) fn begin_turn(&mut self) {
+        self.in_turn = true;
+        self.tools.clear();
+    }
+
+    /// Maps one JSON-RPC notification. Only `session/update` for this session
+    /// is understood; turn updates outside a prompt are dropped.
+    pub(crate) fn map_notification(&mut self, method: &str, params: &Value) -> Vec<AgentEvent> {
+        if method != "session/update" {
+            eprintln!("pi-gpui: ACP: ignoring notification {method}");
+            return Vec::new();
+        }
+        if params["sessionId"].as_str() != Some(self.session_id.as_str()) {
+            return Vec::new();
+        }
+        let update = &params["update"];
+        if !self.in_turn && update_is_turn(update) {
+            return Vec::new();
+        }
+        self.map_update(update)
+    }
+
+    /// Maps one `session/update` object.
+    pub(crate) fn map_update(&mut self, update: &Value) -> Vec<AgentEvent> {
+        match update["sessionUpdate"].as_str().unwrap_or_default() {
+            "agent_message_chunk" => self.chunk(&update["content"], false),
+            "agent_thought_chunk" => self.chunk(&update["content"], true),
+            "tool_call" => self.tool_start(update),
+            "tool_call_update" => self.tool_update(update),
+            "plan" => self.plan(update),
+            "available_commands_update" => self.commands(update),
+            "usage_update" => self.usage(update),
+            // Live turns show the user's own row from the composer; replay
+            // is ACP-5. The mode picker is out of scope.
+            "user_message_chunk" | "current_mode_update" | "session_info_update" => Vec::new(),
+            other => {
+                eprintln!("pi-gpui: ACP: ignoring session update {other}");
+                Vec::new()
+            }
+        }
+    }
+
+    fn chunk(&mut self, content: &Value, thought: bool) -> Vec<AgentEvent> {
+        if content["type"].as_str() != Some("text") {
+            return Vec::new();
+        }
+        let text = content["text"].as_str().unwrap_or_default();
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let mut events = Vec::new();
+        if self.assistant.is_none() {
+            self.assistant = Some(AssistantMessage::default());
+            events.push(AgentEvent::AssistantStarted(json!({
+                "type": "message_start",
+                "message": { "role": "assistant", "timestamp": now_ms() },
+            })));
+        }
+        let assistant = self.assistant.as_mut().expect("just started");
+        if thought && !assistant.thinking_started {
+            assistant.thinking_started = true;
+            events.push(AgentEvent::AssistantUpdate(json!({
+                "type": "message_update",
+                "assistantMessageEvent": { "type": "thinking_start" },
+            })));
+        }
+        if thought {
+            match assistant.blocks.last_mut() {
+                Some(Block::Thinking(existing)) => existing.push_str(text),
+                _ => assistant.blocks.push(Block::Thinking(text.to_string())),
+            }
+        } else {
+            match assistant.blocks.last_mut() {
+                Some(Block::Text(existing)) => existing.push_str(text),
+                _ => assistant.blocks.push(Block::Text(text.to_string())),
+            }
+        }
+        events.push(AgentEvent::AssistantUpdate(json!({
+            "type": "message_update",
+            "assistantMessageEvent": {
+                "type": if thought { "thinking_delta" } else { "text_delta" },
+                "delta": text,
+            },
+        })));
+        events
+    }
+
+    fn tool_start(&mut self, update: &Value) -> Vec<AgentEvent> {
+        let id = update["toolCallId"].as_str().unwrap_or_default();
+        if id.is_empty() {
+            return Vec::new();
+        }
+        // A tool call ends the assistant message it followed, as pi's
+        // `toolUse` message end does.
+        let mut events = self.end_assistant("toolUse", None);
+        let name = tool_name(update);
+        let args = update.get("rawInput").cloned().unwrap_or(Value::Null);
+        self.tools.insert(
+            id.to_string(),
+            ToolState {
+                args: args.clone(),
+                started: Instant::now(),
+                live_output: String::new(),
+            },
+        );
+        events.push(AgentEvent::ToolStarted(json!({
+            "type": "tool_execution_start",
+            "toolCallId": id,
+            "toolName": name,
+            "args": args,
+        })));
+        if is_finished(update) {
+            events.extend(self.end_tool(id, update));
+        } else {
+            events.extend(self.tool_progress(id, update));
+        }
+        events
+    }
+
+    fn tool_update(&mut self, update: &Value) -> Vec<AgentEvent> {
+        let id = update["toolCallId"].as_str().unwrap_or_default();
+        if id.is_empty() {
+            return Vec::new();
+        }
+        // Some agents announce a call only through its first update.
+        if !self.tools.contains_key(id) {
+            return self.tool_start(update);
+        }
+        if is_finished(update) {
+            self.end_tool(id, update)
+        } else {
+            self.tool_progress(id, update)
+        }
+    }
+
+    fn tool_progress(&mut self, id: &str, update: &Value) -> Vec<AgentEvent> {
+        let Some(call) = self.tools.get_mut(id) else {
+            return Vec::new();
+        };
+        // goose sends each live chunk once, so keep the earlier ones.
+        let blocks = if let Some(delta) = live_output_text(update) {
+            call.live_output.push_str(&delta);
+            vec![json!({ "type": "text", "text": call.live_output.clone() })]
+        } else {
+            tool_blocks(update)
+        };
+        if blocks.is_empty() {
+            return Vec::new();
+        }
+        let args = call.args.clone();
+        vec![AgentEvent::ToolUpdated(json!({
+            "type": "tool_execution_update",
+            "toolCallId": id,
+            "args": args,
+            "partialResult": { "content": blocks },
+        }))]
+    }
+
+    fn end_tool(&mut self, id: &str, update: &Value) -> Vec<AgentEvent> {
+        let Some(call) = self.tools.remove(id) else {
+            return Vec::new();
+        };
+        let mut blocks = tool_blocks(update);
+        if blocks.is_empty() && !call.live_output.is_empty() {
+            blocks.push(json!({ "type": "text", "text": call.live_output }));
+        }
+        let failed = update["status"].as_str() == Some("failed")
+            || update["isError"].as_bool() == Some(true)
+            || update["rawOutput"]["exit_code"]
+                .as_i64()
+                .is_some_and(|code| code != 0);
+        let duration_ms = call.started.elapsed().as_millis() as u64;
+        vec![AgentEvent::ToolEnded(json!({
+            "type": "tool_execution_end",
+            "toolCallId": id,
+            "args": call.args,
+            "result": { "content": blocks },
+            "isError": failed,
+            "durationMs": duration_ms,
+        }))]
+    }
+
+    fn plan(&mut self, update: &Value) -> Vec<AgentEvent> {
+        let todos: Vec<Value> = update["entries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|entry| {
+                json!({
+                    "content": entry["content"].as_str().unwrap_or_default(),
+                    "status": entry["status"].as_str().unwrap_or("pending"),
+                })
+            })
+            .collect();
+        self.plan_number += 1;
+        // The task list above the composer is the app's plan block; the
+        // extension publishes it as `setStatus` with a JSON array.
+        vec![AgentEvent::UiRequest(json!({
+            "type": "extension_ui_request",
+            "id": format!("acp-plan-{}", self.plan_number),
+            "method": "setStatus",
+            "statusKey": "pi-gpui:todos",
+            "statusText": Value::Array(todos).to_string(),
+        }))]
+    }
+
+    fn commands(&mut self, update: &Value) -> Vec<AgentEvent> {
+        let commands: Vec<Value> = update["availableCommands"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|command| {
+                let name = command["name"].as_str()?.trim_start_matches('/');
+                Some(json!({
+                    "name": name,
+                    "description": command["description"].as_str().unwrap_or_default(),
+                }))
+            })
+            .collect();
+        vec![AgentEvent::Commands(json!({ "commands": commands }))]
+    }
+
+    fn usage(&mut self, update: &Value) -> Vec<AgentEvent> {
+        let cost = update["cost"]
+            .as_f64()
+            .or_else(|| update["cost"]["amount"].as_f64());
+        vec![AgentEvent::Usage(json!({
+            "used": update["used"].as_u64(),
+            "size": update["size"].as_u64(),
+            "cost": cost,
+        }))]
+    }
+
+    /// Ends the active assistant message, if any, with a final content list.
+    fn end_assistant(&mut self, stop_reason: &str, error: Option<&str>) -> Vec<AgentEvent> {
+        let Some(assistant) = self.assistant.take() else {
+            return Vec::new();
+        };
+        if assistant.blocks.is_empty() {
+            return Vec::new();
+        }
+        let content: Vec<Value> = assistant
+            .blocks
+            .into_iter()
+            .filter_map(|block| match block {
+                Block::Text(text) => Some(json!({ "type": "text", "text": text })),
+                Block::Thinking(thinking) => {
+                    Some(json!({ "type": "thinking", "thinking": thinking }))
+                }
+                Block::Empty => None,
+            })
+            .collect();
+        let mut message = json!({
+            "role": "assistant",
+            "stopReason": stop_reason,
+            "content": content,
+        });
+        if let Some(error) = error {
+            message["errorMessage"] = json!(error);
+        }
+        vec![AgentEvent::AssistantEnded(json!({
+            "type": "message_end",
+            "message": message,
+        }))]
+    }
+
+    /// The prompt answer arrived: end the message and the turn.
+    pub(crate) fn finish_turn(&mut self, stop_reason: &str) -> Vec<AgentEvent> {
+        self.in_turn = false;
+        let (reason, aborted, error) = map_stop_reason(stop_reason);
+        let mut events = self.close_open_tools(false, None);
+        events.extend(self.end_assistant(reason, error.as_deref()));
+        events.push(AgentEvent::TurnEnded(settled(aborted)));
+        events
+    }
+
+    /// The prompt answer is an error, but the agent keeps running.
+    pub(crate) fn fail_turn(&mut self, notice: &str, error: &str) -> Vec<AgentEvent> {
+        self.in_turn = false;
+        let mut events = self.close_open_tools(true, Some("The prompt failed."));
+        events.extend(self.end_assistant("error", Some(error)));
+        events.push(AgentEvent::Notice(notice.to_string()));
+        events.push(AgentEvent::TurnEnded(settled(false)));
+        events
+    }
+
+    /// Stop was pressed and the answer did not come back in time.
+    pub(crate) fn cancel_turn(&mut self) -> Vec<AgentEvent> {
+        let mut events = self.stop_stream();
+        events.push(AgentEvent::TurnEnded(settled(true)));
+        events
+    }
+
+    /// Ends the streaming message and every open tool without a turn end.
+    /// Used by a cancel fallback and when the agent goes away.
+    pub(crate) fn stop_stream(&mut self) -> Vec<AgentEvent> {
+        self.in_turn = false;
+        let mut events = self.close_open_tools(true, Some("Cancelled."));
+        events.extend(self.end_assistant("aborted", None));
+        events
+    }
+
+    /// Closes tool rows the agent never finished, so no spinner outlives the
+    /// turn. `text` is the output shown for the missing result.
+    fn close_open_tools(&mut self, is_error: bool, text: Option<&str>) -> Vec<AgentEvent> {
+        let ids: Vec<String> = self.tools.keys().cloned().collect();
+        let mut events = Vec::new();
+        for id in ids {
+            let Some(call) = self.tools.remove(&id) else {
+                continue;
+            };
+            let content = match text {
+                Some(text) => vec![json!({ "type": "text", "text": text })],
+                None if !call.live_output.is_empty() => {
+                    vec![json!({ "type": "text", "text": call.live_output })]
+                }
+                None => Vec::new(),
+            };
+            events.push(AgentEvent::ToolEnded(json!({
+                "type": "tool_execution_end",
+                "toolCallId": id,
+                "args": call.args,
+                "result": { "content": content },
+                "isError": is_error,
+                "durationMs": call.started.elapsed().as_millis() as u64,
+            })));
+        }
+        events
+    }
+}
+
+/// ACP stop reasons → pi's stop reasons. Cancellation also settles the turn
+/// as aborted so the queue and the Stop button reset.
+fn map_stop_reason(reason: &str) -> (&'static str, bool, Option<String>) {
+    match reason {
+        "cancelled" => ("aborted", true, None),
+        "max_tokens" => ("length", false, None),
+        "refusal" => (
+            "error",
+            false,
+            Some("The agent refused the request.".to_string()),
+        ),
+        _ => ("stop", false, None),
+    }
+}
+
+fn is_finished(update: &Value) -> bool {
+    matches!(update["status"].as_str(), Some("completed" | "failed"))
+}
+
+fn tool_name(update: &Value) -> String {
+    update["title"]
+        .as_str()
+        .filter(|title| !title.trim().is_empty())
+        .or_else(|| update["kind"].as_str())
+        .unwrap_or("tool")
+        .to_string()
+}
+
+/// The app's content blocks for a tool update: text, diffs and images the
+/// transcript already knows how to draw.
+fn tool_blocks(update: &Value) -> Vec<Value> {
+    let mut blocks = Vec::new();
+    if let Some(content) = update["content"].as_array() {
+        for item in content {
+            match item["type"].as_str() {
+                Some("content") => {
+                    if let Some(block) = item.get("content") {
+                        push_tool_block(block, &mut blocks);
+                    }
+                }
+                Some("text") => push_tool_block(item, &mut blocks),
+                Some("diff") => {
+                    let path = item["path"].as_str().unwrap_or_default();
+                    let old = item["oldText"].as_str().unwrap_or_default();
+                    let new = item["newText"].as_str().unwrap_or_default();
+                    let mut text = path.to_string();
+                    if !old.is_empty() {
+                        text.push_str("\n--- old\n");
+                        text.push_str(old);
+                    }
+                    if !new.is_empty() {
+                        text.push_str("\n+++ new\n");
+                        text.push_str(new);
+                    }
+                    blocks.push(json!({ "type": "text", "text": text }));
+                }
+                // A terminal handle needs the terminal delegation the client
+                // does not advertise.
+                _ => {}
+            }
+        }
+    }
+    if blocks.is_empty()
+        && let Some(text) =
+            raw_output_text(&update["rawOutput"]).or_else(|| live_output_text(update))
+    {
+        blocks.push(json!({ "type": "text", "text": text }));
+    }
+    blocks
+}
+
+fn push_tool_block(block: &Value, blocks: &mut Vec<Value>) {
+    match block["type"].as_str() {
+        Some("text") => {
+            if let Some(text) = block["text"].as_str().filter(|text| !text.is_empty()) {
+                blocks.push(json!({ "type": "text", "text": text }));
+            }
+        }
+        Some("image") if block["data"].is_string() && block["mimeType"].is_string() => {
+            blocks.push(block.clone());
+        }
+        _ => {}
+    }
+}
+
+fn raw_output_text(output: &Value) -> Option<String> {
+    match output {
+        Value::String(text) if !text.is_empty() => Some(text.clone()),
+        Value::Object(map) => {
+            let mut parts = Vec::new();
+            for key in ["stdout", "stderr", "output", "text"] {
+                if let Some(text) = map.get(key).and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    parts.push(text.to_string());
+                }
+            }
+            (!parts.is_empty()).then(|| parts.join("\n"))
+        }
+        _ => None,
+    }
+}
+
+/// goose streams a tool's live output in `_meta.goose.toolNotification`;
+/// other agents put it in `content` or `rawOutput`, handled above.
+fn live_output_text(update: &Value) -> Option<String> {
+    let notification = &update["_meta"]["goose"]["toolNotification"];
+    if notification["type"].as_str() != Some("live_output") {
+        return None;
+    }
+    let mut text = String::new();
+    for chunk in notification["params"]["chunks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        if let Some(output) = chunk["output"].as_str() {
+            text.push_str(output);
+        }
+    }
+    (!text.is_empty()).then_some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mapper() -> UpdateMapper {
+        let mut mapper = UpdateMapper::new("s1".to_string());
+        mapper.begin_turn();
+        mapper
+    }
+
+    fn notification(update: Value) -> Value {
+        json!({ "sessionId": "s1", "update": update })
+    }
+
+    fn send(mapper: &mut UpdateMapper, update: Value) -> Vec<AgentEvent> {
+        mapper.map_notification("session/update", &notification(update))
+    }
+
+    fn message_chunk(text: &str) -> Value {
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": text },
+        })
+    }
+
+    fn thought_chunk(text: &str) -> Value {
+        json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "content": { "type": "text", "text": text },
+        })
+    }
+
+    fn tool_call(id: &str) -> Value {
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": id,
+            "title": "shell · echo hello",
+            "rawInput": { "command": "echo hello" },
+        })
+    }
+
+    fn temp_image() -> std::path::PathBuf {
+        use std::sync::atomic::AtomicU64;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |age| age.as_nanos());
+        std::env::temp_dir().join(format!(
+            "pi-gpui-acp-image-{}-{nanos}-{}.png",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    #[test]
+    fn agent_chunks_start_the_message_and_append_text() {
+        let mut mapper = mapper();
+        let events = send(&mut mapper, message_chunk("Hel"));
+        assert!(matches!(events[0], AgentEvent::AssistantStarted(_)));
+        let AgentEvent::AssistantStarted(start) = &events[0] else {
+            unreachable!()
+        };
+        assert_eq!(start["message"]["role"], "assistant");
+        assert!(start["message"]["timestamp"].as_i64().is_some());
+        assert_eq!(
+            events[1].record().unwrap()["assistantMessageEvent"]["delta"],
+            "Hel"
+        );
+
+        let events = send(&mut mapper, message_chunk("lo"));
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].record().unwrap()["assistantMessageEvent"]["delta"],
+            "lo"
+        );
+        assert_eq!(
+            events[0].record().unwrap()["assistantMessageEvent"]["type"],
+            "text_delta"
+        );
+    }
+
+    #[test]
+    fn thought_chunks_become_thinking_updates() {
+        let mut mapper = mapper();
+        let events = send(&mut mapper, thought_chunk("plan"));
+        assert_eq!(events.len(), 3);
+        assert!(matches!(events[0], AgentEvent::AssistantStarted(_)));
+        assert_eq!(
+            events[1].record().unwrap()["assistantMessageEvent"]["type"],
+            "thinking_start"
+        );
+        assert_eq!(
+            events[2].record().unwrap()["assistantMessageEvent"]["type"],
+            "thinking_delta"
+        );
+
+        let events = send(&mut mapper, thought_chunk(" more"));
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].record().unwrap()["assistantMessageEvent"]["type"],
+            "thinking_delta"
+        );
+    }
+
+    #[test]
+    fn a_tool_call_ends_the_text_before_it_and_starts_a_row() {
+        let mut mapper = mapper();
+        send(&mut mapper, message_chunk("running"));
+        let events = send(&mut mapper, tool_call("call-1"));
+        assert_eq!(events.len(), 2);
+        let AgentEvent::AssistantEnded(end) = &events[0] else {
+            panic!("expected the assistant message to end")
+        };
+        assert_eq!(end["message"]["stopReason"], "toolUse");
+        assert_eq!(end["message"]["content"][0]["text"], "running");
+        let AgentEvent::ToolStarted(start) = &events[1] else {
+            panic!("expected a tool start")
+        };
+        assert_eq!(start["toolCallId"], "call-1");
+        assert_eq!(start["toolName"], "shell · echo hello");
+        assert_eq!(start["args"]["command"], "echo hello");
+    }
+
+    #[test]
+    fn tool_progress_uses_content_and_goose_live_output() {
+        let mut mapper = mapper();
+        send(&mut mapper, tool_call("call-1"));
+
+        let events = send(
+            &mut mapper,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-1",
+                "status": "in_progress",
+                "content": [{ "type": "content", "content": { "type": "text", "text": "first" } }],
+            }),
+        );
+        let AgentEvent::ToolUpdated(update) = &events[0] else {
+            panic!("expected a tool update")
+        };
+        assert_eq!(update["partialResult"]["content"][0]["text"], "first");
+
+        let events = send(
+            &mut mapper,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-1",
+                "status": "in_progress",
+                "_meta": { "goose": { "toolNotification": {
+                    "type": "live_output",
+                    "params": { "chunks": [{ "output": "live\n" }] },
+                } } },
+            }),
+        );
+        let AgentEvent::ToolUpdated(update) = &events[0] else {
+            panic!("expected a tool update")
+        };
+        assert_eq!(update["partialResult"]["content"][0]["text"], "live\n");
+        let events = send(
+            &mut mapper,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-1",
+                "status": "in_progress",
+                "_meta": { "goose": { "toolNotification": {
+                    "type": "live_output",
+                    "params": { "chunks": [{ "output": "more\n" }] },
+                } } },
+            }),
+        );
+        let AgentEvent::ToolUpdated(update) = &events[0] else {
+            panic!("expected a tool update")
+        };
+        assert_eq!(
+            update["partialResult"]["content"][0]["text"],
+            "live\nmore\n"
+        );
+    }
+
+    #[test]
+    fn a_completed_tool_ends_with_its_output_and_duration() {
+        let mut mapper = mapper();
+        send(&mut mapper, tool_call("call-1"));
+        let events = send(
+            &mut mapper,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-1",
+                "status": "completed",
+                "content": [{ "type": "content", "content": { "type": "text", "text": "hello" } }],
+                "rawOutput": { "stdout": "hello", "stderr": "", "exit_code": 0 },
+            }),
+        );
+        let AgentEvent::ToolEnded(end) = &events[0] else {
+            panic!("expected a tool end")
+        };
+        assert_eq!(end["result"]["content"][0]["text"], "hello");
+        assert_eq!(end["isError"], false);
+        assert!(end["durationMs"].as_u64().is_some());
+    }
+
+    #[test]
+    fn a_failed_tool_is_an_error_and_a_nonzero_exit_fails_too() {
+        let mut mapper = mapper();
+        send(&mut mapper, tool_call("call-1"));
+        let events = send(
+            &mut mapper,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-1",
+                "status": "failed",
+                "rawOutput": { "stdout": "", "stderr": "bad", "exit_code": 2 },
+            }),
+        );
+        let AgentEvent::ToolEnded(end) = &events[0] else {
+            panic!("expected a tool end")
+        };
+        assert_eq!(end["isError"], true);
+        assert_eq!(end["result"]["content"][0]["text"], "bad");
+    }
+
+    #[test]
+    fn a_plan_updates_the_task_list() {
+        let mut mapper = mapper();
+        let events = send(
+            &mut mapper,
+            json!({
+                "sessionUpdate": "plan",
+                "entries": [
+                    { "content": "read", "priority": "high", "status": "completed" },
+                    { "content": "edit", "priority": "medium", "status": "in_progress" },
+                ],
+            }),
+        );
+        let AgentEvent::UiRequest(record) = &events[0] else {
+            panic!("expected a status request")
+        };
+        assert_eq!(record["method"], "setStatus");
+        assert_eq!(record["statusKey"], "pi-gpui:todos");
+        let tasks: Vec<Value> =
+            serde_json::from_str(record["statusText"].as_str().unwrap()).unwrap();
+        assert_eq!(tasks[0]["content"], "read");
+        assert_eq!(tasks[1]["status"], "in_progress");
+    }
+
+    #[test]
+    fn available_commands_and_usage_update_arrive_outside_turns_too() {
+        let mut mapper = UpdateMapper::new("s1".to_string());
+        let events = send(
+            &mut mapper,
+            json!({
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [
+                    { "name": "/compact", "description": "Compact" },
+                    { "name": "clear", "description": "Clear" },
+                ],
+            }),
+        );
+        let AgentEvent::Commands(commands) = &events[0] else {
+            panic!("expected commands")
+        };
+        assert_eq!(commands["commands"][0]["name"], "compact");
+        assert_eq!(commands["commands"][1]["description"], "Clear");
+
+        let events = send(
+            &mut mapper,
+            json!({ "sessionUpdate": "usage_update", "used": 12, "size": 100 }),
+        );
+        let AgentEvent::Usage(usage) = &events[0] else {
+            panic!("expected usage")
+        };
+        assert_eq!(usage["used"], 12);
+        assert_eq!(usage["size"], 100);
+        assert!(usage["cost"].is_null());
+    }
+
+    #[test]
+    fn current_mode_user_chunks_and_unknown_updates_are_ignored() {
+        let mut mapper = mapper();
+        for update in [
+            json!({ "sessionUpdate": "current_mode_update", "currentModeId": "auto" }),
+            json!({ "sessionUpdate": "user_message_chunk", "content": { "type": "text", "text": "x" } }),
+            json!({ "sessionUpdate": "session_info_update", "title": "x" }),
+            json!({ "sessionUpdate": "mystery_update" }),
+        ] {
+            assert!(send(&mut mapper, update).is_empty());
+        }
+        // Notifications for other sessions and other methods are ignored.
+        assert!(
+            mapper
+                .map_notification(
+                    "session/update",
+                    &json!({ "sessionId": "other", "update": message_chunk("x") })
+                )
+                .is_empty()
+        );
+        assert!(
+            mapper
+                .map_notification("other/notification", &json!({}))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn turn_updates_outside_a_prompt_are_dropped() {
+        let mut mapper = UpdateMapper::new("s1".to_string());
+        assert!(send(&mut mapper, message_chunk("late")).is_empty());
+        assert!(
+            !send(
+                &mut mapper,
+                json!({ "sessionUpdate": "usage_update", "used": 1, "size": 2 })
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn stop_reasons_map_to_the_apps_reasons() {
+        let cases = [
+            ("end_turn", "stop", false, None),
+            ("max_tokens", "length", false, None),
+            ("max_turn_requests", "stop", false, None),
+            (
+                "refusal",
+                "error",
+                false,
+                Some("The agent refused the request."),
+            ),
+            ("cancelled", "aborted", true, None),
+        ];
+        for (acp, reason, aborted, error) in cases {
+            let mut mapper = mapper();
+            send(&mut mapper, message_chunk("text"));
+            let events = mapper.finish_turn(acp);
+            let AgentEvent::AssistantEnded(end) = &events[0] else {
+                panic!("expected an assistant end for {acp}")
+            };
+            assert_eq!(end["message"]["stopReason"], reason, "{acp}");
+            assert_eq!(
+                end["message"].get("errorMessage").and_then(Value::as_str),
+                error,
+                "{acp}"
+            );
+            let AgentEvent::TurnEnded(turn) = &events[1] else {
+                panic!("expected a turn end for {acp}")
+            };
+            assert_eq!(turn["type"], "agent_settled");
+            assert_eq!(turn["aborted"], aborted, "{acp}");
+        }
+    }
+
+    #[test]
+    fn an_error_answer_settles_the_turn_with_a_notice() {
+        let mut mapper = mapper();
+        send(&mut mapper, message_chunk("half"));
+        let events = mapper.fail_turn("goose: prompt failed: boom", "boom");
+        assert!(matches!(events[0], AgentEvent::AssistantEnded(_)));
+        let AgentEvent::Notice(notice) = &events[1] else {
+            panic!("expected a notice")
+        };
+        assert_eq!(notice, "goose: prompt failed: boom");
+        let AgentEvent::TurnEnded(turn) = &events[2] else {
+            panic!("expected a turn end")
+        };
+        assert_eq!(turn["aborted"], false);
+        let AgentEvent::AssistantEnded(end) = &events[0] else {
+            unreachable!()
+        };
+        assert_eq!(end["message"]["stopReason"], "error");
+        assert_eq!(end["message"]["errorMessage"], "boom");
+    }
+
+    #[test]
+    fn cancel_settles_even_without_a_prompt_answer() {
+        let mut mapper = mapper();
+        send(&mut mapper, message_chunk("half"));
+        send(&mut mapper, tool_call("call-1"));
+        send(&mut mapper, message_chunk("after the tool"));
+        let events = mapper.cancel_turn();
+        let AgentEvent::ToolEnded(tool) = &events[0] else {
+            panic!("the open tool row must not keep its spinner")
+        };
+        assert_eq!(tool["isError"], true);
+        assert_eq!(tool["result"]["content"][0]["text"], "Cancelled.");
+        let AgentEvent::AssistantEnded(end) = &events[1] else {
+            panic!("expected an assistant end")
+        };
+        assert_eq!(end["message"]["stopReason"], "aborted");
+        let AgentEvent::TurnEnded(turn) = &events[2] else {
+            panic!("expected a turn end")
+        };
+        assert_eq!(turn["aborted"], true);
+        // Late updates after the fallback do not open a new row.
+        assert!(send(&mut mapper, message_chunk("late")).is_empty());
+    }
+
+    #[test]
+    fn an_agent_exit_before_the_end_stops_the_streaming_row() {
+        let mut mapper = mapper();
+        send(&mut mapper, message_chunk("half"));
+        send(&mut mapper, tool_call("call-1"));
+        send(&mut mapper, message_chunk("after the tool"));
+        let events = mapper.stop_stream();
+        assert!(matches!(events[0], AgentEvent::ToolEnded(_)));
+        let AgentEvent::AssistantEnded(end) = &events[1] else {
+            panic!("expected an assistant end")
+        };
+        assert_eq!(end["message"]["stopReason"], "aborted");
+    }
+
+    #[test]
+    fn a_prompt_is_text_then_readable_images() {
+        let blocks = prompt_blocks("hello", false);
+        assert_eq!(blocks, vec![json!({ "type": "text", "text": "hello" })]);
+
+        let path = temp_image();
+        std::fs::write(&path, [0x89, b'P', b'N', b'G']).unwrap();
+        let message = format!("see {}", path.display());
+        let blocks = prompt_blocks(&message, true);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["mimeType"], "image/png");
+        assert_eq!(blocks[1]["data"], "iVBORw==");
+    }
+
+    #[test]
+    fn a_prompt_without_image_capability_omits_images() {
+        let path = temp_image();
+        std::fs::write(&path, b"png").unwrap();
+        let message = format!("see {}", path.display());
+        let blocks = prompt_blocks(&message, false);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(blocks.len(), 1);
+    }
+
+    #[test]
+    fn rpc_errors_keep_their_message_and_data() {
+        let text = rpc_error_message(&json!({
+            "code": -32602,
+            "message": "Invalid params",
+            "data": { "detail": "prompt" },
+        }));
+        assert!(text.contains("Invalid params"));
+        assert!(text.contains("prompt"));
+    }
+
+    #[test]
+    fn prompt_answers_and_errors_come_from_the_request_channel() {
+        let (sender, response) = oneshot::channel();
+        sender
+            .send(Ok(json!({ "stopReason": "end_turn" })))
+            .unwrap();
+        let mut run = PromptRun {
+            id: 3,
+            response,
+            cancel_sent: false,
+            cancel_deadline: None,
+        };
+        assert_eq!(
+            response_outcome(&mut run),
+            Some(Ok(json!({ "stopReason": "end_turn" })))
+        );
+
+        let (sender, response) = oneshot::channel();
+        sender
+            .send(Err(RpcError {
+                error: json!({ "code": -32000, "message": "boom" }),
+            }))
+            .unwrap();
+        let mut run = PromptRun {
+            id: 4,
+            response,
+            cancel_sent: false,
+            cancel_deadline: None,
+        };
+        assert_eq!(response_outcome(&mut run), Some(Err("boom".to_string())));
+
+        let (sender, response) = oneshot::channel::<Result<Value, RpcError>>();
+        drop(sender);
+        let mut run = PromptRun {
+            id: 5,
+            response,
+            cancel_sent: false,
+            cancel_deadline: None,
+        };
+        assert!(response_outcome(&mut run).unwrap().is_err());
+    }
+
+    /// Run with `cargo test live_goose_prompt -- --ignored --nocapture`.
+    /// It needs `goose` in PATH and a configured provider; the workspace is
+    /// temporary and the backend reaps the child when dropped.
+    #[test]
+    #[ignore = "starts the real goose agent"]
+    fn live_goose_prompt_streams_and_settles() {
+        let workspace = std::env::temp_dir().join(format!(
+            "pi-gpui-acp-live-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let profile = ConnectionProfile {
+            command: "goose".to_string(),
+            args: vec!["acp".to_string()],
+            env: Vec::new(),
+            cwd: Some(workspace.clone()),
+        };
+        let (backend, mut events) = spawn(&profile, &workspace, "goose".to_string()).unwrap();
+        backend
+            .send(json!({ "type": "prompt", "message": "Reply with the single word: ok" }))
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let mut text = String::new();
+        let mut stop_reason = None;
+        let mut settled = None;
+        loop {
+            while let Ok(event) = events.try_recv() {
+                match event {
+                    AgentEvent::AssistantUpdate(record) => {
+                        let update = &record["assistantMessageEvent"];
+                        if update["type"] == "text_delta" {
+                            text.push_str(update["delta"].as_str().unwrap_or_default());
+                        }
+                    }
+                    AgentEvent::AssistantEnded(record) => {
+                        stop_reason = record["message"]["stopReason"].as_str().map(str::to_string);
+                    }
+                    AgentEvent::TurnEnded(record) => settled = Some(record.clone()),
+                    AgentEvent::Failed(message) | AgentEvent::Notice(message) => {
+                        panic!("the live agent failed: {message}")
+                    }
+                    AgentEvent::Exited { stderr_tail, .. } => {
+                        panic!("the live agent exited: {stderr_tail}")
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(settled) = &settled {
+                println!("live ACP: text={text:?} stopReason={stop_reason:?} settled={settled}");
+                assert!(text.to_lowercase().contains("ok"), "text: {text:?}");
+                assert_eq!(stop_reason.as_deref(), Some("stop"));
+                assert_eq!(settled["aborted"], false);
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out; text={text:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(backend);
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+}

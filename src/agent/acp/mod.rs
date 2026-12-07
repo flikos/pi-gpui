@@ -1,6 +1,7 @@
 //! The Agent Client Protocol over stdio: NDJSON JSON-RPC 2.0, the
 //! `initialize` handshake and Test connection.
 
+pub mod backend;
 pub mod client;
 pub mod transport;
 

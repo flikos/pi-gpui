@@ -158,6 +158,12 @@ Sessions and prompts.
 **Estimate:** 1.5 weeks
 **Branch:** `feat/acp-prompt`
 
+**Status:** done, 2026-12-07. `cargo fmt --check`, `cargo clippy --all-targets`,
+`cargo test` (194 passed, 2 ignored live tests). Live `goose acp` prompt
+streamed `ok` and settled (`stopReason=end_turn`); the UI harness checked a
+streaming answer, a shell tool row, Esc cancel (`Run stopped.`), a SIGKILL exit
+banner, respawn, and a prompt error shown as a notice.
+
 ### Context
 
 The chat's core is the prompt turn: send content, render updates, end on the
