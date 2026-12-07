@@ -1186,7 +1186,7 @@ impl HubView {
         let colors = cx.theme().colors.clone();
         let (header, content) = if settings_nav {
             (
-                self.render_settings_nav_header(),
+                self.render_settings_nav_header(cx),
                 self.render_settings_nav(cx),
             )
         } else {

@@ -392,7 +392,7 @@ impl HubView {
             .into_any_element()
     }
 
-    pub(super) fn render_settings_nav_header(&self) -> AnyElement {
+    pub(super) fn render_settings_nav_header(&self, cx: &mut Context<Self>) -> AnyElement {
         h_flex()
             .flex_none()
             .h(px(40.))
@@ -408,6 +408,12 @@ impl HubView {
                 Label::new("Settings")
                     .size(LabelSize::Small)
                     .weight(FontWeight::MEDIUM),
+            )
+            .child(div().flex_1())
+            .child(
+                IconButton::new("close-settings", IconName::Close)
+                    .tooltip(Tooltip::text("Close settings"))
+                    .on_click(cx.listener(|this, _, _, cx| this.close_settings(cx))),
             )
             .into_any_element()
     }
@@ -1219,11 +1225,6 @@ impl HubView {
                         let path = path.clone();
                         move |_, _, _| open_in_editor(&path)
                     }),
-            )
-            .child(
-                IconButton::new("close-settings", IconName::Close)
-                    .tooltip(Tooltip::text("Close settings"))
-                    .on_click(cx.listener(|this, _, _, cx| this.close_settings(cx))),
             );
 
         let error_banner = error.map(|error| {
