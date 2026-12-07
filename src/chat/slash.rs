@@ -118,8 +118,39 @@ pub(super) fn builtin(capabilities: AgentCapabilities) -> Vec<SlashCommand> {
     ];
     commands
         .into_iter()
-        .filter(|command| capabilities.pi_commands || !pi_only(&command.name))
+        .filter(|command| app_action(&command.name, capabilities))
         .collect()
+}
+
+/// Whether the app runs `name` itself. A command the agent advertises is its
+/// own prompt text, so on an ACP chat only the universal commands and a
+/// capability the agent actually offers reach the app.
+pub(super) fn app_action(name: &str, capabilities: AgentCapabilities) -> bool {
+    if name == "compact" {
+        return capabilities.compact;
+    }
+    capabilities.pi_commands || !pi_only(name)
+}
+
+/// The app's commands plus the agent's own. The app's name wins a collision,
+/// and an agent update replaces the previous agent set instead of piling up.
+pub(super) fn with_agent(
+    builtin: Vec<SlashCommand>,
+    agent: Vec<SlashCommand>,
+) -> Vec<SlashCommand> {
+    let mut merged = builtin;
+    for command in agent {
+        let duplicate = merged.iter().any(|existing| {
+            existing
+                .name
+                .as_ref()
+                .eq_ignore_ascii_case(command.name.as_ref())
+        });
+        if !duplicate {
+            merged.push(command);
+        }
+    }
+    merged
 }
 
 /// pi's commands from a `get_commands` response.
@@ -224,6 +255,13 @@ pub(super) fn parse(text: &str) -> Option<(&str, &str)> {
 mod tests {
     use super::*;
 
+    fn names(commands: &[SlashCommand]) -> Vec<String> {
+        commands
+            .iter()
+            .map(|command| command.name.to_string())
+            .collect()
+    }
+
     #[test]
     fn query_stops_at_whitespace() {
         assert_eq!(typed_query("/com"), Some("com"));
@@ -265,13 +303,6 @@ mod tests {
 
     #[test]
     fn an_acp_chat_keeps_only_universal_and_agent_commands() {
-        let names = |commands: &[SlashCommand]| -> Vec<String> {
-            commands
-                .iter()
-                .map(|command| command.name.to_string())
-                .collect()
-        };
-
         let pi = builtin(AgentCapabilities::PI);
         assert!(names(&pi).iter().any(|name| name == "export"));
         assert!(names(&pi).iter().any(|name| name == "tree"));
@@ -285,5 +316,54 @@ mod tests {
             "commands": [{ "name": "/compact", "description": "Compact" }]
         })));
         assert_eq!(names(&acp), ["new", "compact"]);
+    }
+
+    #[test]
+    fn an_agent_update_replaces_its_commands_and_never_duplicates_the_apps() {
+        let app = builtin(AgentCapabilities::NONE);
+        let first = with_agent(
+            app.clone(),
+            from_acp(&serde_json::json!({
+                "commands": [
+                    { "name": "/compact", "description": "Compact" },
+                    { "name": "review", "description": "Review" }
+                ]
+            })),
+        );
+        assert_eq!(names(&first), ["new", "compact", "review"]);
+
+        // A command the app already has is not added twice.
+        let duplicate = with_agent(
+            app.clone(),
+            from_acp(&serde_json::json!({
+                "commands": [{ "name": "new" }, { "name": "compact" }]
+            })),
+        );
+        assert_eq!(names(&duplicate), ["new", "compact"]);
+
+        // The next update replaces the agent's previous list.
+        let replaced = with_agent(
+            app,
+            from_acp(&serde_json::json!({
+                "commands": [{ "name": "review", "description": "Review" }]
+            })),
+        );
+        assert_eq!(names(&replaced), ["new", "review"]);
+    }
+
+    #[test]
+    fn capability_filtering_decides_whether_a_command_runs_in_the_app() {
+        assert!(app_action("new", AgentCapabilities::NONE));
+        assert!(!app_action("tree", AgentCapabilities::NONE));
+        assert!(!app_action("compact", AgentCapabilities::NONE));
+
+        let compact = AgentCapabilities {
+            compact: true,
+            ..AgentCapabilities::NONE
+        };
+        assert!(app_action("compact", compact));
+        assert_eq!(names(&builtin(compact)), ["compact", "new"]);
+
+        assert!(app_action("tree", AgentCapabilities::PI));
     }
 }

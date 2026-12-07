@@ -587,6 +587,9 @@ pub struct HubView {
     providers: Option<login::Providers>,
     /// `/login` asked for the providers; `Some(None)` without a provider.
     pending_login: Option<Option<String>>,
+    /// The agent's auth command to run in the terminal drawer, from the chat
+    /// banner. Runs in the next render, where the drawer has a window.
+    pending_terminal_command: Option<String>,
     /// Session search (⌘⇧F); kept when hidden, so it comes back as it was.
     search: Option<search::SearchPage>,
     /// The command palette (⌘K); nothing is kept while it is closed.
@@ -866,6 +869,7 @@ impl HubView {
             chat_pane: None,
             providers: None,
             pending_login: None,
+            pending_terminal_command: None,
             search: None,
             palette: None,
             search_open: false,
@@ -1102,6 +1106,11 @@ impl HubView {
             ChatEvent::Login { provider } => {
                 // Needs the window: done in the next render.
                 self.pending_login = Some(provider.clone());
+                cx.notify();
+            }
+            ChatEvent::Authenticate { command } => {
+                // Needs the window: the drawer is opened in the next render.
+                self.pending_terminal_command = Some(command.clone());
                 cx.notify();
             }
             ChatEvent::OpenSession { workspace, file } => {
@@ -2322,6 +2331,19 @@ impl Render for HubView {
         let corners = crate::window_frame::content_corners(window);
         if let Some(provider) = self.pending_login.take() {
             self.show_providers(provider, window, cx);
+        }
+        if let Some(command) = self.pending_terminal_command.take() {
+            // A fresh tab: the auth flow must not land in a shell the user is
+            // working in, and it still runs visibly in the project's folder.
+            self.terminal_open = true;
+            if let Some(workspace) = self.terminal_workspace(cx) {
+                self.add_terminal(&workspace, window, cx);
+            }
+            if self.terminal_open
+                && let Some(terminal) = self.active_terminal(cx)
+            {
+                terminal.read(cx).run(&command);
+            }
         }
         if std::mem::take(&mut self.focus_active_chat) {
             match &self.active_chat {

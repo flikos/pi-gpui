@@ -281,7 +281,7 @@ impl ChatView {
     ) -> bool {
         // pi-only commands stay out of reach on an ACP agent: without a
         // built-in they go to the agent as a prompt, as its own commands do.
-        if slash::pi_only(name) && !self.capabilities.pi_commands {
+        if !slash::app_action(name, self.capabilities) {
             return false;
         }
         let previous_len = self.transcript.rows.len();

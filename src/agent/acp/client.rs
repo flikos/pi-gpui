@@ -32,6 +32,29 @@ pub struct AgentInfo {
 pub struct AuthMethod {
     pub id: String,
     pub name: String,
+    /// The agent's instructions. goose puts the terminal command in backticks.
+    pub description: Option<String>,
+}
+
+impl AuthMethod {
+    /// The terminal command this method advertises, when there is one. The
+    /// description is the agent's own text, so only a backticked span is taken
+    /// as a command; goose's provider method also has a known command.
+    pub fn command(&self) -> Option<String> {
+        self.description
+            .as_deref()
+            .and_then(backticked)
+            .or_else(|| (self.id == "goose-provider").then(|| "goose configure".to_string()))
+    }
+}
+
+/// The first backticked span in `text`, trimmed, when it is not empty.
+fn backticked(text: &str) -> Option<String> {
+    let rest = &text[text.find('`')? + 1..];
+    let end = rest.find('`')?;
+    let command = rest[..end].trim();
+    let single_line = !command.contains(['\n', '\r']);
+    (!command.is_empty() && single_line).then(|| command.to_string())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -53,6 +76,8 @@ pub struct InitializeResult {
     pub protocol_version: u32,
     pub agent_info: Option<AgentInfo>,
     pub auth_methods: Vec<AuthMethod>,
+    /// The agent said a provider must be configured before prompts work.
+    pub auth_required: bool,
     pub load_session: bool,
     pub prompt_capabilities: PromptCapabilities,
     pub session_capabilities: SessionCapabilities,
@@ -89,21 +114,42 @@ impl InitializeResult {
                 methods
                     .iter()
                     .filter_map(|method| {
-                        let id = method.get("id")?.as_str()?.to_string();
+                        let id = method.get("id")?.as_str()?;
+                        let description = method
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|text| !text.is_empty())
+                            .map(str::to_string);
                         let name = method
                             .get("name")
                             .and_then(Value::as_str)
-                            .unwrap_or(&id)
+                            .unwrap_or(id)
                             .to_string();
-                        Some(AuthMethod { id, name })
+                        Some(AuthMethod {
+                            id: id.to_string(),
+                            name,
+                            description,
+                        })
                     })
                     .collect()
             })
             .unwrap_or_default();
+        let auth_required = result
+            .get("authRequired")
+            .and_then(Value::as_bool)
+            .or_else(|| {
+                result
+                    .get("_meta")
+                    .and_then(|meta| meta.get("authRequired"))
+                    .and_then(Value::as_bool)
+            })
+            .unwrap_or(false);
         Ok(Self {
             protocol_version,
             agent_info,
             auth_methods,
+            auth_required,
             load_session: capabilities
                 .get("loadSession")
                 .and_then(Value::as_bool)
@@ -348,7 +394,7 @@ mod tests {
             "sessionCapabilities": { "list": {}, "delete": {}, "close": {} }
         },
         "authMethods": [
-            { "id": "goose-provider", "name": "Configure Provider", "description": "goose configure" }
+            { "id": "goose-provider", "name": "Configure Provider", "description": "Run `goose configure` to set up your AI provider and API key" }
         ],
         "agentInfo": { "name": "goose", "version": "1.61.1" }
     }"#;
@@ -393,6 +439,10 @@ mod tests {
         );
         assert_eq!(result.auth_methods[0].id, "goose-provider");
         assert_eq!(
+            result.auth_methods[0].command().as_deref(),
+            Some("goose configure")
+        );
+        assert_eq!(
             result.capability_summary(),
             "loadSession · prompts: image, embedded context · sessions: list, delete, close · auth: Configure Provider"
         );
@@ -415,6 +465,48 @@ mod tests {
     fn an_initialize_result_without_a_protocol_version_is_an_error() {
         let error = InitializeResult::parse(&json!({ "agentInfo": { "name": "x" } })).unwrap_err();
         assert!(error.contains("protocolVersion"));
+    }
+
+    #[test]
+    fn an_auth_command_comes_from_a_backticked_description() {
+        let method = AuthMethod {
+            id: "some-agent".to_string(),
+            name: "Configure".to_string(),
+            description: Some("Run `agent setup --provider` first.".to_string()),
+        };
+        assert_eq!(method.command().as_deref(), Some("agent setup --provider"));
+    }
+
+    #[test]
+    fn goose_provider_falls_back_to_goose_configure() {
+        let method = AuthMethod {
+            id: "goose-provider".to_string(),
+            name: "Configure Provider".to_string(),
+            description: Some("Set up your AI provider and API key".to_string()),
+        };
+        assert_eq!(method.command().as_deref(), Some("goose configure"));
+    }
+
+    #[test]
+    fn an_auth_method_without_a_command_has_none() {
+        let method = AuthMethod {
+            id: "device-code".to_string(),
+            name: "Sign in".to_string(),
+            description: Some("Sign in through the browser".to_string()),
+        };
+        assert_eq!(method.command(), None);
+    }
+
+    #[test]
+    fn an_initialize_result_can_say_auth_is_required() {
+        let result = InitializeResult::parse(&json!({
+            "protocolVersion": 1,
+            "authRequired": true,
+            "authMethods": [{ "id": "m", "name": "Configure" }]
+        }))
+        .unwrap();
+        assert!(result.auth_required);
+        assert_eq!(result.auth_methods[0].description, None);
     }
 
     #[test]

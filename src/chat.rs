@@ -40,7 +40,8 @@ use gpui::{
 use serde_json::{Value, json};
 
 use crate::agent::{
-    AgentBackend, AgentCapabilities, AgentEvent, BackendProfile, PermissionRequest, SpawnRequest,
+    AgentBackend, AgentCapabilities, AgentEvent, AuthRequired, BackendProfile, PermissionRequest,
+    SessionMeta, SpawnRequest,
 };
 use crate::attachments::{self, Picture};
 use crate::file_tree::DraggedFile;
@@ -255,6 +256,8 @@ enum Connection {
     Ready(Box<dyn AgentBackend>),
     Failed(String),
     Exited(String),
+    /// The agent needs its own provider configured; see [`AuthPrompt`].
+    NeedsAuth(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -285,6 +288,41 @@ pub enum ChatEvent {
     FilesChanged,
     /// `/btw <question>`: ask it in a copy of this session, in its own tab.
     SideChat(String),
+    /// The agent's auth flow should run in the terminal drawer.
+    Authenticate { command: String },
+}
+
+/// The agent's own first-run flow, shown as a banner until a reconnect.
+struct AuthPrompt {
+    /// The terminal command the advertised auth method names, if any.
+    command: Option<String>,
+    /// The method's description, when it has one.
+    description: Option<String>,
+    /// What the agent said when it asked for a provider.
+    message: String,
+}
+
+impl AuthPrompt {
+    fn new(auth: AuthRequired) -> Self {
+        let (command, description) = match auth
+            .methods
+            .iter()
+            .find_map(|method| method.command().map(|command| (method, command)))
+        {
+            Some((method, command)) => (Some(command), method.description.clone()),
+            None => (
+                None,
+                auth.methods
+                    .first()
+                    .and_then(|method| method.description.clone()),
+            ),
+        };
+        Self {
+            command,
+            description,
+            message: auth.message,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -445,6 +483,10 @@ pub struct ChatView {
     session_name: Option<String>,
     installation: Installation,
     connection: Connection,
+    /// The agent's provider setup, when it cannot work without one.
+    auth: Option<AuthPrompt>,
+    /// The opened session's provider/model, as the agent reported them.
+    session_meta: SessionMeta,
     loading_history: bool,
     /// Set when rows were replaced wholesale; the list must be reset, not spliced.
     needs_list_reset: bool,
@@ -686,6 +728,8 @@ impl ChatView {
             session_name: None,
             installation,
             connection: Connection::Failed(String::new()),
+            auth: None,
+            session_meta: SessionMeta::default(),
             loading_history: false,
             forking: None,
             jumping: None,
@@ -1167,6 +1211,11 @@ impl ChatView {
             .unwrap_or_else(|| "New session".to_string())
     }
 
+    /// The opened session's `provider/model`, when the agent reported them.
+    pub fn session_meta_label(&self) -> Option<String> {
+        self.session_meta.label()
+    }
+
     /// Starts a fresh pi for the same session, so it picks up updated pi,
     /// extensions, skills and settings. The transcript is read again from
     /// the session file; the composer keeps its text.
@@ -1204,6 +1253,9 @@ impl ChatView {
         // Replacing the task drops the previous pump before a new process starts.
         self._events_task = Task::ready(());
         self.transcript.running = false;
+        // A reconnect re-reads the agent's auth and session from scratch.
+        self.auth = None;
+        self.session_meta = SessionMeta::default();
         let settings = crate::settings::Settings::get(cx).clone();
         let extensions = match &self.profile {
             BackendProfile::Pi => self.plugins.read(cx).pi_extensions().to_vec(),
@@ -1302,13 +1354,20 @@ impl ChatView {
                 AgentEvent::Failed(message) => self.on_backend_failed(message, &mut changed, cx),
                 AgentEvent::Notice(message) => self.push_notice(Tone::Error, message),
                 AgentEvent::Commands(record) => {
-                    self.slash_commands = slash::builtin(self.capabilities);
-                    self.slash_commands.extend(slash::from_acp(&record));
+                    self.slash_commands = slash::with_agent(
+                        slash::builtin(self.capabilities),
+                        slash::from_acp(&record),
+                    );
                 }
                 AgentEvent::Usage(usage) => self.apply_acp_usage(&usage, cx),
                 AgentEvent::PermissionRequest(request) => self.show_permission_request(request, cx),
+                AgentEvent::AuthRequired(auth) => self.on_auth_required(auth, &mut changed, cx),
                 AgentEvent::PermissionClosed(id) => self.close_permission(id, cx),
                 AgentEvent::SessionOpened(id) => self.acp_session_id = Some(id),
+                AgentEvent::SessionMeta(meta) => {
+                    self.session_meta = meta;
+                    cx.emit(ChatEvent::Changed);
+                }
                 AgentEvent::Capabilities(capabilities) => {
                     self.capabilities = capabilities;
                 }
@@ -1936,6 +1995,27 @@ impl ChatView {
         self.push_notice(Tone::Error, message);
     }
 
+    /// The agent cannot work without a provider: show its own setup, never
+    /// run it hidden. The backend is dropped: a provider configured elsewhere
+    /// takes effect on Reconnect.
+    fn on_auth_required(
+        &mut self,
+        auth: AuthRequired,
+        changed: &mut Vec<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.transcript.running = false;
+        self.transcript.pending_prompt = false;
+        self.finish_streaming(changed);
+        self.close_dialog(dialog::DialogState::Closed, changed, cx);
+        self.queued_dialog_answer = None;
+        self.fail_plugin_calls(cx);
+        let message = auth.message.clone();
+        self.auth = Some(AuthPrompt::new(auth));
+        self.connection = Connection::NeedsAuth(message);
+        cx.emit(ChatEvent::Changed);
+    }
+
     /// ACP `usage_update`: context tokens and, when the agent reports it, cost.
     fn apply_acp_usage(&mut self, usage: &Value, cx: &mut Context<Self>) {
         let mut stats = self.usage_stats.take().unwrap_or_default();
@@ -2025,7 +2105,9 @@ impl ChatView {
     /// Coarse state for the window title bar.
     pub fn status(&self) -> ChatStatus {
         match &self.connection {
-            Connection::Failed(_) | Connection::Exited(_) => ChatStatus::Stopped,
+            Connection::Failed(_) | Connection::Exited(_) | Connection::NeedsAuth(_) => {
+                ChatStatus::Stopped
+            }
             Connection::Ready(_)
                 if self.transcript.running
                     || self.transcript.pending_prompt

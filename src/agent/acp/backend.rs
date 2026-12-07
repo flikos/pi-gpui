@@ -23,7 +23,8 @@ use serde_json::{Value, json};
 use super::client::{ConnectionProfile, InitializeResult, initialize_params};
 use super::transport::{AcpError, PERMISSION_METHOD, RpcError, ServerRequest, Transport};
 use crate::agent::{
-    AgentBackend, AgentCapabilities, AgentEvent, PermissionOption, PermissionRequest, Spawned,
+    AgentBackend, AgentCapabilities, AgentEvent, AuthRequired, PermissionOption, PermissionRequest,
+    SessionMeta, Spawned,
 };
 use crate::attachments;
 
@@ -39,6 +40,9 @@ const CANCEL_FALLBACK: Duration = Duration::from_secs(3);
 const TURN_SLICE: Duration = Duration::from_millis(50);
 /// How long one poll waits while no turn runs.
 const IDLE_SLICE: Duration = Duration::from_millis(100);
+/// How long the best-effort `session/list` lookup for provider/model may take.
+/// A slow list must not hold up opening the chat.
+const META_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The ACP backend: a handle to its worker thread.
 pub struct AcpBackend {
@@ -306,11 +310,20 @@ fn run_worker(
         requested_session.as_deref(),
     ) {
         Ok(handshake) => handshake,
-        Err(text) => {
+        Err(failure) => {
             let stderr_tail = transport.finish();
-            let text = with_stderr(text, &stderr_tail);
-            eprintln!("pi-gpui: {text}");
-            events.send(AgentEvent::Failed(text));
+            match failure {
+                OpenError::Failed(text) => {
+                    let text = with_stderr(text, &stderr_tail);
+                    eprintln!("pi-gpui: {text}");
+                    events.send(AgentEvent::Failed(text));
+                }
+                OpenError::Auth(mut auth) => {
+                    auth.message = with_stderr(auth.message, &stderr_tail);
+                    eprintln!("pi-gpui: {} needs a provider", label);
+                    events.send(AgentEvent::AuthRequired(auth));
+                }
+            }
             return;
         }
     };
@@ -320,6 +333,8 @@ fn run_worker(
         modes: advertises_modes,
         replay,
         notice,
+        meta,
+        needs_auth,
     } = opened;
     if advertises_modes {
         shared.modes.store(true, Ordering::Relaxed);
@@ -342,6 +357,20 @@ fn run_worker(
     if !events.send(AgentEvent::SessionOpened(session_id.clone())) {
         finish_connection(transport, &session_id, close_supported);
         return;
+    }
+    if !meta.is_empty() && !events.send(AgentEvent::SessionMeta(meta)) {
+        finish_connection(transport, &session_id, close_supported);
+        return;
+    }
+    if needs_auth {
+        let auth = AuthRequired {
+            message: format!("{label} reports that a provider must be configured."),
+            methods: capabilities.auth_methods.clone(),
+        };
+        if !events.send(AgentEvent::AuthRequired(auth)) {
+            finish_connection(transport, &session_id, close_supported);
+            return;
+        }
     }
     if advertises_modes
         && !events.send(AgentEvent::Capabilities(AgentCapabilities {
@@ -536,8 +565,16 @@ fn run_worker(
                 mapper.finish_turn(reason)
             }
             Settlement::Error(message) => {
+                let mut events_for_turn = Vec::new();
+                if !capabilities.auth_methods.is_empty() && looks_like_auth_error(&message) {
+                    events_for_turn.push(AgentEvent::AuthRequired(AuthRequired {
+                        message: message.clone(),
+                        methods: capabilities.auth_methods.clone(),
+                    }));
+                }
                 let notice = format!("{label}: prompt failed: {message}");
-                mapper.fail_turn(&notice, &message)
+                events_for_turn.extend(mapper.fail_turn(&notice, &message));
+                events_for_turn
             }
             Settlement::Cancelled => mapper.cancel_turn(),
         };
@@ -580,6 +617,17 @@ struct Opened {
     /// Set when the requested session could not be loaded and a new one was
     /// started instead; the notice says why.
     notice: Option<String>,
+    /// The provider and model the agent reported for this session.
+    meta: SessionMeta,
+    /// The initialize result said a provider must be configured.
+    needs_auth: bool,
+}
+
+/// Why a session could not be opened.
+enum OpenError {
+    Failed(String),
+    /// The agent's own auth flow can fix this.
+    Auth(AuthRequired),
 }
 
 fn handshake(
@@ -587,7 +635,7 @@ fn handshake(
     label: &str,
     workspace: &Path,
     requested_session: Option<&str>,
-) -> Result<Opened, String> {
+) -> Result<Opened, OpenError> {
     let cancelled = AtomicBool::new(false);
     let result = transport
         .request(
@@ -596,26 +644,43 @@ fn handshake(
             HANDSHAKE_TIMEOUT,
             &cancelled,
         )
-        .map_err(|error| format!("{label} could not initialize: {error}"))?;
-    let capabilities = InitializeResult::parse(&result)
-        .map_err(|error| format!("{label} sent an invalid initialize result: {error}"))?;
+        .map_err(|error| OpenError::Failed(format!("{label} could not initialize: {error}")))?;
+    let capabilities = InitializeResult::parse(&result).map_err(|error| {
+        OpenError::Failed(format!(
+            "{label} sent an invalid initialize result: {error}"
+        ))
+    })?;
+    let needs_auth = capabilities.auth_required && !capabilities.auth_methods.is_empty();
     let mut notice = None;
     if let Some(session_id) = requested_session {
         let mut mapper = UpdateMapper::new(session_id.to_string());
         mapper.begin_replay();
         let mut replay = Vec::new();
         match load_session(transport, workspace, session_id, &mut mapper, &mut replay) {
-            Ok(modes) => {
+            Ok((modes, result)) => {
                 replay.extend(mapper.finish_replay());
+                let meta = meta_after_open(
+                    transport,
+                    workspace,
+                    session_id,
+                    &capabilities,
+                    &result,
+                    &cancelled,
+                );
                 return Ok(Opened {
                     session_id: session_id.to_string(),
                     capabilities,
                     modes,
                     replay,
                     notice: None,
+                    meta,
+                    needs_auth,
                 });
             }
             Err(error) => {
+                if let Some(auth) = auth_needed(&capabilities, &error) {
+                    return Err(OpenError::Auth(auth));
+                }
                 // A half-replayed history belongs to the failed load; drop it
                 // and leave a usable empty session.
                 notice = Some(format!(
@@ -624,14 +689,137 @@ fn handshake(
             }
         }
     }
-    let (session_id, modes) = new_session(transport, label, workspace, &cancelled)?;
+    let (session_id, modes, result) = match new_session(transport, label, workspace, &cancelled) {
+        Ok(value) => value,
+        Err(error) => {
+            return Err(auth_needed(&capabilities, &error)
+                .map_or_else(|| OpenError::Failed(error), OpenError::Auth));
+        }
+    };
+    let meta = meta_after_open(
+        transport,
+        workspace,
+        &session_id,
+        &capabilities,
+        &result,
+        &cancelled,
+    );
     Ok(Opened {
         session_id,
         capabilities,
         modes,
         replay: Vec::new(),
         notice,
+        meta,
+        needs_auth,
     })
+}
+
+/// The agent's own flow, when this failure is one it can fix.
+fn auth_needed(capabilities: &InitializeResult, message: &str) -> Option<AuthRequired> {
+    (!capabilities.auth_methods.is_empty() && looks_like_auth_error(message)).then(|| {
+        AuthRequired {
+            message: message.to_string(),
+            methods: capabilities.auth_methods.clone(),
+        }
+    })
+}
+
+/// Whether an error means the agent has no provider, key or login yet. The
+/// check is deliberately narrower than "mentions a provider": only the
+/// agent's auth vocabulary counts, and it is used only when the agent
+/// advertised auth methods.
+pub(crate) fn looks_like_auth_error(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    [
+        "authentication",
+        "unauthenticated",
+        "auth required",
+        "not authenticated",
+        "not logged in",
+        "login required",
+        "unauthorized",
+        "api key",
+        "api_key",
+        "credential",
+        "no provider",
+        "provider and model",
+        "resolve provider",
+        "configuration value not found",
+        "not configured",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
+/// The session's provider and model: from the `session/new` or `session/load`
+/// result when it carries them, otherwise from the agent's session list.
+fn meta_after_open(
+    transport: &mut Transport,
+    workspace: &Path,
+    session_id: &str,
+    capabilities: &InitializeResult,
+    result: &Value,
+    cancelled: &AtomicBool,
+) -> SessionMeta {
+    let meta = parse_session_meta(result);
+    if !meta.is_empty() || !capabilities.session_capabilities.list {
+        return meta;
+    }
+    list_session_meta(transport, workspace, session_id, cancelled).unwrap_or_default()
+}
+
+/// `providerId`/`modelId` from `_meta`, or goose's `configOptions` (provider
+/// and model entries with a `currentValue`).
+pub(crate) fn parse_session_meta(value: &Value) -> SessionMeta {
+    let meta = &value["_meta"];
+    let mut session = SessionMeta {
+        provider_id: meta["providerId"].as_str().map(str::to_string),
+        model_id: meta["modelId"].as_str().map(str::to_string),
+    };
+    for option in value["configOptions"].as_array().into_iter().flatten() {
+        let current = option["currentValue"]
+            .as_str()
+            .filter(|value| !value.trim().is_empty());
+        match option["id"].as_str() {
+            Some("provider") if session.provider_id.is_none() => {
+                session.provider_id = current.map(str::to_string);
+            }
+            Some("model") if session.model_id.is_none() => {
+                session.model_id = current.map(str::to_string);
+            }
+            _ => {}
+        }
+    }
+    session
+}
+
+/// Finds `session_id` in `session/list` and reads its metadata. The list is
+/// only a fallback: one page and a short timeout, so a failure leaves the
+/// header without provider/model instead of delaying the chat.
+fn list_session_meta(
+    transport: &mut Transport,
+    workspace: &Path,
+    session_id: &str,
+    cancelled: &AtomicBool,
+) -> Option<SessionMeta> {
+    let project = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    let page = transport
+        .request(
+            "session/list",
+            json!({ "cwd": project.to_string_lossy() }),
+            META_TIMEOUT,
+            cancelled,
+        )
+        .ok()?;
+    for entry in page["sessions"].as_array().into_iter().flatten() {
+        if entry["sessionId"].as_str() == Some(session_id) {
+            return Some(parse_session_meta(entry));
+        }
+    }
+    None
 }
 
 /// `session/load` with its replay: notifications are mapped while the answer
@@ -642,7 +830,7 @@ fn load_session(
     session_id: &str,
     mapper: &mut UpdateMapper,
     replay: &mut Vec<AgentEvent>,
-) -> Result<bool, String> {
+) -> Result<(bool, Value), String> {
     let (request_id, mut response) = transport
         .begin(
             "session/load",
@@ -656,7 +844,7 @@ fn load_session(
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     loop {
         match response.try_recv() {
-            Ok(Some(Ok(result))) => return Ok(advertises_modes(&result)),
+            Ok(Some(Ok(result))) => return Ok((advertises_modes(&result), result)),
             Ok(Some(Err(error))) => return Err(rpc_error_message(&error.error)),
             Ok(None) => {}
             Err(_) => return Err("the agent dropped the session/load request".to_string()),
@@ -693,7 +881,7 @@ fn new_session(
     label: &str,
     workspace: &Path,
     cancelled: &AtomicBool,
-) -> Result<(String, bool), String> {
+) -> Result<(String, bool, Value), String> {
     let result = transport
         .request(
             "session/new",
@@ -704,13 +892,21 @@ fn new_session(
             HANDSHAKE_TIMEOUT,
             cancelled,
         )
-        .map_err(|error| format!("{label} could not open a session: {error}"))?;
+        .map_err(|error| match &error {
+            AcpError::Remote { error, .. } => {
+                format!(
+                    "{label} could not open a session: {}",
+                    rpc_error_message(error)
+                )
+            }
+            _ => format!("{label} could not open a session: {error}"),
+        })?;
     let session_id = result["sessionId"]
         .as_str()
         .filter(|id| !id.is_empty())
         .ok_or_else(|| format!("{label} did not return a session id"))?
         .to_string();
-    Ok((session_id, advertises_modes(&result)))
+    Ok((session_id, advertises_modes(&result), result))
 }
 
 /// Whether a `session/new` or `session/load` answer offers modes to switch.
@@ -1419,6 +1615,56 @@ fn live_output_text(update: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auth_errors_are_recognized_by_the_agents_own_words() {
+        assert!(looks_like_auth_error(
+            "Internal error (Failed to resolve provider and model: Configuration value not found: GOOSE_PROVIDER)"
+        ));
+        assert!(looks_like_auth_error("Authentication required"));
+        assert!(looks_like_auth_error("not logged in"));
+        assert!(looks_like_auth_error("missing API key for openai"));
+        assert!(!looks_like_auth_error(
+            "the agent dropped the prompt request"
+        ));
+        assert!(!looks_like_auth_error("provider returned 500"));
+        assert!(!looks_like_auth_error("authoring a plan failed"));
+    }
+
+    #[test]
+    fn provider_and_model_come_from_config_options_or_session_meta() {
+        let from_options = parse_session_meta(&json!({
+            "sessionId": "s1",
+            "configOptions": [
+                { "id": "provider", "currentValue": "openai" },
+                { "id": "model", "currentValue": "deepseek-v4.1" },
+                { "id": "other", "currentValue": "ignored" }
+            ]
+        }));
+        assert_eq!(from_options.provider_id.as_deref(), Some("openai"));
+        assert_eq!(from_options.model_id.as_deref(), Some("deepseek-v4.1"));
+        assert_eq!(
+            from_options.label().as_deref(),
+            Some("openai/deepseek-v4.1")
+        );
+
+        let from_meta = parse_session_meta(&json!({
+            "sessionId": "s1",
+            "_meta": { "providerId": "anthropic", "modelId": "claude-sonnet-4" }
+        }));
+        assert_eq!(from_meta.provider_id.as_deref(), Some("anthropic"));
+        assert_eq!(from_meta.model_id.as_deref(), Some("claude-sonnet-4"));
+
+        // `_meta` wins over a config option that repeats it.
+        let both = parse_session_meta(&json!({
+            "_meta": { "providerId": "anthropic", "modelId": "claude" },
+            "configOptions": [{ "id": "provider", "currentValue": "openai" }]
+        }));
+        assert_eq!(both.provider_id.as_deref(), Some("anthropic"));
+        assert_eq!(both.model_id.as_deref(), Some("claude"));
+
+        assert!(parse_session_meta(&json!({ "sessionId": "s1" })).is_empty());
+    }
 
     fn mapper() -> UpdateMapper {
         let mut mapper = UpdateMapper::new("s1".to_string());
@@ -2204,7 +2450,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentCapab
 read line
 printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"hello"}}}}'
 printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi there"}}}}'
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"configOptions":[{"id":"provider","currentValue":"openai"},{"id":"model","currentValue":"gpt-5"}]}}'
 read line
 printf '%s\n' "$line" >> "__LOG__"
 case "$line" in
@@ -2221,11 +2467,9 @@ while read line; do printf '%s\n' "$line" >> "__LOG__"; done
             Some("s1".to_string()),
         )
         .unwrap();
-        let replay = collect_until(
-            &mut events,
-            Duration::from_secs(5),
-            |event| matches!(event, AgentEvent::SessionOpened(id) if id == "s1"),
-        );
+        let replay = collect_until(&mut events, Duration::from_secs(5), |event| {
+            matches!(event, AgentEvent::SessionMeta(_))
+        });
         assert!(
             replay
                 .iter()
@@ -2241,6 +2485,14 @@ while read line; do printf '%s\n' "$line" >> "__LOG__"; done
             AgentEvent::AssistantEnded(record)
                 if record["message"]["content"][0]["text"] == "hi there"
         )));
+        let meta = replay
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::SessionMeta(meta) => Some(meta),
+                _ => None,
+            })
+            .expect("the session's provider and model are reported");
+        assert_eq!(meta.label().as_deref(), Some("openai/gpt-5"));
         assert!(
             !replay
                 .iter()
@@ -2271,6 +2523,77 @@ while read line; do printf '%s\n' "$line" >> "__LOG__"; done
             "the prompt kept the loaded session: {requests}"
         );
         assert!(requests.contains("session/close"), "requests: {requests}");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// Unconfigured goose: `session/new` fails with its provider error, and
+    /// the chat gets the agent's auth method instead of a bare failure.
+    #[cfg(unix)]
+    #[test]
+    fn a_provider_error_while_opening_asks_for_authentication() {
+        let script = r#"
+read line
+printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"authMethods":[{"id":"goose-provider","name":"Configure Provider","description":"Run `goose configure` to set up your AI provider and API key"}]}}'
+read line
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"Internal error","data":"Failed to resolve provider and model: Configuration value not found: GOOSE_PROVIDER"}}'
+while read line; do :; done
+"#;
+        let (directory, profile, _) = scripted_agent("auth-open", script);
+        let (backend, mut events) = spawn(&profile, &directory, "goose".to_string(), None).unwrap();
+        let seen = collect_until(&mut events, Duration::from_secs(5), |event| {
+            matches!(event, AgentEvent::AuthRequired(_))
+        });
+        let auth = seen
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::AuthRequired(auth) => Some(auth),
+                _ => None,
+            })
+            .expect("an auth request, not a plain failure");
+        assert!(auth.message.contains("provider and model"));
+        assert_eq!(
+            auth.methods[0].command().as_deref(),
+            Some("goose configure")
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Failed(_)))
+        );
+        drop(backend);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// A prompt that fails for a missing provider surfaces the auth method and
+    /// still settles the turn.
+    #[cfg(unix)]
+    #[test]
+    fn a_provider_error_in_a_prompt_asks_for_authentication() {
+        let script = r#"
+read line
+printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"authMethods":[{"id":"goose-provider","name":"Configure Provider","description":"Run `goose configure`"}]}}'
+read line
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s1"}}'
+read line
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"Internal error","data":"Failed to resolve provider and model: Configuration value not found: GOOSE_PROVIDER"}}'
+while read line; do :; done
+"#;
+        let (directory, profile, _) = scripted_agent("auth-prompt", script);
+        let (backend, mut events) = spawn(&profile, &directory, "goose".to_string(), None).unwrap();
+        collect_until(&mut events, Duration::from_secs(5), |event| {
+            matches!(event, AgentEvent::SessionOpened(_))
+        });
+        backend
+            .send(json!({ "type": "prompt", "message": "hi" }))
+            .unwrap();
+        let settled = collect_until(&mut events, Duration::from_secs(5), |event| {
+            matches!(event, AgentEvent::TurnEnded(_))
+        });
+        assert!(settled.iter().any(|event| matches!(
+            event,
+            AgentEvent::AuthRequired(auth) if auth.methods[0].command().as_deref() == Some("goose configure")
+        )));
+        drop(backend);
         let _ = std::fs::remove_dir_all(&directory);
     }
 
@@ -2351,6 +2674,7 @@ while read line; do printf '%s\n' "$line" >> "__LOG__"; done
         let mut text = String::new();
         let mut stop_reason = None;
         let mut settled = None;
+        let mut meta = None;
         loop {
             while let Ok(event) = events.try_recv() {
                 match event {
@@ -2364,6 +2688,7 @@ while read line; do printf '%s\n' "$line" >> "__LOG__"; done
                         stop_reason = record["message"]["stopReason"].as_str().map(str::to_string);
                     }
                     AgentEvent::TurnEnded(record) => settled = Some(record.clone()),
+                    AgentEvent::SessionMeta(reported) => meta = Some(reported),
                     AgentEvent::Failed(message) | AgentEvent::Notice(message) => {
                         panic!("the live agent failed: {message}")
                     }
@@ -2374,7 +2699,12 @@ while read line; do printf '%s\n' "$line" >> "__LOG__"; done
                 }
             }
             if let Some(settled) = &settled {
-                println!("live ACP: text={text:?} stopReason={stop_reason:?} settled={settled}");
+                let meta = meta.expect("goose reports the session's provider and model");
+                println!(
+                    "live ACP: text={text:?} stopReason={stop_reason:?} settled={settled} meta={meta:?}"
+                );
+                assert!(meta.provider_id.is_some());
+                assert!(meta.model_id.is_some());
                 assert!(text.to_lowercase().contains("ok"), "text: {text:?}");
                 assert_eq!(stop_reason.as_deref(), Some("stop"));
                 assert_eq!(settled["aborted"], false);

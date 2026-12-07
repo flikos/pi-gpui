@@ -4,8 +4,13 @@ use super::*;
 
 impl ChatView {
     pub(super) fn render_connection_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if let Some(auth) = &self.auth {
+            return Some(self.render_auth_banner(auth, cx));
+        }
         let message = match &self.connection {
-            Connection::Failed(message) | Connection::Exited(message) => message.clone(),
+            Connection::Failed(message)
+            | Connection::Exited(message)
+            | Connection::NeedsAuth(message) => message.clone(),
             Connection::Ready(_) => return None,
         };
         let colors = cx.theme().colors.clone();
@@ -45,6 +50,88 @@ impl ChatView {
                 )
                 .into_any_element(),
         )
+    }
+
+    /// "goose needs a provider": the agent's own terminal flow, then a
+    /// reconnect. Nothing runs behind the user's back.
+    fn render_auth_banner(&self, auth: &AuthPrompt, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors.clone();
+        let mut buttons = h_flex().gap(px(8.));
+        if let Some(command) = &auth.command {
+            let command = command.clone();
+            buttons = buttons.child(
+                Button::new("authenticate-agent", "Authenticate")
+                    .icon(IconName::Terminal)
+                    .style(ButtonStyle::Filled)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(ChatEvent::Authenticate {
+                            command: command.clone(),
+                        });
+                    })),
+            );
+        }
+        buttons = buttons.child(
+            Button::new("reconnect-agent", "Reconnect")
+                .icon(IconName::Refresh)
+                .style(ButtonStyle::Outlined)
+                .on_click(cx.listener(|this, _, _, cx| this.start_process(cx))),
+        );
+        h_flex()
+            .items_start()
+            .gap(px(8.))
+            .mx(px(16.))
+            .mt(px(12.))
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(colors.warning.opacity(0.4))
+            .bg(colors.warning_background)
+            .child(
+                div()
+                    .pt(px(2.))
+                    .child(Icon::new(IconName::Warning).color(Color::Warning)),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .gap(px(6.))
+                    .child(
+                        Label::new(format!("{} needs a provider", self.agent_label()))
+                            .weight(FontWeight::MEDIUM),
+                    )
+                    .child(
+                        Label::new(auth.message.clone())
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .when_some(auth.description.clone(), |this, description| {
+                        this.child(
+                            Label::new(description)
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        )
+                    })
+                    .when_some(auth.command.clone(), |this, command| {
+                        this.child(
+                            Label::new(format!(
+                                "Run `{command}` in the terminal, then reconnect."
+                            ))
+                            .size(LabelSize::Small),
+                        )
+                    })
+                    .when(auth.command.is_none(), |this| {
+                        this.child(
+                            Label::new(
+                                "The agent advertised no terminal command. Configure it in its own settings, then reconnect.",
+                            )
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                        )
+                    })
+                    .child(buttons),
+            )
+            .into_any_element()
     }
 
     pub(super) fn render_row(
@@ -1514,7 +1601,9 @@ impl Render for ChatView {
                         .size(LabelSize::Small)
                         .color(Color::Placeholder),
                     ),
-                Connection::Failed(_) | Connection::Exited(_) => v_flex(),
+                Connection::Failed(_) | Connection::Exited(_) | Connection::NeedsAuth(_) => {
+                    v_flex()
+                }
             };
             div()
                 .flex_1()

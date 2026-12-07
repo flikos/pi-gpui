@@ -40,6 +40,38 @@ pub struct PermissionRequest {
     pub options: Vec<PermissionOption>,
 }
 
+/// The provider and model a session runs on, as the agent reports them. v1
+/// only displays this; switching models stays with the agent's own config.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionMeta {
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
+}
+
+impl SessionMeta {
+    pub fn is_empty(&self) -> bool {
+        self.provider_id.is_none() && self.model_id.is_none()
+    }
+
+    /// `provider/model`, or whichever half the agent reported.
+    pub fn label(&self) -> Option<String> {
+        match (&self.provider_id, &self.model_id) {
+            (Some(provider), Some(model)) => Some(format!("{provider}/{model}")),
+            (Some(provider), None) => Some(provider.clone()),
+            (None, Some(model)) => Some(model.clone()),
+            (None, None) => None,
+        }
+    }
+}
+
+/// The agent needs a provider configured before prompts can work.
+pub struct AuthRequired {
+    /// What the agent said when it failed, shown in the banner.
+    pub message: String,
+    /// The initialize result's `authMethods`, in the agent's order.
+    pub methods: Vec<acp::client::AuthMethod>,
+}
+
 /// What a chat may offer, fixed when it opens. pi has every control the app
 /// knows; an ACP agent starts with none, and turns one on only when it
 /// advertises a matching session feature.
@@ -254,6 +286,8 @@ pub enum AgentEvent {
     Usage(Value),
     /// The agent asks permission to run a tool and waits for the answer.
     PermissionRequest(PermissionRequest),
+    /// A provider must be configured; the banner offers the agent's own flow.
+    AuthRequired(AuthRequired),
     /// A permission request was answered or cancelled by the backend; the id
     /// is the JSON-RPC request id.
     PermissionClosed(i64),
@@ -263,6 +297,8 @@ pub enum AgentEvent {
     /// The ACP session behind this chat: the id `session/new` returned or the
     /// id `session/load` was asked to load.
     SessionOpened(String),
+    /// The provider and model of the opened session, when reported.
+    SessionMeta(SessionMeta),
     /// What the agent now offers; an ACP session that advertises modes can
     /// turn on more than its backend started with.
     Capabilities(AgentCapabilities),
@@ -285,9 +321,11 @@ impl AgentEvent {
             | Self::Commands(_)
             | Self::Usage(_)
             | Self::PermissionRequest(_)
+            | Self::AuthRequired(_)
             | Self::PermissionClosed(_)
             | Self::UserMessage(_)
             | Self::SessionOpened(_)
+            | Self::SessionMeta(_)
             | Self::Capabilities(_)
             | Self::Exited { .. } => None,
             Self::TurnStarted(record)
@@ -407,5 +445,29 @@ mod tests {
         assert!(!acp.capabilities().tree);
         assert!(!acp.capabilities().compact);
         assert!(BackendProfile::Pi.capabilities().tree);
+    }
+
+    #[test]
+    fn a_session_meta_label_names_the_provider_and_model_it_has() {
+        let both = SessionMeta {
+            provider_id: Some("openai".to_string()),
+            model_id: Some("gpt-5".to_string()),
+        };
+        assert_eq!(both.label().as_deref(), Some("openai/gpt-5"));
+
+        let provider = SessionMeta {
+            provider_id: Some("anthropic".to_string()),
+            model_id: None,
+        };
+        assert_eq!(provider.label().as_deref(), Some("anthropic"));
+
+        let model = SessionMeta {
+            provider_id: None,
+            model_id: Some("claude".to_string()),
+        };
+        assert_eq!(model.label().as_deref(), Some("claude"));
+
+        assert_eq!(SessionMeta::default().label(), None);
+        assert!(SessionMeta::default().is_empty());
     }
 }

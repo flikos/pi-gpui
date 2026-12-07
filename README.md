@@ -136,8 +136,28 @@ On Linux `⌘` is `Ctrl` and `⌥` is `Alt`, with one exception: compact is `Ctr
   "auto_model": "",               // model that judges tool calls in auto mode, as "provider/model"
   "verbosity": "balanced",        // "everything" (every call open), "balanced" (one line per step) or "essentials" (conversation only)
   "open_in": "",                  // ⌘E: "zed", "cursor", "vscode", "sublime", "nova", "px0" (a code viewer), "files" or "terminal"; empty is the first editor found
+  "agent_kind": "pi",             // "pi" or "acp": the backend new chats use
+  "acp_name": "goose",            // the agent's badge and notice label
+  "acp_command": "goose",         // the ACP service executable
+  "acp_args": "acp",              // arguments, split on whitespace
+  "acp_env": "",                  // KEY=VALUE per line, added to the child's environment
+  "acp_cwd": "workspace"          // session/new working directory
 }
 ```
+
+### Agents (ACP)
+
+New chats can talk to an external [Agent Client Protocol](https://agentclientprotocol.com) agent instead of pi. Settings → Agent holds the switch and the keys above; the default stays `pi`.
+
+For goose, configure it once in a terminal — this is goose's own setup, Pi GPUI never edits it:
+
+```sh
+goose configure
+```
+
+Then Settings → Agent → `ACP service` with name `goose`, command `goose`, args `acp`, and press `Test connection`. New chats spawn `goose acp`; existing chats keep the agent they were started with, and switching back to `pi` does not interrupt them. `acp_env` adds `KEY=VALUE` lines to the child's environment, and `Test connection` reports the agent's version and capabilities.
+
+The agent's own config owns providers and API keys. The chat header shows the agent badge and, when the agent reports them, the open session's `provider/model` (read-only; switching stays in the agent's config). If the agent has no provider, the chat shows `<agent> needs a provider` with an `Authenticate` action: for goose it opens the terminal drawer and runs the command from goose's auth method (`goose configure`). Configure it there and press `Reconnect`; nothing runs hidden or outside the project's terminal.
 
 ### Themes
 

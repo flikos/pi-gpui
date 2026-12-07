@@ -30,7 +30,7 @@ impl TerminalTabs {
 }
 
 impl HubView {
-    fn terminal_workspace(&self, cx: &Context<Self>) -> Option<PathBuf> {
+    pub(super) fn terminal_workspace(&self, cx: &Context<Self>) -> Option<PathBuf> {
         Some(
             self.active_chat
                 .as_ref()?
@@ -40,7 +40,7 @@ impl HubView {
         )
     }
 
-    fn active_terminal(&self, cx: &Context<Self>) -> Option<Entity<TerminalView>> {
+    pub(super) fn active_terminal(&self, cx: &Context<Self>) -> Option<Entity<TerminalView>> {
         let tabs = self.terminals.get(&self.terminal_workspace(cx)?)?;
         tabs.active().cloned()
     }

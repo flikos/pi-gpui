@@ -323,6 +323,13 @@ already running.
 **Estimate:** 0.5 week
 **Branch:** `feat/acp-goose`
 
+**Status:** done, 2026-12-07. `cargo fmt --check`, `cargo clippy --all-targets`,
+`cargo test` (227 passed, 4 ignored). A live goose prompt returned `ok`; the
+header showed `openai/deepseek-v4.1-flash-1017`; with an isolated unconfigured
+HOME the chat showed `goose needs a provider` and Authenticate opened a terminal
+on `goose configure`; goose's advertised `/compact` appeared live. README covers
+the keys and setup.
+
 ### Scope
 
 - Defaults: `goose`, `acp`, `cwd = workspace`.

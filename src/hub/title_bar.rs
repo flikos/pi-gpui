@@ -19,7 +19,7 @@ impl HubView {
         let (breadcrumb, status) = match &self.active_chat {
             Some(chat) => {
                 // Read before the listeners below take the context mutably.
-                let (workspace, title, chat_status, branch, agent_label) = {
+                let (workspace, title, chat_status, branch, agent_label, session_meta) = {
                     let chat = chat.read(cx);
                     (
                         chat.workspace().to_path_buf(),
@@ -27,6 +27,7 @@ impl HubView {
                         chat.status(),
                         chat.branch().cloned(),
                         chat.agent_label().to_string(),
+                        chat.session_meta_label(),
                     )
                 };
                 let workspace = workspace.as_path();
@@ -141,6 +142,19 @@ impl HubView {
                                     .color(Color::Muted),
                             ),
                     )
+                    // The session's provider and model, when the agent reports them.
+                    .when_some(session_meta, |this, meta| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .px(px(5.))
+                                .rounded(px(4.))
+                                .bg(colors.text.opacity(0.06))
+                                .child(
+                                    Label::new(meta).size(LabelSize::XSmall).color(Color::Muted),
+                                ),
+                        )
+                    })
                     .into_any_element();
                 let status = match chat_status {
                     ChatStatus::Busy => h_flex()

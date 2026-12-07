@@ -321,6 +321,9 @@ pub struct Transport {
     /// Requests that arrived while a blocking `request` was waiting; the next
     /// `poll` hands them to the caller instead of answering them here.
     deferred: Vec<ServerRequest>,
+    /// Notifications that arrived while a blocking `request` was waiting; the
+    /// next `poll` hands them to the caller instead of dropping them.
+    deferred_notifications: Vec<(String, Value)>,
 }
 
 impl Transport {
@@ -342,6 +345,7 @@ impl Transport {
             inbox,
             dispatcher: Dispatcher::new(),
             deferred: Vec::new(),
+            deferred_notifications: Vec::new(),
         })
     }
 
@@ -408,8 +412,10 @@ impl Transport {
                 }
                 let mut requests = std::mem::take(&mut self.deferred);
                 requests.extend(dispatch.requests);
+                let mut notifications = std::mem::take(&mut self.deferred_notifications);
+                notifications.extend(dispatch.notifications);
                 Ok(Incoming {
-                    notifications: dispatch.notifications,
+                    notifications,
                     requests,
                 })
             }
@@ -429,7 +435,7 @@ impl Transport {
             }),
             Err(std_mpsc::RecvTimeoutError::Timeout) => Ok(Incoming {
                 requests: std::mem::take(&mut self.deferred),
-                ..Incoming::default()
+                notifications: std::mem::take(&mut self.deferred_notifications),
             }),
             Err(std_mpsc::RecvTimeoutError::Disconnected) => Err(AcpError::Exited {
                 status: None,
@@ -491,6 +497,7 @@ impl Transport {
                         self.write(&reply)?;
                     }
                     self.deferred.extend(dispatch.requests);
+                    self.deferred_notifications.extend(dispatch.notifications);
                 }
                 Ok(JsonlMessage::Malformed(line)) => self
                     .dispatcher
@@ -640,6 +647,30 @@ mod tests {
             block_on(&mut response).unwrap().unwrap(),
             json!({ "protocolVersion": 1 })
         );
+    }
+
+    /// A notification that arrives while a request waits is handed to the
+    /// next `poll`; a blocking request must not drop session updates.
+    #[cfg(unix)]
+    #[test]
+    fn a_notification_during_a_request_is_kept_for_poll() {
+        let script = r#"
+read line
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionUpdate":"usage_update","used":3}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{}}'
+while read line; do :; done
+"#;
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        let mut transport = Transport::spawn(&mut command).unwrap();
+        let cancelled = AtomicBool::new(false);
+        transport
+            .request("initialize", json!({}), Duration::from_secs(5), &cancelled)
+            .unwrap();
+        let incoming = transport.poll(Duration::from_millis(200)).unwrap();
+        assert_eq!(incoming.notifications.len(), 1);
+        assert_eq!(incoming.notifications[0].0, "session/update");
+        transport.finish();
     }
 
     #[test]
