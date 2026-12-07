@@ -16,6 +16,45 @@ use serde_json::Value;
 const LEASE_TTL: Duration = Duration::from_secs(5 * 60);
 const TITLE_MAX_CHARS: usize = 80;
 
+/// Names one session in the sidebar: a pi session file or a session in an
+/// external agent's store. The two never compare equal, even when a path and
+/// an ACP id happen to share their text.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SessionKey {
+    Pi(PathBuf),
+    Acp { agent: String, id: String },
+}
+
+impl SessionKey {
+    pub fn pi(path: impl Into<PathBuf>) -> Self {
+        Self::Pi(path.into())
+    }
+
+    pub fn acp(agent: &str, id: &str) -> Self {
+        Self::Acp {
+            agent: agent.to_string(),
+            id: id.to_string(),
+        }
+    }
+
+    /// The pi file behind this key, when it is a pi session.
+    pub fn pi_file(&self) -> Option<&Path> {
+        match self {
+            Self::Pi(path) => Some(path),
+            Self::Acp { .. } => None,
+        }
+    }
+
+    /// A stable id for element ids and diagnostics: agent and session id for
+    /// ACP, the file path for pi.
+    pub fn stable_id(&self) -> String {
+        match self {
+            Self::Pi(path) => format!("pi:{}", path.display()),
+            Self::Acp { agent, id } => format!("acp:{agent}:{id}"),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SessionSummary {
     pub path: PathBuf,
@@ -303,6 +342,28 @@ mod tests {
             encode_workspace(Path::new("/Users/me/projects/pi-gpui")),
             "--Users-me-projects-pi-gpui--"
         );
+    }
+
+    #[test]
+    fn a_pi_path_and_an_acp_id_are_different_sessions() {
+        let path = PathBuf::from("/tmp/session.jsonl");
+        let pi = SessionKey::pi(path.clone());
+        let acp = SessionKey::acp("goose", "/tmp/session.jsonl");
+        assert_ne!(pi, acp);
+        assert_eq!(pi.pi_file(), Some(path.as_path()));
+        assert_eq!(acp.pi_file(), None);
+        assert_eq!(pi.stable_id(), "pi:/tmp/session.jsonl");
+        assert_eq!(acp.stable_id(), "acp:goose:/tmp/session.jsonl");
+    }
+
+    #[test]
+    fn the_same_acp_session_dedupes_and_another_agent_does_not() {
+        let mut open = HashSet::new();
+        assert!(open.insert(SessionKey::acp("goose", "s-1")));
+        assert!(!open.insert(SessionKey::acp("goose", "s-1")));
+        assert!(open.insert(SessionKey::acp("other", "s-1")));
+        assert!(open.insert(SessionKey::pi("/tmp/pi.jsonl")));
+        assert_eq!(open.len(), 3);
     }
 
     #[test]

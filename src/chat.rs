@@ -48,6 +48,7 @@ use crate::plugins::{self, CommandContext, PluginEvent, PluginRegistry};
 use crate::selectable::{SelectableText, TextSelection};
 use crate::session_links::{self, KnownProjects, LinkSpec, LinkState, SessionLinkRule};
 use crate::sessions;
+use crate::sessions::SessionKey;
 use crate::text_input::{self, TextInput};
 use crate::ui::AnimationTicker;
 use crate::ui::prelude::*;
@@ -432,6 +433,11 @@ pub struct ChatView {
     /// Local branches, for the title bar menu; read with `branch`.
     branches: Vec<SharedString>,
     session_file: Option<PathBuf>,
+    /// The ACP service this chat talks to, when it is not a pi chat; with
+    /// `acp_session_id` it forms the chat's session key.
+    acp_agent: Option<String>,
+    /// The ACP session to continue; `None` until `session/new` answers.
+    acp_session_id: Option<String>,
     session_name: Option<String>,
     installation: Installation,
     connection: Connection,
@@ -586,14 +592,20 @@ pub struct ChatView {
 impl EventEmitter<ChatEvent> for ChatView {}
 
 impl ChatView {
-    /// Starts pi right away: a new session, or `session_file` resumed with its history.
+    /// Starts the agent right away: a new session, a pi file resumed with its
+    /// history, or an ACP session loaded and replayed.
     pub fn new(
         workspace: PathBuf,
-        session_file: Option<PathBuf>,
+        session: Option<SessionKey>,
         installation: Installation,
         plugins: Entity<PluginRegistry>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let (session_file, acp_agent, acp_session_id) = match session {
+            Some(SessionKey::Pi(path)) => (Some(path), None, None),
+            Some(SessionKey::Acp { agent, id }) => (None, Some(agent), Some(id)),
+            None => (None, None, None),
+        };
         let settings = crate::settings::Settings::get(cx);
         let permission_mode = settings.permission_mode.clone();
         let experience = settings.pi_experience.clone();
@@ -662,6 +674,8 @@ impl ChatView {
             branch: None,
             branches: Vec::new(),
             session_file,
+            acp_agent,
+            acp_session_id,
             session_name: None,
             installation,
             connection: Connection::Failed(String::new()),
@@ -827,6 +841,10 @@ impl ChatView {
 
     /// Renames the session through pi (`set_session_name`).
     pub fn rename(&mut self, name: &str) {
+        // The agent owns an ACP session's title.
+        if self.is_acp() {
+            return;
+        }
         self.send_all([json!({ "type": "set_session_name", "name": name })]);
     }
 
@@ -1083,6 +1101,24 @@ impl ChatView {
         self.session_file.as_deref()
     }
 
+    /// The sidebar's identity for this chat: a pi file, or the ACP agent and
+    /// session id. `None` for a new ACP chat until `session/new` answers.
+    pub fn session_key(&self) -> Option<SessionKey> {
+        if let Some(file) = &self.session_file {
+            return Some(SessionKey::Pi(file.clone()));
+        }
+        match (&self.acp_agent, &self.acp_session_id) {
+            (Some(agent), Some(id)) => Some(SessionKey::acp(agent, id)),
+            _ => None,
+        }
+    }
+
+    /// True once this chat has an ACP backend, even if the setting has
+    /// changed since.
+    pub fn is_acp(&self) -> bool {
+        self.acp_agent.is_some()
+    }
+
     /// Runs started so far: the hub announces each finished one once, however
     /// often pi settles again for the title.
     pub fn runs(&self) -> u64 {
@@ -1148,7 +1184,7 @@ impl ChatView {
         self._events_task = Task::ready(());
         self.transcript.running = false;
         let settings = crate::settings::Settings::get(cx).clone();
-        if settings.agent_kind == crate::settings::AGENT_ACP {
+        if self.acp_agent.is_some() || settings.agent_kind == crate::settings::AGENT_ACP {
             self.start_acp_process(&settings, cx);
             cx.emit(ChatEvent::Changed);
             cx.notify();
@@ -1223,7 +1259,15 @@ impl ChatView {
             "" => profile.command.clone(),
             name => name.to_string(),
         };
-        match crate::agent::acp::backend::spawn(&profile, &self.workspace, label.clone()) {
+        if self.acp_agent.is_none() {
+            self.acp_agent = Some(label.clone());
+        }
+        match crate::agent::acp::backend::spawn(
+            &profile,
+            &self.workspace,
+            label.clone(),
+            self.acp_session_id.clone(),
+        ) {
             Ok((backend, receiver)) => {
                 eprintln!(
                     "pi-gpui: started {label} ({}) in {}",
@@ -1257,7 +1301,12 @@ impl ChatView {
 
     fn apply_batch(&mut self, batch: Vec<AgentEvent>, cx: &mut Context<Self>) {
         let previous_len = self.transcript.rows.len();
-        let summary_before = (self.is_running(), self.title(), self.session_file.clone());
+        let summary_before = (
+            self.is_running(),
+            self.title(),
+            self.session_file.clone(),
+            self.session_key(),
+        );
         let agent_label = match &self.connection {
             Connection::Ready(backend) => backend.label().to_string(),
             _ => "pi".to_string(),
@@ -1289,6 +1338,8 @@ impl ChatView {
                 AgentEvent::Usage(usage) => self.apply_acp_usage(&usage, cx),
                 AgentEvent::PermissionRequest(request) => self.show_permission_request(request, cx),
                 AgentEvent::PermissionClosed(id) => self.close_permission(id, cx),
+                AgentEvent::SessionOpened(id) => self.acp_session_id = Some(id),
+                AgentEvent::UserMessage(record) => self.apply_replayed_user(&record),
                 AgentEvent::Exited {
                     status,
                     stderr_tail,
@@ -1303,7 +1354,14 @@ impl ChatView {
         } else {
             self.sync_list(previous_len, changed);
         }
-        if summary_before != (self.is_running(), self.title(), self.session_file.clone()) {
+        if summary_before
+            != (
+                self.is_running(),
+                self.title(),
+                self.session_file.clone(),
+                self.session_key(),
+            )
+        {
             cx.emit(ChatEvent::Changed);
         }
         let was_running = summary_before.0;
@@ -1371,6 +1429,22 @@ impl ChatView {
         if ended {
             self.queued_dialog_answer = None;
         }
+    }
+
+    /// A user message from a replayed ACP session: the live path adds this row
+    /// in the composer, so replay adds it here.
+    fn apply_replayed_user(&mut self, record: &Value) {
+        let message = &record["message"];
+        let text = sessions::message_text(message);
+        if text.trim().is_empty() {
+            return;
+        }
+        self.transcript.rows.push(Row::User {
+            at: message["timestamp"].as_i64(),
+            images: Picture::of_message(&message["content"], &text),
+            text: SharedString::from(text),
+            steering: false,
+        });
     }
 
     /// Does the window-side work a record asked for, in the reducer's order.

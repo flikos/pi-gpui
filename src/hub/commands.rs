@@ -492,7 +492,7 @@ impl HubView {
                 let result = match holder {
                     Some(holder) => Err(format!("the session is open in {holder}")),
                     None => this
-                        .start_chat_with(&workspace, Some(file), focus, cx)
+                        .start_chat_with(&workspace, Some(SessionKey::Pi(file)), focus, cx)
                         .map(|chat| this.session_info(&chat, cx))
                         .ok_or_else(|| "pi is not ready yet".to_string()),
                 };

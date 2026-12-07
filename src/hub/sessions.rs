@@ -112,51 +112,88 @@ impl HubView {
     /// Session rows of a workspace in sidebar order: open chats that are not
     /// in the listing yet (new sessions), then the listing.
     pub(super) fn session_rows(&self, entry: &WorkspaceEntry, cx: &App) -> Vec<SessionRow> {
+        let acp = sidebar_lists_acp(Settings::get(cx));
+        // One shape for either store; only the source and keys differ.
+        struct Listed {
+            key: SessionKey,
+            title: String,
+            age: Option<String>,
+            detail: Option<SharedString>,
+        }
+        let listed: Vec<Listed> = if acp {
+            entry
+                .acp_sessions
+                .iter()
+                .map(|session| Listed {
+                    key: session.key(),
+                    title: session.display_title(),
+                    age: session.updated_at.map(store::relative_age),
+                    detail: session.meta_label().map(SharedString::from),
+                })
+                .collect()
+        } else {
+            entry
+                .sessions
+                .iter()
+                .map(|session| Listed {
+                    key: SessionKey::pi(session.path.clone()),
+                    title: session.title.clone(),
+                    age: Some(store::relative_age(session.modified)),
+                    detail: None,
+                })
+                .collect()
+        };
         let mut rows = Vec::new();
         for chat in &entry.chats {
             let view = chat.view.read(cx);
-            let listed = view
-                .session_file()
-                .is_some_and(|file| entry.sessions.iter().any(|summary| summary.path == file));
-            if !listed {
+            let key = view.session_key();
+            let is_listed = key
+                .as_ref()
+                .is_some_and(|key| listed.iter().any(|session| &session.key == key));
+            if !is_listed {
                 rows.push(SessionRow {
                     id: ElementId::from(("open-chat", chat.view.entity_id())),
                     title: view.title(),
                     open_chat: Some(chat.view.clone()),
                     workspace: entry.path.clone(),
-                    file: view.session_file().map(Path::to_path_buf),
+                    key,
                     age: None,
+                    detail: None,
                     hidden: false,
                 });
             }
         }
-        for summary in &entry.sessions {
+        for summary in &listed {
             let open = entry
                 .chats
                 .iter()
-                .find(|chat| chat.view.read(cx).session_file() == Some(summary.path.as_path()))
+                .find(|chat| chat.view.read(cx).session_key().as_ref() == Some(&summary.key))
                 .map(|chat| chat.view.clone());
             let title = open
                 .as_ref()
                 .map_or_else(|| summary.title.clone(), |view| view.read(cx).title());
             let is_active = open.is_some() && open == self.active_chat;
             rows.push(SessionRow {
-                id: ElementId::Path(summary.path.as_path().into()),
+                id: ElementId::Name(summary.key.stable_id().into()),
                 title,
                 open_chat: open,
                 workspace: entry.path.clone(),
-                file: Some(summary.path.clone()),
-                age: Some(store::relative_age(summary.modified)),
+                key: Some(summary.key.clone()),
+                age: summary.age.clone(),
+                detail: summary.detail.clone(),
                 // The session being worked on stays visible even if hidden.
-                hidden: self.hidden_sessions.contains(&summary.path) && !is_active,
+                hidden: summary
+                    .key
+                    .pi_file()
+                    .is_some_and(|file| self.hidden_sessions.contains(file))
+                    && !is_active,
             });
         }
         rows
     }
 
     pub(super) fn is_pinned(&self, row: &SessionRow) -> bool {
-        row.file
-            .as_ref()
+        row.pi_file()
             .is_some_and(|file| self.pinned_sessions.contains(file))
     }
 
@@ -185,8 +222,8 @@ impl HubView {
             .open_chat
             .as_ref()
             .is_some_and(|view| view.read(cx).is_running());
-        let is_busy = row.file.as_ref().is_some_and(|file| {
-            self.opening_session.as_ref() == Some(file) || self.renaming_sessions.contains(file)
+        let is_busy = row.pi_file().is_some_and(|file| {
+            self.opening_session.as_deref() == Some(file) || self.renaming_sessions.contains(file)
         });
 
         // One small mark per row, in the same 12px slot: pi working, pi waiting
@@ -221,11 +258,11 @@ impl HubView {
         let on_click = {
             let workspace = row.workspace.clone();
             let open_chat = row.open_chat.clone();
-            let file = row.file.clone();
+            let key = row.key.clone();
             cx.listener(
-                move |this, _: &ClickEvent, _, cx| match (&open_chat, &file) {
+                move |this, _: &ClickEvent, _, cx| match (&open_chat, &key) {
                     (Some(view), _) => this.activate(view.clone(), cx),
-                    (None, Some(file)) => this.open_session(&workspace, file.clone(), cx),
+                    (None, Some(key)) => this.open_session(&workspace, key.clone(), cx),
                     (None, None) => {}
                 },
             )
@@ -275,7 +312,7 @@ impl HubView {
                 cx.notify();
             }
         }));
-        let hide_button = row.file.clone().map(|file| {
+        let hide_button = row.pi_file().map(Path::to_path_buf).map(|file| {
             let hidden = self.hidden_sessions.contains(&file);
             IconButton::new(
                 ElementId::Name(format!("session-hide:{}", row.id).into()),
@@ -308,20 +345,21 @@ impl HubView {
             }))
         });
         // ⌘ held: one click moves the session to the Trash, no question asked.
-        let quick_delete = (self.command_held && row.file.is_some() && !is_running).then(|| {
-            let row = row.clone();
-            IconButton::new(
-                ElementId::Name(format!("session-delete:{}", row.id).into()),
-                IconName::Trash,
-            )
-            .size(ButtonSize::Compact)
-            .icon_size(IconSize::XSmall)
-            .icon_color(Color::Error)
-            .tooltip(Tooltip::text("Move to Trash"))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.delete_session(row.clone(), cx);
-            }))
-        });
+        let quick_delete =
+            (self.command_held && row.pi_file().is_some() && !is_running).then(|| {
+                let row = row.clone();
+                IconButton::new(
+                    ElementId::Name(format!("session-delete:{}", row.id).into()),
+                    IconName::Trash,
+                )
+                .size(ButtonSize::Compact)
+                .icon_size(IconSize::XSmall)
+                .icon_color(Color::Error)
+                .tooltip(Tooltip::text("Move to Trash"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.delete_session(row.clone(), cx);
+                }))
+            });
         let hover_buttons = match quick_delete {
             Some(delete) => h_flex().child(delete),
             None => h_flex()
@@ -336,7 +374,10 @@ impl HubView {
             .toggle_state(is_active)
             .start_slot(div().w(px(12.)).flex().justify_center().child(marker))
             .child(title)
-            .on_click(on_click);
+            .on_click(on_click)
+            .when_some(row.detail.clone(), |item, detail| {
+                item.tooltip(Tooltip::text(detail))
+            });
         item.when_some(row.age.clone(), |item, age| {
             item.end_slot(
                 Label::new(age)
@@ -360,10 +401,16 @@ impl HubView {
             .as_ref()
             .is_some_and(|view| view.read(cx).is_running());
         let hidden = row
-            .file
-            .as_ref()
+            .pi_file()
             .is_some_and(|file| self.hidden_sessions.contains(file));
         let pinned = self.is_pinned(&row);
+        let pi_file = row.pi_file().map(Path::to_path_buf);
+        // The agent owns an ACP session's title.
+        let can_rename = pi_file.is_some()
+            || row
+                .open_chat
+                .as_ref()
+                .is_some_and(|view| !view.read(cx).is_acp());
         let item =
             |id: &'static str, icon: IconName, label: &'static str, color: Color, enabled: bool| {
                 h_flex()
@@ -386,7 +433,7 @@ impl HubView {
             IconName::Pencil,
             "Rename",
             Color::Default,
-            true,
+            can_rename,
         )
         .on_click(cx.listener({
             let row = row.clone();
@@ -395,7 +442,7 @@ impl HubView {
                 this.start_rename(row.clone(), window, cx);
             }
         }));
-        let has_file = row.file.is_some();
+        let has_file = pi_file.is_some();
         let pin = item(
             "menu-pin",
             IconName::Pin,
@@ -404,7 +451,7 @@ impl HubView {
             has_file,
         )
         .on_click(cx.listener({
-            let file = row.file.clone();
+            let file = pi_file.clone();
             move |this, _, _, cx| {
                 this.session_menu = None;
                 if let Some(file) = &file {
@@ -428,7 +475,7 @@ impl HubView {
             has_file,
         )
         .on_click(cx.listener({
-            let file = row.file.clone();
+            let file = pi_file.clone();
             move |this, _, _, cx| {
                 this.session_menu = None;
                 if let Some(file) = &file {
@@ -534,7 +581,7 @@ impl HubView {
             view.update(cx, |chat, _| chat.rename(&name));
             return;
         }
-        let Some(file) = row.file.clone() else {
+        let Some(file) = row.pi_file().map(Path::to_path_buf) else {
             return;
         };
         let InstallationState::Ready(installation) = &self.installation else {
@@ -767,7 +814,7 @@ impl HubView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if running || row.file.is_none() {
+        if running || row.pi_file().is_none() {
             return;
         }
         let answer = window.prompt(
@@ -788,7 +835,7 @@ impl HubView {
     }
 
     pub(super) fn delete_session(&mut self, row: SessionRow, cx: &mut Context<Self>) {
-        let Some(file) = row.file.clone() else {
+        let Some(file) = row.pi_file().map(Path::to_path_buf) else {
             return;
         };
         if let Some(holder) = store::foreign_lease_holder(&file) {

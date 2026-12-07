@@ -3,6 +3,7 @@
 
 pub mod backend;
 pub mod client;
+pub mod sessions;
 pub mod transport;
 
 pub use client::{ConnectionProfile, TEST_TIMEOUT, TestError, TestReport, test_connection};

@@ -16,11 +16,12 @@ use serde_json::json;
 use super::{
     CloseChat, ClosePalette, HubView, NewChat, NewWorktreeChat, OpenPalette, OpenSettings,
     ReloadSessions, SearchSessions, SessionsState, TITLE_BAR_HEIGHT, ToggleDetails, ToggleLeftDock,
-    ToggleRightDock, ToggleTerminal,
+    ToggleRightDock, ToggleTerminal, sidebar_lists_acp,
 };
 use crate::chat::ChatView;
 use crate::dock::PanelKind;
 use crate::session_search::{self, Query};
+use crate::sessions::SessionKey;
 use crate::settings::{self, Settings};
 use crate::text_input::TextInput;
 use crate::ui::prelude::*;
@@ -90,7 +91,7 @@ enum Target {
     CloseChat,
     Theme(String),
     Project(PathBuf),
-    Session { workspace: PathBuf, file: PathBuf },
+    Session { workspace: PathBuf, key: SessionKey },
     Permission(&'static str),
     Message(MessageHit),
 }
@@ -258,7 +259,7 @@ impl HubView {
                     self.toggle_workspace(&path, cx);
                 }
             }
-            Target::Session { workspace, file } => self.open_session(&workspace, file, cx),
+            Target::Session { workspace, key } => self.open_session(&workspace, key, cx),
             Target::Permission(mode) => {
                 if let Some(chat) = &self.active_chat {
                     chat.update(cx, |chat, cx| chat.set_permission_mode(mode, cx));
@@ -283,7 +284,7 @@ impl HubView {
             return;
         }
         self.pending_reveal = Some((hit.file.clone(), hit.line));
-        self.open_session(&hit.workspace, hit.file, cx);
+        self.open_session(&hit.workspace, SessionKey::Pi(hit.file), cx);
     }
 
     /// Every row: what the query matches above, then the messages the search
@@ -312,14 +313,15 @@ impl HubView {
         items.extend(palette_themes(cx));
         items.extend(self.palette_permissions(cx));
         // Last, so a long list of sessions is what `MAX_RESULTS` cuts short.
-        items.extend(self.palette_navigation());
+        items.extend(self.palette_navigation(cx));
         items = matching_rows(items, query);
         items.truncate(MAX_RESULTS);
         items
     }
 
-    /// The sidebar's projects, then the sessions pi knows, newest first.
-    fn palette_navigation(&self) -> Vec<Item> {
+    /// The sidebar's projects, then the sessions the selected agent knows,
+    /// newest first.
+    fn palette_navigation(&self, cx: &App) -> Vec<Item> {
         let mut items: Vec<Item> = self
             .workspaces
             .iter()
@@ -332,33 +334,49 @@ impl HubView {
                 target: Target::Project(entry.path.clone()),
             })
             .collect();
-        let mut sessions: Vec<(PathBuf, PathBuf, String, std::time::SystemTime)> = self
+        let acp = sidebar_lists_acp(Settings::get(cx));
+        let mut sessions: Vec<(PathBuf, SessionKey, String, std::time::SystemTime)> = self
             .workspaces
             .iter()
             .flat_map(|entry| {
-                entry.sessions.iter().map(move |session| {
-                    (
-                        entry.path.clone(),
-                        session.path.clone(),
-                        session.title.clone(),
-                        session.modified,
-                    )
-                })
+                if acp {
+                    entry
+                        .acp_sessions
+                        .iter()
+                        .map(|session| {
+                            (
+                                entry.path.clone(),
+                                session.key(),
+                                session.display_title(),
+                                session.updated_at.unwrap_or(std::time::UNIX_EPOCH),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    entry
+                        .sessions
+                        .iter()
+                        .map(|session| {
+                            (
+                                entry.path.clone(),
+                                SessionKey::pi(session.path.clone()),
+                                session.title.clone(),
+                                session.modified,
+                            )
+                        })
+                        .collect()
+                }
             })
             .collect();
         sessions.sort_by_key(|(.., modified)| std::cmp::Reverse(*modified));
-        items.extend(
-            sessions
-                .into_iter()
-                .map(|(workspace, file, title, _)| Item {
-                    section: "Sessions",
-                    icon: IconName::Message,
-                    label: title.into(),
-                    detail: workspace.display().to_string().into(),
-                    keys: None,
-                    target: Target::Session { workspace, file },
-                }),
-        );
+        items.extend(sessions.into_iter().map(|(workspace, key, title, _)| Item {
+            section: "Sessions",
+            icon: IconName::Message,
+            label: title.into(),
+            detail: workspace.display().to_string().into(),
+            keys: None,
+            target: Target::Session { workspace, key },
+        }));
         items
     }
 

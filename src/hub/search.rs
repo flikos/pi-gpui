@@ -17,6 +17,7 @@ use super::{
     ToggleSearchWord,
 };
 use crate::session_search::{self, Query, Results, Role};
+use crate::sessions::SessionKey;
 use crate::text_input::{self, TextInput};
 use crate::ui::prelude::*;
 
@@ -247,7 +248,7 @@ impl HubView {
             return;
         }
         self.pending_reveal = line.map(|line| (path.clone(), line));
-        self.open_session(&workspace, path, cx);
+        self.open_session(&workspace, SessionKey::Pi(path), cx);
         cx.notify();
     }
 

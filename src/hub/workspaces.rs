@@ -32,12 +32,12 @@ impl HubView {
         self.add_workspace(workspace.clone(), cx);
         self.save(cx);
         if matches!(self.installation, InstallationState::Checking) {
-            self.pending_open = Some((workspace, session));
+            self.pending_open = Some((workspace, session.map(SessionKey::Pi)));
             cx.notify();
             return;
         }
         match session {
-            Some(session) => self.open_session(&workspace, session, cx),
+            Some(session) => self.open_session(&workspace, SessionKey::Pi(session), cx),
             None => self.start_chat(&workspace, None, cx),
         }
     }
@@ -168,7 +168,10 @@ impl HubView {
             return;
         };
         entry.expanded = !entry.expanded;
-        let needs_load = entry.expanded && entry.sessions_state == SessionsState::NotLoaded;
+        // A failed ACP list retries when the project is unfolded again.
+        let needs_load = entry.expanded
+            && (entry.sessions_state == SessionsState::NotLoaded
+                || (entry.acp_error.is_some() && !entry.refreshing));
         if needs_load {
             self.load_sessions(workspace, cx);
         }
@@ -177,6 +180,15 @@ impl HubView {
     }
 
     pub(super) fn load_sessions(&mut self, workspace: &Path, cx: &mut Context<Self>) {
+        if sidebar_lists_acp(Settings::get(cx)) {
+            self.load_acp_sessions(workspace, cx);
+            return;
+        }
+        self.load_pi_sessions(workspace, cx);
+    }
+
+    /// The pi listing: the session files under the project's directories.
+    fn load_pi_sessions(&mut self, workspace: &Path, cx: &mut Context<Self>) {
         let path = workspace.to_path_buf();
         let listing = cx.background_spawn({
             let path = path.clone();
@@ -195,7 +207,74 @@ impl HubView {
             .ok();
         });
         if let Some(entry) = self.entry_mut(workspace) {
-            if entry.sessions_state == SessionsState::NotLoaded {
+            if entry.sessions_state == SessionsState::NotLoaded || entry.sessions.is_empty() {
+                entry.sessions_state = SessionsState::Loading;
+            }
+            entry.refreshing = true;
+            // Replacing the task cancels an older, possibly stale listing.
+            entry._load_task = task;
+        }
+    }
+
+    /// The ACP listing: a short-lived agent child runs `session/list` off the
+    /// UI thread. Failures are shown in the sidebar, never as a broken list.
+    fn load_acp_sessions(&mut self, workspace: &Path, cx: &mut Context<Self>) {
+        let path = workspace.to_path_buf();
+        let settings = Settings::get(cx).clone();
+        let profile =
+            match acp::client::ConnectionProfile::from_settings(&settings, Some(path.clone())) {
+                Ok(profile) => profile,
+                Err(error) => {
+                    if let Some(entry) = self.entry_mut(&path) {
+                        entry.acp_sessions.clear();
+                        entry.acp_error = Some(error);
+                        entry.sessions_state = SessionsState::Loaded;
+                        entry.refreshing = false;
+                    }
+                    cx.notify();
+                    return;
+                }
+            };
+        let agent = match settings.acp_name.trim() {
+            "" => profile.command.clone(),
+            name => name.to_string(),
+        };
+        let listing = cx.background_spawn({
+            let agent = agent.clone();
+            async move {
+                acp::sessions::list_sessions(&profile, &agent, SESSIONS_PER_WORKSPACE)
+                    .map_err(|error| format!("Could not list {agent} sessions: {error}"))
+            }
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let result = listing.await;
+            this.update(cx, |this, cx| {
+                if let Some(entry) = this.entry_mut(&path) {
+                    match result {
+                        Ok(sessions) => {
+                            eprintln!(
+                                "pi-gpui: listed {} ACP session(s) in {}",
+                                sessions.len(),
+                                path.display()
+                            );
+                            entry.acp_sessions = sessions;
+                            entry.acp_error = None;
+                        }
+                        Err(error) => {
+                            eprintln!("pi-gpui: {error}");
+                            entry.acp_sessions.clear();
+                            entry.acp_error = Some(error);
+                        }
+                    }
+                    entry.sessions_state = SessionsState::Loaded;
+                    entry.refreshing = false;
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
+        if let Some(entry) = self.entry_mut(workspace) {
+            if entry.sessions_state == SessionsState::NotLoaded || entry.acp_sessions.is_empty() {
                 entry.sessions_state = SessionsState::Loading;
             }
             entry.refreshing = true;
@@ -273,19 +352,19 @@ impl HubView {
         .detach();
     }
 
-    /// Activates an already open chat for `session`, otherwise starts pi on it
-    /// unless pi-gui currently holds the session.
+    /// Activates an already open chat for `session`, otherwise opens it with
+    /// the backend that owns it: pi (after the lease check) or the ACP agent.
     pub(super) fn open_session(
         &mut self,
         workspace: &Path,
-        session: PathBuf,
+        session: SessionKey,
         cx: &mut Context<Self>,
     ) {
         let existing = self.entry_mut(workspace).and_then(|entry| {
             entry
                 .chats
                 .iter()
-                .find(|chat| chat.view.read(cx).session_file() == Some(session.as_path()))
+                .find(|chat| chat.view.read(cx).session_key().as_ref() == Some(&session))
                 .map(|chat| chat.view.clone())
         });
         if let Some(view) = existing {
@@ -293,13 +372,21 @@ impl HubView {
             return;
         }
 
-        self.opening_session = Some(session.clone());
+        let file = match session {
+            SessionKey::Pi(file) => file,
+            other => {
+                // The agent owns the session; loading it is the chat's job.
+                self.start_chat_with(workspace, Some(other), true, cx);
+                return;
+            }
+        };
+
+        self.opening_session = Some(file.clone());
         cx.notify();
         let workspace = workspace.to_path_buf();
-        let lease = cx.background_spawn({
-            let session = session.clone();
-            async move { store::foreign_lease_holder(&session) }
-        });
+        let lease_file = file.clone();
+        let lease = cx.background_spawn(async move { store::foreign_lease_holder(&lease_file) });
+        let session = file;
         self._open_task = cx.spawn(async move |this, cx| {
             let holder = lease.await;
             this.update(cx, |this, cx| {
@@ -311,7 +398,9 @@ impl HubView {
                     ), Color::Warning));
                     cx.notify();
                 }
-                None => this.start_chat(&workspace, Some(session), cx),
+                None => {
+                    this.start_chat(&workspace, Some(SessionKey::Pi(session)), cx);
+                }
                 }
             })
             .ok();
@@ -321,22 +410,27 @@ impl HubView {
     pub(super) fn start_chat(
         &mut self,
         workspace: &Path,
-        session: Option<PathBuf>,
+        session: Option<SessionKey>,
         cx: &mut Context<Self>,
     ) {
         self.start_chat_with(workspace, session, true, cx);
     }
 
-    /// Starts pi on a session; `activate` shows it in the main area.
+    /// Starts the backend for a session; `activate` shows it in the main area.
     pub(super) fn start_chat_with(
         &mut self,
         workspace: &Path,
-        session: Option<PathBuf>,
+        session: Option<SessionKey>,
         activate: bool,
         cx: &mut Context<Self>,
     ) -> Option<Entity<ChatView>> {
         let installation = match &self.installation {
             InstallationState::Ready(installation) => installation.clone(),
+            // An ACP chat never runs pi, so a missing pi cannot block it.
+            _ if sidebar_lists_acp(Settings::get(cx)) => pi::Installation {
+                executable: PathBuf::from(&Settings::get(cx).acp_command),
+                version: pi::MIN_PI,
+            },
             InstallationState::Checking => {
                 self.notice = Some((
                     "pi is still being checked, try again in a moment.".to_string(),
@@ -358,7 +452,9 @@ impl HubView {
         let plugins = self.plugins.clone();
         let reveal = self
             .pending_reveal
-            .take_if(|(file, _)| session.as_deref() == Some(file.as_path()))
+            .take_if(|(file, _)| {
+                session.as_ref().and_then(SessionKey::pi_file) == Some(file.as_path())
+            })
             .map(|(_, line)| line);
         let view = cx.new(|cx| ChatView::new(workspace_path, session, installation, plugins, cx));
         if let Some(line) = reveal {
@@ -536,7 +632,10 @@ impl HubView {
                         .into_any_element(),
                 );
             }
-            if empty {
+            let acp_error = (sidebar_lists_acp(Settings::get(cx)))
+                .then_some(entry.acp_error.as_ref())
+                .flatten();
+            if empty && acp_error.is_none() {
                 let placeholder = match entry.sessions_state {
                     SessionsState::Loaded => h_flex().child(
                         Label::new("No sessions yet")
@@ -556,6 +655,31 @@ impl HubView {
                         .flex()
                         .items_center()
                         .child(placeholder)
+                        .into_any_element(),
+                );
+            }
+            if let Some(error) = acp_error {
+                rows.push(
+                    div()
+                        .id(("sessions-error", index))
+                        .h(px(26.))
+                        .pl(px(26.))
+                        .pr(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .tooltip(Tooltip::text(error.clone()))
+                        .child(
+                            Icon::new(IconName::Warning)
+                                .size(IconSize::XSmall)
+                                .color(Color::Warning),
+                        )
+                        .child(
+                            Label::new(store::one_line(error, 34))
+                                .size(LabelSize::XSmall)
+                                .color(Color::Warning)
+                                .truncate(),
+                        )
                         .into_any_element(),
                 );
             }

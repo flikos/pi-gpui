@@ -86,6 +86,12 @@ pub enum AgentEvent {
     /// A permission request was answered or cancelled by the backend; the id
     /// is the JSON-RPC request id.
     PermissionClosed(i64),
+    /// A user message from replayed history (`session/load`), as the app's
+    /// `message` record with a `user` role.
+    UserMessage(Value),
+    /// The ACP session behind this chat: the id `session/new` returned or the
+    /// id `session/load` was asked to load.
+    SessionOpened(String),
     /// The agent process ended.
     Exited {
         status: Option<ExitStatus>,
@@ -106,6 +112,8 @@ impl AgentEvent {
             | Self::Usage(_)
             | Self::PermissionRequest(_)
             | Self::PermissionClosed(_)
+            | Self::UserMessage(_)
+            | Self::SessionOpened(_)
             | Self::Exited { .. } => None,
             Self::TurnStarted(record)
             | Self::TurnEnded(record)

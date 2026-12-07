@@ -203,6 +203,12 @@ Permission dialogs (ACP-6), session list/load (ACP-5), model pickers.
 **Estimate:** 1 week
 **Branch:** `feat/acp-sessions`
 
+**Status:** done, 2026-12-07. `cargo fmt --check`, `cargo clippy --all-targets`,
+`cargo test` (210 passed, 4 ignored). Live `session/list` returned 10 goose
+sessions; one was loaded read-only with 76 replay events and no prompt. The UI
+harness showed the ACP sidebar with titles, ages and metadata, reopening a
+session with its history, while pi sessions stayed unchanged.
+
 ### Context
 
 The sidebar, session links and search assume pi's JSONL directories

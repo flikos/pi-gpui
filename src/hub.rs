@@ -33,7 +33,7 @@ use crate::plugins::{
     CommandContext, PluginEvent, PluginRegistry, PluginReply, PluginRequest, PluginSetting,
     RunPluginCommand, SettingKind,
 };
-use crate::sessions::{self as store, SessionSummary};
+use crate::sessions::{self as store, SessionKey, SessionSummary};
 use crate::settings::{self, Settings};
 use crate::terminal;
 use crate::text_input::TextInput;
@@ -279,10 +279,19 @@ struct SessionRow {
     title: String,
     open_chat: Option<Entity<ChatView>>,
     workspace: PathBuf,
-    file: Option<PathBuf>,
+    /// A pi file or an ACP session; `None` for a new chat that has no id yet.
+    key: Option<SessionKey>,
     /// "3h" for listed sessions.
     age: Option<String>,
+    /// Agent metadata, shown in the row's tooltip (ACP lists it).
+    detail: Option<SharedString>,
     hidden: bool,
+}
+
+impl SessionRow {
+    fn pi_file(&self) -> Option<&Path> {
+        self.key.as_ref().and_then(SessionKey::pi_file)
+    }
 }
 
 struct SessionMenu {
@@ -297,7 +306,7 @@ struct Renaming {
 
 impl Renaming {
     fn matches(&self, row: &SessionRow) -> bool {
-        match (&self.row.file, &row.file) {
+        match (&self.row.key, &row.key) {
             (Some(left), Some(right)) => left == right,
             _ => self.row.open_chat.is_some() && self.row.open_chat == row.open_chat,
         }
@@ -412,6 +421,12 @@ struct OpenChat {
     _subscription: Subscription,
 }
 
+/// Which store the sidebar lists: pi's session files or the configured ACP
+/// agent's sessions. Chats keep their own backend either way.
+pub(super) fn sidebar_lists_acp(settings: &Settings) -> bool {
+    settings.agent_kind == settings::AGENT_ACP
+}
+
 /// A project being dragged in the sidebar to reorder it; also its drag preview.
 #[derive(Clone)]
 struct DraggedWorkspace {
@@ -478,6 +493,11 @@ struct WorkspaceEntry {
     name: SharedString,
     expanded: bool,
     sessions: Vec<SessionSummary>,
+    /// `session/list` results for this project, when the agent is an ACP
+    /// service.
+    acp_sessions: Vec<acp::sessions::AcpSessionSummary>,
+    /// Why the last ACP list failed; the sidebar shows it instead of rows.
+    acp_error: Option<String>,
     sessions_state: SessionsState,
     /// A listing is in flight; the previous list stays visible meanwhile.
     refreshing: bool,
@@ -496,6 +516,8 @@ impl WorkspaceEntry {
             name: name.into(),
             expanded,
             sessions: Vec::new(),
+            acp_sessions: Vec::new(),
+            acp_error: None,
             sessions_state: SessionsState::NotLoaded,
             refreshing: false,
             chats: Vec::new(),
@@ -514,6 +536,9 @@ pub struct HubView {
     workspaces: Vec<WorkspaceEntry>,
     active_chat: Option<Entity<ChatView>>,
     installation: InstallationState,
+    /// The `agent_kind` the sidebar's sessions were listed for; a change
+    /// reloads every expanded project.
+    agent_kind: String,
     /// Message bar above the main area; the color picks its style.
     notice: Option<(String, Color)>,
     /// Session whose lease check is in flight; its row shows a spinner.
@@ -521,7 +546,7 @@ pub struct HubView {
     state_path: Option<PathBuf>,
     /// Workspace from the command line or an open link, and the session to
     /// open in it (a new one when absent), started once pi is verified.
-    pending_open: Option<(PathBuf, Option<PathBuf>)>,
+    pending_open: Option<(PathBuf, Option<SessionKey>)>,
     focus_active_chat: bool,
     /// Mouse went down in the title bar; the next move starts a window drag.
     title_bar_drag_pending: bool,
@@ -665,6 +690,23 @@ impl HubView {
                     });
                 }
             }
+            let agent_kind = Settings::get(cx).agent_kind.clone();
+            if agent_kind != this.agent_kind {
+                // The sidebar switches stores with the setting.
+                this.agent_kind = agent_kind;
+                for entry in &mut this.workspaces {
+                    entry.sessions_state = SessionsState::NotLoaded;
+                }
+                let expanded: Vec<PathBuf> = this
+                    .workspaces
+                    .iter()
+                    .filter(|entry| entry.expanded)
+                    .map(|entry| entry.path.clone())
+                    .collect();
+                for path in expanded {
+                    this.load_sessions(&path, cx);
+                }
+            }
             cx.notify();
         })
         .detach();
@@ -800,6 +842,7 @@ impl HubView {
             workspaces: Vec::new(),
             active_chat: None,
             installation: InstallationState::Checking,
+            agent_kind: Settings::get(cx).agent_kind.clone(),
             notice: None,
             opening_session: None,
             state_path,
@@ -1037,7 +1080,9 @@ impl HubView {
                 // exactly as it is, and the copy is asked the question.
                 let workspace = chat.read(cx).workspace().to_path_buf();
                 let file = chat.read(cx).session_file().map(Path::to_path_buf);
-                if let Some(view) = self.start_chat_with(&workspace, file, true, cx) {
+                if let Some(view) =
+                    self.start_chat_with(&workspace, file.map(SessionKey::Pi), true, cx)
+                {
                     let question = question.clone();
                     view.update(cx, |side, cx| side.start_side_chat(question, cx));
                 }
@@ -1061,7 +1106,7 @@ impl HubView {
             }
             ChatEvent::OpenSession { workspace, file } => {
                 let (workspace, file) = (workspace.clone(), file.clone());
-                self.open_session(&workspace, file, cx);
+                self.open_session(&workspace, SessionKey::Pi(file), cx);
             }
             ChatEvent::NewSession => {
                 let workspace = chat.read(cx).workspace().to_path_buf();
@@ -2657,5 +2702,19 @@ mod tests {
         fs::write(&path, r#"{"hiddenSessions":["/a.jsonl"]}"#).expect("write");
         assert!(load_session_paths(&path, "pinnedSessions").is_empty());
         fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn the_sidebar_source_follows_the_agent_kind() {
+        let pi = Settings {
+            agent_kind: settings::AGENT_PI.to_string(),
+            ..Settings::default()
+        };
+        let acp = Settings {
+            agent_kind: settings::AGENT_ACP.to_string(),
+            ..Settings::default()
+        };
+        assert!(!sidebar_lists_acp(&pi));
+        assert!(sidebar_lists_acp(&acp));
     }
 }

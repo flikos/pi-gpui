@@ -1,6 +1,7 @@
-//! The ACP prompt turn as one [`AgentBackend`]: `initialize`, `session/new`,
-//! `session/prompt`, and the `session/update` stream mapped into the app's
-//! records.
+//! The ACP prompt turn as one [`AgentBackend`]: `initialize`, `session/new` or
+//! `session/load` (with its replay), `session/prompt`, and the
+//! `session/update` stream mapped into the app's records. Closing the chat
+//! sends `session/close` and reaps the child.
 //!
 //! A worker thread owns the child and the JSON-RPC connection, so the UI only
 //! hands over commands and reads [`AgentEvent`]s. When the worker ends, on any
@@ -70,11 +71,13 @@ impl Drop for AcpBackend {
 }
 
 /// Starts the configured ACP agent and opens a session in `workspace`.
-/// `label` is what notices and the exit banner call the agent.
+/// `label` is what notices and the exit banner call the agent. `session` is an
+/// id to load and replay; `None` starts a new session.
 pub fn spawn(
     profile: &ConnectionProfile,
     workspace: &Path,
     label: String,
+    session: Option<String>,
 ) -> std::io::Result<Spawned> {
     let mut profile = profile.clone();
     profile.cwd = Some(workspace.to_path_buf());
@@ -94,6 +97,7 @@ pub fn spawn(
             worker_stop,
             worker_label,
             workspace,
+            session,
         );
     });
     Ok((
@@ -271,9 +275,15 @@ fn run_worker(
     stop: Arc<AtomicBool>,
     label: String,
     workspace: std::path::PathBuf,
+    requested_session: Option<String>,
 ) {
     let mut events = Emitter { sender };
-    let (session_id, capabilities) = match handshake(&mut transport, &label, &workspace) {
+    let opened = match handshake(
+        &mut transport,
+        &label,
+        &workspace,
+        requested_session.as_deref(),
+    ) {
         Ok(handshake) => handshake,
         Err(text) => {
             let stderr_tail = transport.finish();
@@ -283,7 +293,31 @@ fn run_worker(
             return;
         }
     };
+    let Opened {
+        session_id,
+        capabilities,
+        replay,
+        notice,
+    } = opened;
+    let close_supported = capabilities.session_capabilities.close;
+    if let Some(notice) = notice
+        && !events.send(AgentEvent::Notice(notice))
+    {
+        finish_connection(transport, &session_id, close_supported);
+        return;
+    }
     eprintln!("pi-gpui: ACP session {session_id} ready ({label})");
+    // Replay first: when the chat learns the id, its history is already there.
+    for event in replay {
+        if !events.send(event) {
+            finish_connection(transport, &session_id, close_supported);
+            return;
+        }
+    }
+    if !events.send(AgentEvent::SessionOpened(session_id.clone())) {
+        finish_connection(transport, &session_id, close_supported);
+        return;
+    }
     let mut mapper = UpdateMapper::new(session_id.clone());
     let mut queue: VecDeque<String> = VecDeque::new();
     let mut permissions = PermissionQueue::default();
@@ -481,7 +515,7 @@ fn run_worker(
     }
 
     cancel_permissions(&mut transport, &mut permissions, &mut events);
-    let tail = transport.finish();
+    let tail = finish_connection(transport, &session_id, close_supported);
     if let Some((status, stderr_tail)) = exit {
         events.send(AgentEvent::Exited {
             status,
@@ -490,11 +524,33 @@ fn run_worker(
     }
 }
 
+/// Ends the chat's session, then stops and reaps the child. `session/close`
+/// is only sent when the agent advertised it.
+fn finish_connection(mut transport: Transport, session_id: &str, close: bool) -> String {
+    if close
+        && let Err(error) = transport.notify("session/close", json!({ "sessionId": session_id }))
+    {
+        eprintln!("pi-gpui: could not close ACP session {session_id}: {error}");
+    }
+    transport.finish()
+}
+
+/// A session the handshake opened, with any history it replayed.
+struct Opened {
+    session_id: String,
+    capabilities: InitializeResult,
+    replay: Vec<AgentEvent>,
+    /// Set when the requested session could not be loaded and a new one was
+    /// started instead; the notice says why.
+    notice: Option<String>,
+}
+
 fn handshake(
     transport: &mut Transport,
     label: &str,
     workspace: &Path,
-) -> Result<(String, InitializeResult), String> {
+    requested_session: Option<&str>,
+) -> Result<Opened, String> {
     let cancelled = AtomicBool::new(false);
     let result = transport
         .request(
@@ -506,6 +562,99 @@ fn handshake(
         .map_err(|error| format!("{label} could not initialize: {error}"))?;
     let capabilities = InitializeResult::parse(&result)
         .map_err(|error| format!("{label} sent an invalid initialize result: {error}"))?;
+    let mut notice = None;
+    if let Some(session_id) = requested_session {
+        let mut mapper = UpdateMapper::new(session_id.to_string());
+        mapper.begin_replay();
+        let mut replay = Vec::new();
+        match load_session(transport, workspace, session_id, &mut mapper, &mut replay) {
+            Ok(()) => {
+                replay.extend(mapper.finish_replay());
+                return Ok(Opened {
+                    session_id: session_id.to_string(),
+                    capabilities,
+                    replay,
+                    notice: None,
+                });
+            }
+            Err(error) => {
+                // A half-replayed history belongs to the failed load; drop it
+                // and leave a usable empty session.
+                notice = Some(format!(
+                    "{label}: could not load session {session_id}: {error}. Started a new session."
+                ));
+            }
+        }
+    }
+    let session_id = new_session(transport, label, workspace, &cancelled)?;
+    Ok(Opened {
+        session_id,
+        capabilities,
+        replay: Vec::new(),
+        notice,
+    })
+}
+
+/// `session/load` with its replay: notifications are mapped while the answer
+/// is pending, so the rows exist before the chat becomes usable.
+fn load_session(
+    transport: &mut Transport,
+    workspace: &Path,
+    session_id: &str,
+    mapper: &mut UpdateMapper,
+    replay: &mut Vec<AgentEvent>,
+) -> Result<(), String> {
+    let (request_id, mut response) = transport
+        .begin(
+            "session/load",
+            json!({
+                "sessionId": session_id,
+                "cwd": workspace.to_string_lossy(),
+                "mcpServers": [],
+            }),
+        )
+        .map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    loop {
+        match response.try_recv() {
+            Ok(Some(Ok(_))) => return Ok(()),
+            Ok(Some(Err(error))) => return Err(rpc_error_message(&error.error)),
+            Ok(None) => {}
+            Err(_) => return Err("the agent dropped the session/load request".to_string()),
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            transport.abandon(request_id);
+            return Err(format!(
+                "no answer within {} s",
+                HANDSHAKE_TIMEOUT.as_secs()
+            ));
+        }
+        match transport.poll(remaining.min(TURN_SLICE)) {
+            Ok(incoming) => {
+                for (method, params) in incoming.notifications {
+                    replay.extend(mapper.map_notification(&method, &params));
+                }
+                // There is no turn to ask about permissions while loading; a
+                // request from the agent is refused so it cannot block.
+                for request in incoming.requests {
+                    let _ = transport.respond(request.id, cancelled_permission());
+                }
+            }
+            Err(error) => {
+                transport.abandon(request_id);
+                return Err(error.to_string());
+            }
+        }
+    }
+}
+
+fn new_session(
+    transport: &mut Transport,
+    label: &str,
+    workspace: &Path,
+    cancelled: &AtomicBool,
+) -> Result<String, String> {
     let result = transport
         .request(
             "session/new",
@@ -514,7 +663,7 @@ fn handshake(
                 "mcpServers": [],
             }),
             HANDSHAKE_TIMEOUT,
-            &cancelled,
+            cancelled,
         )
         .map_err(|error| format!("{label} could not open a session: {error}"))?;
     let session_id = result["sessionId"]
@@ -522,7 +671,7 @@ fn handshake(
         .filter(|id| !id.is_empty())
         .ok_or_else(|| format!("{label} did not return a session id"))?
         .to_string();
-    Ok((session_id, capabilities))
+    Ok(session_id)
 }
 
 fn describe_exit(error: AcpError) -> (Option<std::process::ExitStatus>, String) {
@@ -691,6 +840,11 @@ struct ToolState {
 pub(crate) struct UpdateMapper {
     session_id: String,
     in_turn: bool,
+    /// `session/load` is replaying history: turn updates are accepted and
+    /// user chunks become user rows.
+    replaying: bool,
+    /// Text of the user message being replayed; flushed before the next row.
+    replay_user: String,
     assistant: Option<AssistantMessage>,
     tools: HashMap<String, ToolState>,
     plan_number: u64,
@@ -701,6 +855,8 @@ impl UpdateMapper {
         Self {
             session_id,
             in_turn: false,
+            replaying: false,
+            replay_user: String::new(),
             assistant: None,
             tools: HashMap::new(),
             plan_number: 0,
@@ -710,7 +866,27 @@ impl UpdateMapper {
     /// A prompt starts: turn updates are accepted again and stale tools go.
     pub(crate) fn begin_turn(&mut self) {
         self.in_turn = true;
+        self.replaying = false;
+        self.replay_user.clear();
         self.tools.clear();
+    }
+
+    /// `session/load` starts: history updates are mapped until
+    /// [`finish_replay`](Self::finish_replay).
+    pub(crate) fn begin_replay(&mut self) {
+        self.replaying = true;
+        self.replay_user.clear();
+        self.tools.clear();
+    }
+
+    /// The load answer arrived: flush the last user message and close the
+    /// last assistant message so no row streams forever.
+    pub(crate) fn finish_replay(&mut self) -> Vec<AgentEvent> {
+        self.replaying = false;
+        let mut events = self.flush_replay_user();
+        events.extend(self.close_open_tools(false, None));
+        events.extend(self.end_assistant("end_turn", None));
+        events
     }
 
     /// Maps one JSON-RPC notification. Only `session/update` for this session
@@ -724,7 +900,7 @@ impl UpdateMapper {
             return Vec::new();
         }
         let update = &params["update"];
-        if !self.in_turn && update_is_turn(update) {
+        if !self.in_turn && !self.replaying && update_is_turn(update) {
             return Vec::new();
         }
         self.map_update(update)
@@ -732,7 +908,13 @@ impl UpdateMapper {
 
     /// Maps one `session/update` object.
     pub(crate) fn map_update(&mut self, update: &Value) -> Vec<AgentEvent> {
-        match update["sessionUpdate"].as_str().unwrap_or_default() {
+        let kind = update["sessionUpdate"].as_str().unwrap_or_default();
+        let mut events = if kind == "user_message_chunk" {
+            self.user_chunk(&update["content"])
+        } else {
+            self.flush_replay_user()
+        };
+        events.extend(match kind {
             "agent_message_chunk" => self.chunk(&update["content"], false),
             "agent_thought_chunk" => self.chunk(&update["content"], true),
             "tool_call" => self.tool_start(update),
@@ -740,14 +922,40 @@ impl UpdateMapper {
             "plan" => self.plan(update),
             "available_commands_update" => self.commands(update),
             "usage_update" => self.usage(update),
-            // Live turns show the user's own row from the composer; replay
-            // is ACP-5. The mode picker is out of scope.
+            // Live turns show the user's own row from the composer; the mode
+            // picker is out of scope.
             "user_message_chunk" | "current_mode_update" | "session_info_update" => Vec::new(),
             other => {
                 eprintln!("pi-gpui: ACP: ignoring session update {other}");
                 Vec::new()
             }
+        });
+        events
+    }
+
+    /// Replayed user text becomes one user row; consecutive chunks join.
+    fn user_chunk(&mut self, content: &Value) -> Vec<AgentEvent> {
+        if !self.replaying || content["type"].as_str() != Some("text") {
+            return Vec::new();
         }
+        self.replay_user
+            .push_str(content["text"].as_str().unwrap_or_default());
+        Vec::new()
+    }
+
+    fn flush_replay_user(&mut self) -> Vec<AgentEvent> {
+        if self.replay_user.is_empty() {
+            return Vec::new();
+        }
+        let text = std::mem::take(&mut self.replay_user);
+        vec![AgentEvent::UserMessage(json!({
+            "type": "message",
+            "message": {
+                "role": "user",
+                "timestamp": now_ms(),
+                "content": [{ "type": "text", "text": text }],
+            },
+        }))]
     }
 
     fn chunk(&mut self, content: &Value, thought: bool) -> Vec<AgentEvent> {
@@ -1761,6 +1969,304 @@ mod tests {
         assert!(response_outcome(&mut run).unwrap().is_err());
     }
 
+    #[test]
+    fn a_replayed_session_becomes_user_assistant_and_tool_rows() {
+        let mut mapper = UpdateMapper::new("s1".to_string());
+        mapper.begin_replay();
+        let mut events = mapper.map_update(&json!({
+            "sessionUpdate": "user_message_chunk",
+            "content": { "type": "text", "text": "hello" },
+        }));
+        events.extend(mapper.map_update(&message_chunk("working")));
+        events.extend(mapper.map_update(&json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-1",
+            "title": "shell · true",
+            "status": "completed",
+            "rawInput": { "command": "true" },
+            "content": [{ "type": "text", "text": "ok" }],
+        })));
+        events.extend(mapper.finish_replay());
+
+        let user = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::UserMessage(record) => Some(record),
+                _ => None,
+            })
+            .expect("the replayed user message is a row");
+        assert_eq!(user["message"]["role"], "user");
+        assert_eq!(user["message"]["content"][0]["text"], "hello");
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::AssistantStarted(_)))
+        );
+        let ended = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::AssistantEnded(record) => Some(record),
+                _ => None,
+            })
+            .expect("the replayed assistant message is closed");
+        assert_eq!(ended["message"]["content"][0]["text"], "working");
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::ToolStarted(_)))
+        );
+        let tool = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::ToolEnded(record) => Some(record),
+                _ => None,
+            })
+            .expect("the replayed tool call is finished");
+        assert_eq!(tool["toolCallId"], "call-1");
+        assert_eq!(tool["result"]["content"][0]["text"], "ok");
+        assert_eq!(tool["isError"], false);
+    }
+
+    #[test]
+    fn user_chunks_outside_a_replay_are_still_ignored() {
+        let mut mapper = mapper();
+        assert!(
+            send(
+                &mut mapper,
+                json!({
+                    "sessionUpdate": "user_message_chunk",
+                    "content": { "type": "text", "text": "mine" },
+                })
+            )
+            .is_empty()
+        );
+    }
+
+    #[cfg(unix)]
+    fn scripted_agent(
+        name: &str,
+        script: &str,
+    ) -> (std::path::PathBuf, ConnectionProfile, std::path::PathBuf) {
+        let directory = std::env::temp_dir().join(format!(
+            "pi-gpui-acp-{name}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let log = directory.join("requests.log");
+        let script_path = directory.join("agent.sh");
+        let script = script.replace("__LOG__", &log.to_string_lossy());
+        std::fs::write(&script_path, script).unwrap();
+        let profile = ConnectionProfile {
+            command: "/bin/sh".to_string(),
+            args: vec![script_path.to_string_lossy().into_owned()],
+            env: Vec::new(),
+            cwd: Some(directory.clone()),
+        };
+        (directory, profile, log)
+    }
+
+    #[cfg(unix)]
+    fn collect_until(
+        receiver: &mut futures_mpsc::Receiver<AgentEvent>,
+        timeout: Duration,
+        done: impl Fn(&AgentEvent) -> bool,
+    ) -> Vec<AgentEvent> {
+        let deadline = Instant::now() + timeout;
+        let mut events = Vec::new();
+        while Instant::now() < deadline {
+            while let Ok(event) = receiver.try_recv() {
+                let finished = done(&event);
+                events.push(event);
+                if finished {
+                    return events;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the scripted agent did not deliver the expected event");
+    }
+
+    /// A load that the agent refuses leaves a notice and a new, usable session.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_load_starts_a_new_session() {
+        let script = r#"
+read line
+printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"close":{}}}}}'
+read line
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"unknown session"}}'
+read line
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"fresh-1"}}'
+while read line; do printf '%s\n' "$line" >> "__LOG__"; done
+"#;
+        let (directory, profile, log) = scripted_agent("load-error", script);
+        let (backend, mut events) = spawn(
+            &profile,
+            &directory,
+            "fake".to_string(),
+            Some("missing".to_string()),
+        )
+        .unwrap();
+        let seen = collect_until(
+            &mut events,
+            Duration::from_secs(5),
+            |event| matches!(event, AgentEvent::SessionOpened(id) if id == "fresh-1"),
+        );
+        assert!(seen.iter().any(|event| matches!(
+            event,
+            AgentEvent::Notice(text)
+                if text.contains("could not load session missing") && text.contains("unknown session")
+        )));
+        assert!(
+            !seen
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Failed(_)))
+        );
+        drop(backend);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if std::fs::read_to_string(&log).is_ok_and(|text| text.contains("session/close")) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let requests = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(requests.contains("session/close"), "requests: {requests}");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// A load replays history before the chat is usable, and the follow-up
+    /// prompt keeps the loaded session id.
+    #[cfg(unix)]
+    #[test]
+    fn a_load_replays_history_and_the_prompt_keeps_the_session() {
+        let script = r#"
+read line
+printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"close":{}}}}}'
+read line
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"hello"}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi there"}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+read line
+printf '%s\n' "$line" >> "__LOG__"
+case "$line" in
+  *'"sessionId":"s1"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}' ;;
+  *) printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"wrong session"}}' ;;
+esac
+while read line; do printf '%s\n' "$line" >> "__LOG__"; done
+"#;
+        let (directory, profile, log) = scripted_agent("load", script);
+        let (backend, mut events) = spawn(
+            &profile,
+            &directory,
+            "fake".to_string(),
+            Some("s1".to_string()),
+        )
+        .unwrap();
+        let replay = collect_until(
+            &mut events,
+            Duration::from_secs(5),
+            |event| matches!(event, AgentEvent::SessionOpened(id) if id == "s1"),
+        );
+        assert!(
+            replay
+                .iter()
+                .any(|event| matches!(event, AgentEvent::SessionOpened(_)))
+        );
+        assert!(replay.iter().any(|event| matches!(
+            event,
+            AgentEvent::UserMessage(record)
+                if record["message"]["content"][0]["text"] == "hello"
+        )));
+        assert!(replay.iter().any(|event| matches!(
+            event,
+            AgentEvent::AssistantEnded(record)
+                if record["message"]["content"][0]["text"] == "hi there"
+        )));
+        assert!(
+            !replay
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Failed(_)))
+        );
+
+        backend
+            .send(json!({ "type": "prompt", "message": "again" }))
+            .unwrap();
+        let turn = collect_until(&mut events, Duration::from_secs(5), |event| {
+            matches!(event, AgentEvent::TurnEnded(_))
+        });
+        assert!(!turn.iter().any(|event| matches!(
+            event,
+            AgentEvent::Notice(text) if text.contains("prompt failed")
+        )));
+        drop(backend);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if std::fs::read_to_string(&log).is_ok_and(|text| text.contains("session/close")) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let requests = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            requests.contains("\"sessionId\":\"s1\""),
+            "the prompt kept the loaded session: {requests}"
+        );
+        assert!(requests.contains("session/close"), "requests: {requests}");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// Run with `cargo test live_goose_prompt -- --ignored --nocapture`.
+    /// It needs `goose` in PATH and a configured provider; the workspace is
+    /// temporary and the backend reaps the child when dropped.
+    #[test]
+    #[ignore = "starts the real goose agent"]
+    fn live_goose_loads_a_session_without_prompting() {
+        let profile = ConnectionProfile {
+            command: "goose".to_string(),
+            args: vec!["acp".to_string()],
+            env: Vec::new(),
+            cwd: None,
+        };
+        let sessions = crate::agent::acp::sessions::list_sessions(&profile, "goose", 5)
+            .expect("goose lists its sessions");
+        let session = sessions
+            .iter()
+            .find(|session| session.message_count.unwrap_or(0) > 0)
+            .expect("a goose session with history");
+        let workspace = session.cwd.clone().unwrap_or_else(std::env::temp_dir);
+        let (backend, mut events) = spawn(
+            &profile,
+            &workspace,
+            "goose".to_string(),
+            Some(session.id.clone()),
+        )
+        .unwrap();
+        let seen = collect_until(
+            &mut events,
+            Duration::from_secs(60),
+            |event| matches!(event, AgentEvent::SessionOpened(id) if id == &session.id),
+        );
+        let replayed = seen.iter().any(|event| {
+            matches!(
+                event,
+                AgentEvent::UserMessage(_)
+                    | AgentEvent::AssistantStarted(_)
+                    | AgentEvent::ToolStarted(_)
+            )
+        });
+        println!("loaded {}: {} events replayed", session.id, seen.len());
+        assert!(replayed, "the history was replayed as rows");
+        assert!(
+            !seen
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Failed(_)))
+        );
+        // No prompt is sent: dropping the backend closes and reaps the child.
+        drop(backend);
+    }
+
     /// Run with `cargo test live_goose_prompt -- --ignored --nocapture`.
     /// It needs `goose` in PATH and a configured provider; the workspace is
     /// temporary and the backend reaps the child when dropped.
@@ -1779,7 +2285,7 @@ mod tests {
             env: Vec::new(),
             cwd: Some(workspace.clone()),
         };
-        let (backend, mut events) = spawn(&profile, &workspace, "goose".to_string()).unwrap();
+        let (backend, mut events) = spawn(&profile, &workspace, "goose".to_string(), None).unwrap();
         backend
             .send(json!({ "type": "prompt", "message": "Reply with the single word: ok" }))
             .unwrap();
