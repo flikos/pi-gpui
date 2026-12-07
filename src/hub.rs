@@ -320,6 +320,12 @@ struct SettingsPage {
     chat_width: Entity<TextInput>,
     /// Text and number fields of plugin settings, by settings.json key.
     plugin_fields: std::collections::HashMap<String, Entity<TextInput>>,
+    /// The ACP profile fields, edited when the agent is an ACP service.
+    acp_name: Entity<TextInput>,
+    acp_command: Entity<TextInput>,
+    acp_args: Entity<TextInput>,
+    /// One `KEY=VALUE` per line.
+    acp_env: Entity<TextInput>,
 }
 
 /// Sections of the Settings page: the left panel lists them and the main
@@ -328,6 +334,7 @@ struct SettingsPage {
 enum SettingsSection {
     #[default]
     Providers,
+    Agent,
     Appearance,
     Notifications,
     Fonts,
@@ -340,6 +347,7 @@ impl SettingsSection {
     fn key(&self) -> SharedString {
         match self {
             Self::Providers => "providers".into(),
+            Self::Agent => "agent".into(),
             Self::Appearance => "appearance".into(),
             Self::Notifications => "notifications".into(),
             Self::Fonts => "fonts".into(),
@@ -350,6 +358,7 @@ impl SettingsSection {
     fn title(&self) -> SharedString {
         match self {
             Self::Providers => "Model providers".into(),
+            Self::Agent => "Agent".into(),
             Self::Appearance => "Appearance".into(),
             Self::Notifications => "Notifications".into(),
             Self::Fonts => "Fonts".into(),
@@ -360,6 +369,7 @@ impl SettingsSection {
     fn icon(&self) -> IconName {
         match self {
             Self::Providers => IconName::Sparkle,
+            Self::Agent => IconName::Terminal,
             Self::Appearance => IconName::Eye,
             Self::Notifications => IconName::Info,
             Self::Fonts => IconName::File,

@@ -17,6 +17,10 @@ use crate::ui::user_theme::{self, UserTheme};
 pub const THEME_SYSTEM: &str = "system";
 pub const THEME_DARK: &str = "Ayu Dark";
 pub const THEME_LIGHT: &str = "Ayu Light";
+/// `agent_kind` values: the built-in pi agent, or an Agent Client Protocol
+/// service started from `acp_command`.
+pub const AGENT_PI: &str = "pi";
+pub const AGENT_ACP: &str = "acp";
 const DEFAULT_BUFFER_FONT: &str = "JetBrains Mono NL";
 /// Ships with macOS; used when the configured code font is missing.
 const FALLBACK_BUFFER_FONT: &str = "Menlo";
@@ -78,6 +82,22 @@ const DEFAULT_FILE: &str = r#"// Pi GPUI settings.
   // Model for auto mode as "provider/model"; empty uses the session's model.
   "auto_model": "",
 
+  // Which agent new chats use: "pi" (the agent this app ships with) or "acp"
+  // (an Agent Client Protocol service). The choice applies to chats opened
+  // from now on; chats that are already running keep their agent.
+  "agent_kind": "pi",
+
+  // The ACP service: the name shown in the app, the executable, its arguments
+  // (split on whitespace; there is no shell, so quotes are literal) and
+  // "KEY=VALUE" lines added to its environment. The agent's own configuration,
+  // not this file, owns its providers and keys (for goose: `goose configure`).
+  "acp_name": "goose",
+  "acp_command": "goose",
+  "acp_args": "acp",
+  "acp_env": "",
+  // Working directory for an ACP session; "workspace" is the project's folder.
+  "acp_cwd": "workspace",
+
   // "Open in" (⌘E): an editor installed on this machine ("cursor", "vscode",
   // "zed", "sublime", "nova"), "files" for the file manager, or "terminal"
   // for the terminal drawer. Empty picks the first editor found.
@@ -115,6 +135,18 @@ pub struct Settings {
     pub permission_mode: String,
     /// "provider/model" that judges tool calls in auto mode; empty: the session's model.
     pub auto_model: String,
+    /// "pi" or "acp": which backend new chats use.
+    pub agent_kind: String,
+    /// Label of the ACP service, shown in the app and in the agent badge.
+    pub acp_name: String,
+    /// Executable of the ACP service; an empty one is reported by the settings page.
+    pub acp_command: String,
+    /// Arguments of the ACP service, split on whitespace (see [`split_args`]).
+    pub acp_args: String,
+    /// `KEY=VALUE` lines added to the ACP service's environment (see [`parse_env`]).
+    pub acp_env: String,
+    /// Working directory of an ACP session; "workspace" is the project's folder.
+    pub acp_cwd: String,
     /// What ⌘E opens the project in: an editor id, `files` or `terminal`;
     /// empty is the first editor found.
     pub open_in: String,
@@ -144,6 +176,12 @@ impl Default for Settings {
             autopilot: false,
             permission_mode: "full".into(),
             auto_model: String::new(),
+            agent_kind: AGENT_PI.into(),
+            acp_name: "goose".into(),
+            acp_command: "goose".into(),
+            acp_args: "acp".into(),
+            acp_env: String::new(),
+            acp_cwd: "workspace".into(),
             open_in: String::new(),
             upstream_reviewed: String::new(),
             verbosity: "balanced".into(),
@@ -176,6 +214,14 @@ impl Settings {
                 .as_f64()
                 .map(|size| (size as f32).clamp(8., 32.))
                 .unwrap_or(fallback)
+        };
+        // Trimmed text, or the default when the key is missing or not text;
+        // an empty string is kept, so a cleared command or args can be reported.
+        let plain = |key: &str, fallback: &str| {
+            value[key]
+                .as_str()
+                .map(str::trim)
+                .map_or_else(|| fallback.to_string(), str::to_string)
         };
         Self {
             // Any name: custom themes are looked up when the theme is applied.
@@ -215,6 +261,17 @@ impl Settings {
                 .unwrap_or_default()
                 .trim()
                 .to_string(),
+            agent_kind: choice(
+                value,
+                "agent_kind",
+                &[AGENT_PI, AGENT_ACP],
+                defaults.agent_kind,
+            ),
+            acp_name: text("acp_name", defaults.acp_name.clone().into()).to_string(),
+            acp_command: plain("acp_command", &defaults.acp_command),
+            acp_args: plain("acp_args", &defaults.acp_args),
+            acp_env: plain("acp_env", &defaults.acp_env),
+            acp_cwd: text("acp_cwd", defaults.acp_cwd.clone().into()).to_string(),
             open_in: value["open_in"]
                 .as_str()
                 .map(str::trim)
@@ -593,6 +650,38 @@ pub fn parse_chat_share(text: &str) -> Option<f32> {
     Some(share.clamp(MIN_CHAT_WIDTH_SHARE, 1.))
 }
 
+/// Splits `acp_args` into arguments: whitespace separates them, and there is
+/// no shell, so quotes and backslashes stay part of the argument.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn split_args(text: &str) -> Vec<String> {
+    text.split_whitespace().map(str::to_string).collect()
+}
+
+/// Parses `acp_env`: one `KEY=VALUE` per line, blank lines skipped. The error
+/// names the line so the settings page can point at it.
+pub fn parse_env(text: &str) -> Result<Vec<(String, String)>, String> {
+    let mut pairs = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let number = index + 1;
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(format!("line {number}: expected KEY=VALUE"));
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(format!("line {number}: KEY is empty"));
+        }
+        if key.contains(char::is_whitespace) {
+            return Err(format!("line {number}: KEY must not contain spaces"));
+        }
+        pairs.push((key.to_string(), value.trim().to_string()));
+    }
+    Ok(pairs)
+}
+
 /// Writes one setting into the file, keeping the rest of it as it is, and
 /// applies it right away.
 pub fn set(cx: &mut App, key: &str, value: Value) {
@@ -906,6 +995,78 @@ mod tests {
         assert_eq!(settings.pi_experience, "classic");
         assert_eq!(settings.permission_mode, "full");
         assert_eq!(settings.auto_model, "");
+    }
+
+    #[test]
+    fn acp_profile_has_defaults_and_round_trips() {
+        let defaults = parse("{}").unwrap();
+        assert_eq!(defaults.agent_kind, AGENT_PI);
+        assert_eq!(defaults.acp_name, "goose");
+        assert_eq!(defaults.acp_command, "goose");
+        assert_eq!(defaults.acp_args, "acp");
+        assert_eq!(defaults.acp_env, "");
+        assert_eq!(defaults.acp_cwd, "workspace");
+
+        let mut written = set_top_level_value(DEFAULT_FILE, "agent_kind", &json!(AGENT_ACP));
+        written = set_top_level_value(&written, "acp_name", &json!("goose"));
+        written = set_top_level_value(&written, "acp_command", &json!("goose"));
+        written = set_top_level_value(&written, "acp_args", &json!("acp --verbose"));
+        written = set_top_level_value(&written, "acp_env", &json!("KEY=VALUE\nOTHER=1"));
+        written = set_top_level_value(&written, "acp_cwd", &json!("workspace"));
+        // The comments added with the keys stay, and the values come back.
+        assert!(written.contains("Agent Client Protocol"));
+        let settings = parse(&written).unwrap();
+        assert_eq!(settings.agent_kind, AGENT_ACP);
+        assert_eq!(settings.acp_name, "goose");
+        assert_eq!(settings.acp_command, "goose");
+        assert_eq!(settings.acp_args, "acp --verbose");
+        assert_eq!(settings.acp_env, "KEY=VALUE\nOTHER=1");
+        assert_eq!(settings.acp_cwd, "workspace");
+
+        // A typo is not a choice, and an empty command is kept for validation.
+        let settings = parse(r#"{ "agent_kind": "claude", "acp_command": "  " }"#).unwrap();
+        assert_eq!(settings.agent_kind, AGENT_PI);
+        assert_eq!(settings.acp_command, "");
+    }
+
+    #[test]
+    fn acp_args_split_on_whitespace_without_shell_quoting() {
+        assert_eq!(split_args("acp"), ["acp"]);
+        assert_eq!(
+            split_args("  acp   --verbose\t--port 3000 "),
+            ["acp", "--verbose", "--port", "3000"]
+        );
+        // No shell: quotes and backslashes are just characters.
+        assert_eq!(
+            split_args(r##"one "two three" 'x'"##),
+            ["one", "\"two", "three\"", "'x'"]
+        );
+        assert!(split_args("   ").is_empty());
+    }
+
+    #[test]
+    fn acp_env_takes_key_value_lines_and_names_a_bad_one() {
+        assert_eq!(parse_env("").unwrap(), Vec::new());
+        assert_eq!(
+            parse_env("A=1\n\nB= two words \n").unwrap(),
+            [
+                ("A".to_string(), "1".to_string()),
+                ("B".to_string(), "two words".to_string()),
+            ]
+        );
+        let error = parse_env("A=1\nBROKEN\nC=3").unwrap_err();
+        assert!(error.contains("line 2"), "{error}");
+        assert!(parse_env("A=1\n=2").unwrap_err().contains("line 2"));
+        assert!(parse_env("A B=1").unwrap_err().contains("line 1"));
+    }
+
+    #[test]
+    fn writing_an_agent_key_keeps_unknown_keys() {
+        let text = "{\n  // keep me\n  \"future\": true,\n  \"agent_kind\": \"pi\"\n}\n";
+        let updated = set_top_level_value(text, "agent_kind", &json!(AGENT_ACP));
+        assert!(updated.contains("// keep me"));
+        assert!(updated.contains("\"future\": true"));
+        assert_eq!(parse(&updated).unwrap().agent_kind, AGENT_ACP);
     }
 
     #[test]

@@ -68,6 +68,10 @@ ACP itself, settings, sessions, UI.
 **Estimate:** 0.5 week
 **Branch:** `feat/acp-settings`
 
+**Status:** done, 2026-12-07. `cargo fmt --check`, `cargo clippy --all-targets`,
+`cargo test` (164 passed); checked in the UI harness: the section, the ACP
+fields, and the empty-command and bad-env errors.
+
 ### Context
 
 Settings are flat (`src/settings.rs:99`) and the page lists sections from

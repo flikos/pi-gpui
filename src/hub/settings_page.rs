@@ -306,6 +306,13 @@ impl HubView {
                     input
                 })
             };
+        let text_area = |value: SharedString, placeholder: &'static str, cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                let mut input = TextInput::new(placeholder, cx);
+                input.set_text(value, cx);
+                input
+            })
+        };
         self.search_open = false;
         if self.settings_page.is_none() {
             self.settings_page = Some(SettingsPage {
@@ -323,6 +330,10 @@ impl HubView {
                     cx,
                 ),
                 plugin_fields: Default::default(),
+                acp_name: text_field(settings.acp_name.clone().into(), "goose", cx),
+                acp_command: text_field(settings.acp_command.clone().into(), "goose", cx),
+                acp_args: text_field(settings.acp_args.clone().into(), "acp", cx),
+                acp_env: text_area(settings.acp_env.clone().into(), "KEY=VALUE", cx),
             });
             self.ensure_plugin_fields(cx);
         }
@@ -368,6 +379,7 @@ impl HubView {
         };
         let mut rows = vec![
             item(SettingsSection::Providers, cx),
+            item(SettingsSection::Agent, cx),
             item(SettingsSection::Appearance, cx),
             item(SettingsSection::Notifications, cx),
             item(SettingsSection::Fonts, cx),
@@ -513,6 +525,32 @@ impl HubView {
             _ => Settings::get(cx).buffer_font_family.to_string(),
         };
         if !text.is_empty() && text != current {
+            settings::set(cx, key, json!(text));
+        }
+    }
+
+    /// Saves one field of the ACP profile when it is confirmed or loses
+    /// focus. The value is written as typed: the Agent section reports an
+    /// empty command or a bad env line under its field instead of dropping it.
+    pub(super) fn commit_agent_field(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        let Some(page) = &self.settings_page else {
+            return;
+        };
+        let input = match key {
+            "acp_name" => &page.acp_name,
+            "acp_command" => &page.acp_command,
+            "acp_args" => &page.acp_args,
+            _ => &page.acp_env,
+        };
+        let text = input.read(cx).text().to_string();
+        let current = Settings::get(cx);
+        let saved = match key {
+            "acp_name" => &current.acp_name,
+            "acp_command" => &current.acp_command,
+            "acp_args" => &current.acp_args,
+            _ => &current.acp_env,
+        };
+        if text != *saved {
             settings::set(cx, key, json!(text));
         }
     }
@@ -693,6 +731,17 @@ impl HubView {
             ]
             .into_iter()
             .map(|(value, label)| (json!(value), label, current.permission_mode == value))
+            .collect(),
+            cx,
+        );
+        let agent_kind_control = segmented(
+            "agent_kind",
+            [
+                (settings::AGENT_PI, "pi"),
+                (settings::AGENT_ACP, "ACP service"),
+            ]
+            .into_iter()
+            .map(|(value, label)| (json!(value), label, current.agent_kind == value))
             .collect(),
             cx,
         );
@@ -1077,10 +1126,49 @@ impl HubView {
                 .into_any_element()
         };
 
+        // A field of the ACP profile: a single line, except the environment,
+        // which holds one KEY=VALUE per line.
+        let agent_field =
+            |key: &'static str, input: &Entity<TextInput>, width: f32, cx: &mut Context<Self>| {
+                div()
+                    .w(px(width))
+                    .overflow_hidden()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.editor_background)
+                    .key_context(SETTINGS_FIELD_CONTEXT)
+                    .on_action(cx.listener(move |this, _: &crate::chat::Submit, _, cx| {
+                        this.commit_agent_field(key, cx)
+                    }))
+                    .on_mouse_down_out(
+                        cx.listener(move |this, _, _, cx| this.commit_agent_field(key, cx)),
+                    )
+                    .child(input.clone())
+                    .into_any_element()
+            };
+        let with_agent_error = |control: AnyElement, error: Option<String>| {
+            v_flex()
+                .gap(px(4.))
+                .child(control)
+                .when_some(error, |this, error| {
+                    this.child(
+                        Label::new(error)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Error),
+                    )
+                })
+                .into_any_element()
+        };
+
         let (section_title, section_description): (SharedString, SharedString) = match &section {
             SettingsSection::Providers => (
                 "Model providers".into(),
                 "Log pi in to a provider with an account or an API key, like /login in pi's terminal. pi does the sign-in and keeps the credentials in ~/.pi/agent/auth.json; the app never reads them.".into(),
+            ),
+            SettingsSection::Agent => (
+                "Agent".into(),
+                "New chats use pi, the agent this app ships with, or an ACP service such as goose. Sessions and permissions are managed by the agent, and the agent's own configuration (for goose, `goose configure`) sets its providers and keys.".into(),
             ),
             SettingsSection::Appearance => (
                 "Appearance".into(),
@@ -1105,6 +1193,47 @@ impl HubView {
         let mut rows: Vec<AnyElement> = Vec::new();
         match &section {
             SettingsSection::Providers => rows.extend(self.render_providers(cx)),
+            SettingsSection::Agent => {
+                let acp = current.agent_kind == settings::AGENT_ACP;
+                let command_error = (acp && current.acp_command.is_empty())
+                    .then(|| "An ACP service needs a command, like goose.".to_string());
+                let env_error = acp
+                    .then(|| settings::parse_env(&current.acp_env).err())
+                    .flatten();
+                rows.push(row(
+                    "Agent".into(),
+                    "Which agent new chats use. Changing it applies to chats opened from now on; chats that are already running keep their agent.".into(),
+                    agent_kind_control,
+                ));
+                if acp {
+                    rows.push(row(
+                        "Name".into(),
+                        "The label shown for the agent in the app and in the chat header.".into(),
+                        agent_field("acp_name", &page.acp_name, 220., cx),
+                    ));
+                    rows.push(row(
+                        "Command".into(),
+                        "The executable to start; it speaks the Agent Client Protocol over stdio.".into(),
+                        with_agent_error(
+                            agent_field("acp_command", &page.acp_command, 220., cx),
+                            command_error,
+                        ),
+                    ));
+                    rows.push(row(
+                        "Arguments".into(),
+                        "Arguments for the command, split on whitespace. There is no shell, so quotes and backslashes stay part of an argument.".into(),
+                        agent_field("acp_args", &page.acp_args, 220., cx),
+                    ));
+                    rows.push(row(
+                        "Environment".into(),
+                        "Extra environment variables for the agent, one KEY=VALUE per line.".into(),
+                        with_agent_error(
+                            agent_field("acp_env", &page.acp_env, 280., cx),
+                            env_error,
+                        ),
+                    ));
+                }
+            }
             SettingsSection::Appearance => {
                 rows.push(row(
                     "Theme".into(),
