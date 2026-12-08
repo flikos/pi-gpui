@@ -32,6 +32,7 @@ impl BrowserView {
 
     /// Shows `html`, a page built by the app or by the agent. WebKit refuses
     /// top-level `data:` URLs, so the page goes in as a string.
+    #[cfg(target_os = "macos")]
     pub fn show_html(&mut self, html: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.page = Some("about:blank".into());
         #[cfg(target_os = "macos")]
@@ -110,6 +111,7 @@ pub fn is_page(path: &std::path::Path) -> bool {
 }
 
 /// Shown before anything is opened, so the panel is never a blank rectangle.
+#[cfg(target_os = "macos")]
 const WELCOME: &str = r#"<!doctype html>
 <html><head><meta charset="utf-8"><style>
   body { margin: 0; padding: 18px; font: 13px/1.5 -apple-system, sans-serif;
