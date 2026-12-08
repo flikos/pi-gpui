@@ -98,20 +98,22 @@ New keys in `Settings` (`src/settings.rs`), written and parsed as JSONC:
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `agent_kind` | `"pi" \| "acp"` | `"pi"` | Which backend new chats use |
-| `acp_name` | string | `"goose"` | Label in the UI and the agent badge |
-| `acp_command` | string | `"goose"` | Executable |
-| `acp_args` | string | `"acp"` | Arguments, split on whitespace (no shell, no quoting) |
-| `acp_env` | string | `""` | `KEY=VALUE` per line, appended to the child environment |
+| `acp_profiles` | array of objects | one goose profile | ACP services: `name` (label), `command`, `args`, `env` |
+| `acp_active` | string | `"goose"` | Label of the profile new chats use; falls back to the first profile |
 | `acp_cwd` | `"workspace"` | `"workspace"` | Working directory for `session/new`; later values may name a setting |
 
-Validation: `agent_kind = "acp"` requires a non-empty `acp_command`; a missing
-executable or a failed `initialize` shows the connection error banner with the
-stderr tail, the same way a missing pi does today.
+Validation: `agent_kind = "acp"` requires at least one profile with a non-empty
+`command`; a missing executable or a failed `initialize` shows the connection
+error banner with the stderr tail, the same way a missing pi does today.
+Settings files written before profiles existed (`acp_name`, `acp_command`,
+`acp_args`, `acp_env`) are read as one profile.
 
 UI (Settings → Agent, first section after Providers):
 
 - Two options, `pi` and `ACP service`.
-- When ACP: name, command, args, env, and a `Test connection` button that
+- When ACP: the profile list (cards with name, command, args, env), one marked
+  `Active`, `Add profile`, `Add rpi preset` (pi-rust's `rpi --acp`, with
+  `PI_CODING_AGENT_DIR` prefilled), and a per-profile `Test connection` that
   spawns the command, sends `initialize`, and shows `agentInfo`, the protocol
   version and the capability summary; the child is killed afterwards.
 - A short note: "Sessions and permissions are managed by the agent; the

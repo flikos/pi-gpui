@@ -87,14 +87,15 @@ const DEFAULT_FILE: &str = r#"// Pi GPUI settings.
   // from now on; chats that are already running keep their agent.
   "agent_kind": "pi",
 
-  // The ACP service: the name shown in the app, the executable, its arguments
-  // (split on whitespace; there is no shell, so quotes are literal) and
-  // "KEY=VALUE" lines added to its environment. The agent's own configuration,
-  // not this file, owns its providers and keys (for goose: `goose configure`).
-  "acp_name": "goose",
-  "acp_command": "goose",
-  "acp_args": "acp",
-  "acp_env": "",
+  // ACP services: a profile is a label, an executable, its arguments (split on
+  // whitespace; there is no shell, so quotes are literal) and "KEY=VALUE" lines
+  // added to its environment. New chats use the profile named by "acp_active".
+  // The agent's own configuration, not this file, owns its providers and keys
+  // (for goose: `goose configure`).
+  "acp_profiles": [
+    { "name": "goose", "command": "goose", "args": "acp", "env": "" }
+  ],
+  "acp_active": "goose",
   // Working directory for an ACP session; "workspace" is the project's folder.
   "acp_cwd": "workspace",
 
@@ -114,6 +115,60 @@ const DEFAULT_FILE: &str = r#"// Pi GPUI settings.
   "upstream_reviewed": "",
 }
 "#;
+
+/// One ACP service: the label shown in the app, and how to start it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcpProfile {
+    /// The label; empty falls back to the command.
+    pub name: String,
+    /// The executable; a bare name is looked up in PATH and the usual folders.
+    pub command: String,
+    /// Arguments, split on whitespace (see [`split_args`]).
+    pub args: String,
+    /// `KEY=VALUE` lines added to the child's environment (see [`parse_env`]).
+    pub env: String,
+}
+
+impl AcpProfile {
+    /// The label the app shows and the session key stores.
+    pub fn label(&self) -> String {
+        match self.name.trim() {
+            "" => self.command.clone(),
+            name => name.to_string(),
+        }
+    }
+
+    /// The profile the app ships with: goose in ACP mode.
+    pub fn goose() -> Self {
+        Self {
+            name: "goose".into(),
+            command: "goose".into(),
+            args: "acp".into(),
+            env: String::new(),
+        }
+    }
+
+    /// The pi-rust preset: `rpi --acp` (pi-rust's console alias, which sets
+    /// its own config folder too). `PI_CODING_AGENT_DIR` is prefilled so the
+    /// field also works when the command is the binary rather than the alias.
+    pub fn rpi() -> Self {
+        let env = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .map(|home| {
+                format!(
+                    "PI_CODING_AGENT_DIR={}",
+                    home.join(".pi-rust/agent").display()
+                )
+            })
+            .unwrap_or_default();
+        Self {
+            name: "rpi".into(),
+            command: "rpi".into(),
+            args: "--acp".into(),
+            env,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -137,14 +192,10 @@ pub struct Settings {
     pub auto_model: String,
     /// "pi" or "acp": which backend new chats use.
     pub agent_kind: String,
-    /// Label of the ACP service, shown in the app and in the agent badge.
-    pub acp_name: String,
-    /// Executable of the ACP service; an empty one is reported by the settings page.
-    pub acp_command: String,
-    /// Arguments of the ACP service, split on whitespace (see [`split_args`]).
-    pub acp_args: String,
-    /// `KEY=VALUE` lines added to the ACP service's environment (see [`parse_env`]).
-    pub acp_env: String,
+    /// The ACP services new chats may use, in the order the page lists them.
+    pub acp_profiles: Vec<AcpProfile>,
+    /// The label of the profile new chats use; empty picks the first one.
+    pub acp_active: String,
     /// Working directory of an ACP session; "workspace" is the project's folder.
     pub acp_cwd: String,
     /// What ⌘E opens the project in: an editor id, `files` or `terminal`;
@@ -177,10 +228,8 @@ impl Default for Settings {
             permission_mode: "full".into(),
             auto_model: String::new(),
             agent_kind: AGENT_PI.into(),
-            acp_name: "goose".into(),
-            acp_command: "goose".into(),
-            acp_args: "acp".into(),
-            acp_env: String::new(),
+            acp_profiles: vec![AcpProfile::goose()],
+            acp_active: "goose".into(),
             acp_cwd: "workspace".into(),
             open_in: String::new(),
             upstream_reviewed: String::new(),
@@ -196,6 +245,19 @@ impl Global for Settings {}
 impl Settings {
     pub fn get(cx: &App) -> &Settings {
         cx.global::<Settings>()
+    }
+
+    /// The profile with this label, as a session key records it.
+    pub fn acp_profile(&self, label: &str) -> Option<&AcpProfile> {
+        self.acp_profiles
+            .iter()
+            .find(|profile| profile.label() == label)
+    }
+
+    /// The profile new chats use; the first one when `acp_active` names none.
+    pub fn active_acp_profile(&self) -> Option<&AcpProfile> {
+        self.acp_profile(&self.acp_active)
+            .or_else(|| self.acp_profiles.first())
     }
 
     /// Unknown or invalid values fall back to defaults one by one, so a typo
@@ -215,14 +277,8 @@ impl Settings {
                 .map(|size| (size as f32).clamp(8., 32.))
                 .unwrap_or(fallback)
         };
-        // Trimmed text, or the default when the key is missing or not text;
-        // an empty string is kept, so a cleared command or args can be reported.
-        let plain = |key: &str, fallback: &str| {
-            value[key]
-                .as_str()
-                .map(str::trim)
-                .map_or_else(|| fallback.to_string(), str::to_string)
-        };
+        let profiles = acp_profiles(value, &defaults.acp_profiles);
+        let active = acp_active(value, &profiles);
         Self {
             // Any name: custom themes are looked up when the theme is applied.
             theme: value["theme"]
@@ -267,10 +323,8 @@ impl Settings {
                 &[AGENT_PI, AGENT_ACP],
                 defaults.agent_kind,
             ),
-            acp_name: text("acp_name", defaults.acp_name.clone().into()).to_string(),
-            acp_command: plain("acp_command", &defaults.acp_command),
-            acp_args: plain("acp_args", &defaults.acp_args),
-            acp_env: plain("acp_env", &defaults.acp_env),
+            acp_profiles: profiles,
+            acp_active: active,
             acp_cwd: text("acp_cwd", defaults.acp_cwd.clone().into()).to_string(),
             open_in: value["open_in"]
                 .as_str()
@@ -346,6 +400,77 @@ fn choice(value: &Value, key: &str, allowed: &[&str], fallback: String) -> Strin
         .map(str::trim)
         .filter(|text| allowed.contains(text))
         .map_or(fallback, str::to_string)
+}
+
+/// The ACP profiles in the file, or the legacy single-profile keys for a file
+/// written before profiles existed.
+fn acp_profiles(value: &Value, defaults: &[AcpProfile]) -> Vec<AcpProfile> {
+    if let Some(entries) = value.get("acp_profiles").and_then(Value::as_array) {
+        return entries
+            .iter()
+            .filter(|entry| entry.is_object())
+            .map(|entry| AcpProfile {
+                name: entry["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string(),
+                command: entry["command"]
+                    .as_str()
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string(),
+                args: entry["args"]
+                    .as_str()
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string(),
+                env: entry["env"]
+                    .as_str()
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string(),
+            })
+            .collect();
+    }
+    let legacy = ["acp_name", "acp_command", "acp_args", "acp_env"]
+        .iter()
+        .any(|key| value.get(*key).is_some());
+    if !legacy {
+        return defaults.to_vec();
+    }
+    let fallback = defaults.first().cloned().unwrap_or_else(AcpProfile::goose);
+    vec![AcpProfile {
+        name: value["acp_name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map_or(fallback.name, str::to_string),
+        command: value["acp_command"]
+            .as_str()
+            .map(str::trim)
+            .map_or(fallback.command, str::to_string),
+        args: value["acp_args"]
+            .as_str()
+            .map(str::trim)
+            .map_or(fallback.args, str::to_string),
+        env: value["acp_env"]
+            .as_str()
+            .map(str::trim)
+            .map_or(fallback.env, str::to_string),
+    }]
+}
+
+/// The active label, when it names a profile; otherwise the first profile.
+fn acp_active(value: &Value, profiles: &[AcpProfile]) -> String {
+    value["acp_active"]
+        .as_str()
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .filter(|label| profiles.iter().any(|profile| profile.label() == *label))
+        .map(str::to_string)
+        .or_else(|| profiles.first().map(AcpProfile::label))
+        .unwrap_or_default()
 }
 
 /// The settings file and its watcher.
@@ -997,35 +1122,74 @@ mod tests {
     }
 
     #[test]
-    fn acp_profile_has_defaults_and_round_trips() {
+    fn acp_profiles_have_defaults_and_round_trip() {
         let defaults = parse("{}").unwrap();
         assert_eq!(defaults.agent_kind, AGENT_PI);
-        assert_eq!(defaults.acp_name, "goose");
-        assert_eq!(defaults.acp_command, "goose");
-        assert_eq!(defaults.acp_args, "acp");
-        assert_eq!(defaults.acp_env, "");
+        assert_eq!(defaults.acp_profiles, vec![AcpProfile::goose()]);
+        assert_eq!(defaults.acp_active, "goose");
         assert_eq!(defaults.acp_cwd, "workspace");
 
+        let profiles = json!([
+            {"name": "goose", "command": "goose", "args": "acp --verbose", "env": "KEY=VALUE\nOTHER=1"},
+            {"name": "rpi", "command": "rpi", "args": "--acp", "env": ""}
+        ]);
         let mut written = set_top_level_value(DEFAULT_FILE, "agent_kind", &json!(AGENT_ACP));
-        written = set_top_level_value(&written, "acp_name", &json!("goose"));
-        written = set_top_level_value(&written, "acp_command", &json!("goose"));
-        written = set_top_level_value(&written, "acp_args", &json!("acp --verbose"));
-        written = set_top_level_value(&written, "acp_env", &json!("KEY=VALUE\nOTHER=1"));
-        written = set_top_level_value(&written, "acp_cwd", &json!("workspace"));
-        // The comments added with the keys stay, and the values come back.
+        written = set_top_level_value(&written, "acp_profiles", &profiles);
+        written = set_top_level_value(&written, "acp_active", &json!("rpi"));
+        // The comments around the keys stay, and the values come back.
         assert!(written.contains("Agent Client Protocol"));
         let settings = parse(&written).unwrap();
         assert_eq!(settings.agent_kind, AGENT_ACP);
-        assert_eq!(settings.acp_name, "goose");
-        assert_eq!(settings.acp_command, "goose");
-        assert_eq!(settings.acp_args, "acp --verbose");
-        assert_eq!(settings.acp_env, "KEY=VALUE\nOTHER=1");
-        assert_eq!(settings.acp_cwd, "workspace");
+        assert_eq!(settings.acp_profiles.len(), 2);
+        assert_eq!(settings.acp_profiles[0].args, "acp --verbose");
+        assert_eq!(settings.acp_profiles[0].env, "KEY=VALUE\nOTHER=1");
+        assert_eq!(settings.acp_active, "rpi");
+
+        // A file from before profiles existed becomes one profile.
+        let legacy = parse(
+            r#"{ "acp_name": "mine", "acp_command": "my-agent", "acp_args": "acp", "acp_env": "A=1" }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy.acp_profiles,
+            vec![AcpProfile {
+                name: "mine".into(),
+                command: "my-agent".into(),
+                args: "acp".into(),
+                env: "A=1".into(),
+            }]
+        );
+        assert_eq!(legacy.acp_active, "mine");
+
+        // An unknown active label falls back to the first profile; an empty
+        // list stays empty.
+        let fallback =
+            parse(r#"{ "acp_profiles": [{"name": "a", "command": "a"}], "acp_active": "gone" }"#)
+                .unwrap();
+        assert_eq!(fallback.acp_active, "a");
+        let empty = parse(r#"{ "acp_profiles": [] }"#).unwrap();
+        assert!(empty.acp_profiles.is_empty());
+        assert_eq!(empty.acp_active, "");
 
         // A typo is not a choice, and an empty command is kept for validation.
-        let settings = parse(r#"{ "agent_kind": "claude", "acp_command": "  " }"#).unwrap();
+        let settings = parse(
+            r#"{ "agent_kind": "claude", "acp_profiles": [{"name": "x", "command": "  "}] }"#,
+        )
+        .unwrap();
         assert_eq!(settings.agent_kind, AGENT_PI);
-        assert_eq!(settings.acp_command, "");
+        assert_eq!(settings.acp_profiles[0].command, "");
+    }
+
+    #[test]
+    fn the_rpi_preset_prefills_its_config_folder() {
+        let profile = AcpProfile::rpi();
+        assert_eq!(profile.name, "rpi");
+        assert_eq!(profile.command, "rpi");
+        assert_eq!(profile.args, "--acp");
+        if std::env::var_os("HOME").is_some() {
+            assert!(profile.env.starts_with("PI_CODING_AGENT_DIR=/"));
+            assert!(profile.env.ends_with("/.pi-rust/agent"));
+        }
     }
 
     #[test]

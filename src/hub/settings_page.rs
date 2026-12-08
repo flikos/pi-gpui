@@ -332,15 +332,13 @@ impl HubView {
                     input
                 })
             };
-        let text_area = |value: SharedString, placeholder: &'static str, cx: &mut Context<Self>| {
-            cx.new(|cx| {
-                let mut input = TextInput::new(placeholder, cx);
-                input.set_text(value, cx);
-                input
-            })
-        };
         self.search_open = false;
         if self.settings_page.is_none() {
+            let profiles = settings
+                .acp_profiles
+                .iter()
+                .map(|profile| Self::new_acp_profile_fields(profile, cx))
+                .collect();
             self.settings_page = Some(SettingsPage {
                 section: SettingsSection::default(),
                 theme_scroll: ScrollHandle::new(),
@@ -356,10 +354,8 @@ impl HubView {
                     cx,
                 ),
                 plugin_fields: Default::default(),
-                acp_name: text_field(settings.acp_name.clone().into(), "goose", cx),
-                acp_command: text_field(settings.acp_command.clone().into(), "goose", cx),
-                acp_args: text_field(settings.acp_args.clone().into(), "acp", cx),
-                acp_env: text_area(settings.acp_env.clone().into(), "KEY=VALUE", cx),
+                acp_profiles: profiles,
+                acp_active: settings.acp_active.clone(),
                 acp_test: AcpTest::Idle,
             });
             self.ensure_plugin_fields(cx);
@@ -566,36 +562,207 @@ impl HubView {
         }
     }
 
-    /// Saves one field of the ACP profile when it is confirmed or loses
-    /// focus. The value is written as typed: the Agent section reports an
-    /// empty command or a bad env line under its field instead of dropping it.
-    pub(super) fn commit_agent_field(&mut self, key: &'static str, cx: &mut Context<Self>) {
+    /// The fields of one ACP profile: on page open and for an added preset.
+    fn new_acp_profile_fields(
+        profile: &settings::AcpProfile,
+        cx: &mut Context<Self>,
+    ) -> AcpProfileFields {
+        let single = |value: &str, placeholder: &'static str, cx: &mut Context<Self>| {
+            let value = SharedString::from(value.to_string());
+            cx.new(|cx| {
+                let mut input = TextInput::single_line(placeholder, cx);
+                input.set_text(value, cx);
+                input
+            })
+        };
+        let multiline = |value: &str, placeholder: &'static str, cx: &mut Context<Self>| {
+            let value = SharedString::from(value.to_string());
+            cx.new(|cx| {
+                let mut input = TextInput::new(placeholder, cx);
+                input.set_text(value, cx);
+                input
+            })
+        };
+        AcpProfileFields {
+            name: single(&profile.name, "goose", cx),
+            command: single(&profile.command, "goose", cx),
+            args: single(&profile.args, "acp", cx),
+            env: multiline(&profile.env, "KEY=VALUE", cx),
+        }
+    }
+
+    /// The profiles as the fields show them, including unsaved edits.
+    fn read_acp_profiles(page: &SettingsPage, cx: &gpui::App) -> Vec<settings::AcpProfile> {
+        page.acp_profiles
+            .iter()
+            .map(|fields| settings::AcpProfile {
+                name: fields.name.read(cx).text().trim().to_string(),
+                command: fields.command.read(cx).text().trim().to_string(),
+                args: fields.args.read(cx).text().trim().to_string(),
+                env: fields.env.read(cx).text().to_string(),
+            })
+            .collect()
+    }
+
+    /// Writes the profile list and the active label when the fields differ
+    /// from the saved settings. Values are written as typed: the Agent section
+    /// reports an empty command or a bad env line instead of dropping it.
+    fn save_acp_settings(&mut self, cx: &mut Context<Self>) {
         let Some(page) = &self.settings_page else {
             return;
         };
-        let input = match key {
-            "acp_name" => &page.acp_name,
-            "acp_command" => &page.acp_command,
-            "acp_args" => &page.acp_args,
-            _ => &page.acp_env,
+        let profiles = Self::read_acp_profiles(page, cx);
+        let active = page.acp_active.clone();
+        let (saved_profiles, saved_active) = {
+            let current = Settings::get(cx);
+            (current.acp_profiles.clone(), current.acp_active.clone())
         };
-        let text = input.read(cx).text().to_string();
-        let current = Settings::get(cx);
-        let saved = match key {
-            "acp_name" => &current.acp_name,
-            "acp_command" => &current.acp_command,
-            "acp_args" => &current.acp_args,
-            _ => &current.acp_env,
-        };
-        if text != *saved {
-            settings::set(cx, key, json!(text));
+        if profiles != saved_profiles {
+            let value = Value::Array(
+                profiles
+                    .iter()
+                    .map(|profile| {
+                        json!({
+                            "name": &profile.name,
+                            "command": &profile.command,
+                            "args": &profile.args,
+                            "env": &profile.env,
+                        })
+                    })
+                    .collect(),
+            );
+            settings::set(cx, "acp_profiles", value);
         }
+        if active != saved_active {
+            settings::set(cx, "acp_active", json!(active));
+        }
+    }
+
+    /// Saves a profile when one of its fields is confirmed or loses focus;
+    /// renaming the active profile moves the active label with it.
+    pub(super) fn commit_agent_profile(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(page) = &self.settings_page else {
+            return;
+        };
+        let Some(profile) = Self::read_acp_profiles(page, cx).get(index).cloned() else {
+            return;
+        };
+        let (saved_profiles, saved_active) = {
+            let current = Settings::get(cx);
+            (current.acp_profiles.clone(), current.acp_active.clone())
+        };
+        let was_active = saved_profiles
+            .iter()
+            .position(|profile| profile.label() == saved_active)
+            == Some(index);
+        let label = profile.label();
+        self.save_acp_settings(cx);
+        if was_active
+            && label != saved_active
+            && let Some(page) = self.settings_page.as_mut()
+        {
+            page.acp_active = label.clone();
+            settings::set(cx, "acp_active", json!(label));
+        }
+    }
+
+    /// Makes a profile the one new chats use.
+    pub(super) fn select_acp_profile(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(page) = &self.settings_page else {
+            return;
+        };
+        let Some(profile) = Self::read_acp_profiles(page, cx).get(index).cloned() else {
+            return;
+        };
+        if let Some(page) = self.settings_page.as_mut() {
+            page.acp_active = profile.label();
+        }
+        self.save_acp_settings(cx);
+        cx.notify();
+    }
+
+    /// Adds a profile, optionally making it active (the rpi preset does).
+    fn add_acp_profile(
+        &mut self,
+        profile: settings::AcpProfile,
+        select: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let fields = Self::new_acp_profile_fields(&profile, cx);
+        let Some(page) = self.settings_page.as_mut() else {
+            return;
+        };
+        let label = profile.label();
+        page.acp_profiles.push(fields);
+        if select || page.acp_active.is_empty() {
+            page.acp_active = label;
+        }
+        self.save_acp_settings(cx);
+        cx.notify();
+    }
+
+    /// Adds pi-rust's ACP profile, or selects it when it is already there.
+    pub(super) fn add_rpi_profile(&mut self, cx: &mut Context<Self>) {
+        let preset = settings::AcpProfile::rpi();
+        let label = preset.label();
+        let existing = self.settings_page.as_ref().and_then(|page| {
+            page.acp_profiles
+                .iter()
+                .position(|fields| fields.name.read(cx).text().trim() == label)
+        });
+        match existing {
+            Some(index) => self.select_acp_profile(index, cx),
+            None => self.add_acp_profile(preset, true, cx),
+        }
+    }
+
+    /// Adds an empty profile for someone to fill in.
+    pub(super) fn add_empty_acp_profile(&mut self, cx: &mut Context<Self>) {
+        self.add_acp_profile(
+            settings::AcpProfile {
+                name: String::new(),
+                command: String::new(),
+                args: String::new(),
+                env: String::new(),
+            },
+            false,
+            cx,
+        );
+    }
+
+    /// Removes a profile; the first remaining one becomes active when the
+    /// removed profile was, and a running test of it is cancelled.
+    pub(super) fn remove_acp_profile(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(page) = self.settings_page.as_mut() else {
+            return;
+        };
+        if index >= page.acp_profiles.len() {
+            return;
+        }
+        let removed = Self::read_acp_profiles(page, cx);
+        let Some(removed) = removed.get(index) else {
+            return;
+        };
+        let removed_label = removed.label();
+        if page.acp_test.profile() == Some(index) {
+            page.acp_test.cancel();
+        }
+        page.acp_profiles.remove(index);
+        page.acp_test = std::mem::replace(&mut page.acp_test, AcpTest::Idle).after_remove(index);
+        if page.acp_active == removed_label {
+            page.acp_active = Self::read_acp_profiles(page, cx)
+                .first()
+                .map(settings::AcpProfile::label)
+                .unwrap_or_default();
+        }
+        self.save_acp_settings(cx);
+        cx.notify();
     }
 
     /// Starts the ACP service off the UI thread and sends `initialize`. The
     /// page keeps repainting while the agent answers; every outcome (success,
     /// error, timeout, and closing the page) stops and reaps the child.
-    pub(super) fn test_acp_connection(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn test_acp_connection(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(page) = &self.settings_page else {
             return;
         };
@@ -603,10 +770,9 @@ impl HubView {
             return;
         }
         // Test what the fields show, even before they lose focus and save.
-        let mut profile_settings = Settings::get(cx).clone();
-        profile_settings.acp_command = page.acp_command.read(cx).text().to_string();
-        profile_settings.acp_args = page.acp_args.read(cx).text().to_string();
-        profile_settings.acp_env = page.acp_env.read(cx).text().to_string();
+        let Some(profile) = Self::read_acp_profiles(page, cx).get(index).cloned() else {
+            return;
+        };
         // The active project is where the agent would run a session; Test
         // connection uses the same directory so a profile-relative command
         // behaves as it will in a chat.
@@ -618,10 +784,11 @@ impl HubView {
             return;
         };
         let id = NEXT_ACP_TEST.fetch_add(1, Ordering::Relaxed);
-        let profile = match acp::ConnectionProfile::from_settings(&profile_settings, cwd) {
+        let profile = match acp::ConnectionProfile::from_profile(&profile, cwd) {
             Ok(profile) => profile,
             Err(message) => {
                 page.acp_test = AcpTest::Done {
+                    profile: index,
                     report: acp::TestReport {
                         result: Err(acp::TestError::Configuration(message)),
                         stderr_tail: String::new(),
@@ -634,6 +801,7 @@ impl HubView {
         let cancel = Arc::new(AtomicBool::new(false));
         page.acp_test = AcpTest::Running {
             id,
+            profile: index,
             cancel: cancel.clone(),
         };
         cx.notify();
@@ -653,7 +821,10 @@ impl HubView {
                 if !page.acp_test.is_running_id(id) {
                     return;
                 }
-                page.acp_test = AcpTest::Done { report };
+                page.acp_test = AcpTest::Done {
+                    profile: index,
+                    report,
+                };
                 cx.notify();
             })
             .ok();
@@ -691,20 +862,207 @@ impl HubView {
             .update(cx, |input, cx| input.set_text(label, cx));
     }
 
+    /// The ACP profiles: a card per service, with the active one marked. New
+    /// chats start the active profile, so the list is the whole choice.
+    fn render_acp_profiles(
+        &self,
+        page: &SettingsPage,
+        _current: &Settings,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors.clone();
+        let profiles = Self::read_acp_profiles(page, cx);
+        let labels: Vec<String> = profiles.iter().map(settings::AcpProfile::label).collect();
+        let mut cards = Vec::with_capacity(profiles.len());
+        for (index, profile) in profiles.iter().enumerate() {
+            let active = if page.acp_active.is_empty() {
+                index == 0
+            } else {
+                labels.get(index) == Some(&page.acp_active)
+            };
+            let input_box = |input: &Entity<TextInput>, cx: &mut Context<Self>| {
+                div()
+                    .w_full()
+                    .overflow_hidden()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.editor_background)
+                    .key_context(SETTINGS_FIELD_CONTEXT)
+                    .on_action(cx.listener(move |this, _: &crate::chat::Submit, _, cx| {
+                        this.commit_agent_profile(index, cx)
+                    }))
+                    .on_mouse_down_out(
+                        cx.listener(move |this, _, _, cx| this.commit_agent_profile(index, cx)),
+                    )
+                    .child(input.clone())
+                    .into_any_element()
+            };
+            let field = |title: &'static str, input: &Entity<TextInput>, cx: &mut Context<Self>| {
+                v_flex()
+                    .gap(px(4.))
+                    .child(
+                        Label::new(title)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .child(input_box(input, cx))
+            };
+            let title = match profile.name.trim() {
+                "" => "New profile",
+                name => name,
+            };
+            let chip = div()
+                .id(ElementId::Name(format!("acp-active-{index}").into()))
+                .flex_none()
+                .h(px(24.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .rounded(px(5.))
+                .border_1()
+                .border_color(if active {
+                    colors.border
+                } else {
+                    colors.border_variant
+                })
+                .bg(if active {
+                    colors.elevated_surface_background
+                } else {
+                    gpui::transparent_black()
+                })
+                .cursor_pointer()
+                .hover(|style| style.bg(colors.ghost_element_hover))
+                .on_click(cx.listener(move |this, _, _, cx| this.select_acp_profile(index, cx)))
+                .child(
+                    Label::new(if active { "Active" } else { "Use" })
+                        .size(LabelSize::XSmall)
+                        .color(if active { Color::Default } else { Color::Muted }),
+                );
+            let mut card = v_flex()
+                .id(ElementId::Name(format!("acp-profile-{index}").into()))
+                .w_full()
+                .gap(px(8.))
+                .p(px(12.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(if active {
+                    colors.border
+                } else {
+                    colors.border_variant
+                })
+                .bg(colors.element_background)
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().flex_1().min_w(px(0.)).child(
+                            Label::new(title).truncate().color(if active {
+                                Color::Default
+                            } else {
+                                Color::Muted
+                            }),
+                        ))
+                        .child(chip)
+                        .child(
+                            Button::new(format!("acp-remove-{index}"), "Remove").on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.remove_acp_profile(index, cx)
+                                }),
+                            ),
+                        ),
+                )
+                .child(field("Name", &page.acp_profiles[index].name, cx))
+                .child(field("Command", &page.acp_profiles[index].command, cx))
+                .child(field("Arguments", &page.acp_profiles[index].args, cx))
+                .child(field("Environment", &page.acp_profiles[index].env, cx));
+            if profile.command.trim().is_empty() {
+                card = card.child(
+                    Label::new("A command is required, like goose or rpi.")
+                        .size(LabelSize::XSmall)
+                        .color(Color::Error),
+                );
+            }
+            if let Err(error) = settings::parse_env(&profile.env) {
+                card = card.child(
+                    Label::new(format!("Environment: {error}"))
+                        .size(LabelSize::XSmall)
+                        .color(Color::Error),
+                );
+            }
+            let duplicated = !labels.is_empty()
+                && labels
+                    .iter()
+                    .enumerate()
+                    .any(|(other, label)| other != index && *label == labels[index]);
+            if duplicated {
+                card = card.child(
+                    Label::new("Profile labels must be unique: the name, or the command when the name is empty.")
+                        .size(LabelSize::XSmall)
+                        .color(Color::Error),
+                );
+            }
+            card = card.child(self.render_acp_test(index, &page.acp_test, cx));
+            cards.push(card.into_any_element());
+        }
+        let mut block = v_flex()
+            .w_full()
+            .gap(px(10.))
+            .py(px(12.))
+            .border_b_1()
+            .border_color(colors.border_variant)
+            .child(
+                Label::new("ACP profiles").size(LabelSize::Small).color(Color::Muted),
+            )
+            .child(
+                Label::new(
+                    "New chats start the profile marked Active. Each profile speaks the Agent Client Protocol over stdio; the rpi preset adds pi-rust (`rpi --acp`) with PI_CODING_AGENT_DIR prefilled.",
+                )
+                .size(LabelSize::Small)
+                .color(Color::Muted),
+            );
+        if profiles.is_empty() {
+            block = block.child(
+                Label::new("An ACP service needs at least one profile.")
+                    .size(LabelSize::XSmall)
+                    .color(Color::Error),
+            );
+        }
+        block
+            .children(cards)
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("acp-add-profile", "Add profile")
+                            .on_click(cx.listener(|this, _, _, cx| this.add_empty_acp_profile(cx))),
+                    )
+                    .child(
+                        Button::new("acp-add-rpi", "Add rpi preset")
+                            .style(ButtonStyle::Filled)
+                            .on_click(cx.listener(|this, _, _, cx| this.add_rpi_profile(cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// Test connection: the button, a spinner while the handshake runs, and
     /// the agent's summary or error with its stderr tail.
-    fn render_acp_test(&self, test: &AcpTest, cx: &mut Context<Self>) -> AnyElement {
+    fn render_acp_test(&self, index: usize, test: &AcpTest, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors.clone();
         let buffer_font = Settings::get(cx).buffer_font_family.clone();
         let buffer_size = Settings::get(cx).scaled(11.);
         let button = |label: &'static str, cx: &mut Context<Self>| {
-            Button::new("acp-test", label)
+            Button::new(format!("acp-test-{index}"), label)
                 .icon(IconName::Refresh)
-                .on_click(cx.listener(|this, _, _, cx| this.test_acp_connection(cx)))
+                .on_click(cx.listener(move |this, _, _, cx| this.test_acp_connection(index, cx)))
         };
         let mut column = v_flex().gap(px(6.)).max_w(px(420.));
         match test {
             AcpTest::Idle => {
+                column = column.child(button("Test connection", cx));
+            }
+            AcpTest::Running { profile, .. } if *profile != index => {
                 column = column.child(button("Test connection", cx));
             }
             AcpTest::Running { .. } => {
@@ -714,6 +1072,9 @@ impl HubView {
                         .child(Spinner::new().size(IconSize::XSmall))
                         .child(LoadingLabel::new("Connecting…").size(LabelSize::Small)),
                 );
+            }
+            AcpTest::Done { profile, .. } if *profile != index => {
+                column = column.child(button("Test connection", cx));
             }
             AcpTest::Done { report, .. } => {
                 column = column.child(button("Test again", cx));
@@ -1313,41 +1674,6 @@ impl HubView {
                 .into_any_element()
         };
 
-        // A field of the ACP profile: a single line, except the environment,
-        // which holds one KEY=VALUE per line.
-        let agent_field =
-            |key: &'static str, input: &Entity<TextInput>, width: f32, cx: &mut Context<Self>| {
-                div()
-                    .w(px(width))
-                    .overflow_hidden()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(colors.border)
-                    .bg(colors.editor_background)
-                    .key_context(SETTINGS_FIELD_CONTEXT)
-                    .on_action(cx.listener(move |this, _: &crate::chat::Submit, _, cx| {
-                        this.commit_agent_field(key, cx)
-                    }))
-                    .on_mouse_down_out(
-                        cx.listener(move |this, _, _, cx| this.commit_agent_field(key, cx)),
-                    )
-                    .child(input.clone())
-                    .into_any_element()
-            };
-        let with_agent_error = |control: AnyElement, error: Option<String>| {
-            v_flex()
-                .gap(px(4.))
-                .child(control)
-                .when_some(error, |this, error| {
-                    this.child(
-                        Label::new(error)
-                            .size(LabelSize::XSmall)
-                            .color(Color::Error),
-                    )
-                })
-                .into_any_element()
-        };
-
         let (section_title, section_description): (SharedString, SharedString) = match &section {
             SettingsSection::Providers => (
                 "Model providers".into(),
@@ -1386,48 +1712,13 @@ impl HubView {
             SettingsSection::Providers => rows.extend(self.render_providers(cx)),
             SettingsSection::Agent => {
                 let acp = current.agent_kind == settings::AGENT_ACP;
-                let command_error = (acp && current.acp_command.is_empty())
-                    .then(|| "An ACP service needs a command, like goose.".to_string());
-                let env_error = acp
-                    .then(|| settings::parse_env(&current.acp_env).err())
-                    .flatten();
                 rows.push(row(
                     "Agent".into(),
                     "Which agent new chats use. Changing it applies to chats opened from now on; chats that are already running keep their agent.".into(),
                     agent_kind_control,
                 ));
                 if acp {
-                    rows.push(row(
-                        "Name".into(),
-                        "The label shown for the agent in the app and in the chat header.".into(),
-                        agent_field("acp_name", &page.acp_name, 220., cx),
-                    ));
-                    rows.push(row(
-                        "Command".into(),
-                        "The executable to start; it speaks the Agent Client Protocol over stdio. A bare name is looked up in PATH and the usual install folders; use a full path for anything else.".into(),
-                        with_agent_error(
-                            agent_field("acp_command", &page.acp_command, 220., cx),
-                            command_error,
-                        ),
-                    ));
-                    rows.push(row(
-                        "Arguments".into(),
-                        "Arguments for the command, split on whitespace. There is no shell, so quotes and backslashes stay part of an argument.".into(),
-                        agent_field("acp_args", &page.acp_args, 220., cx),
-                    ));
-                    rows.push(row(
-                        "Environment".into(),
-                        "Extra environment variables for the agent, one KEY=VALUE per line.".into(),
-                        with_agent_error(
-                            agent_field("acp_env", &page.acp_env, 280., cx),
-                            env_error,
-                        ),
-                    ));
-                    rows.push(row(
-                        "Connection".into(),
-                        "Starts the command, sends the ACP initialize handshake and stops it again. This checks the protocol and the capabilities the agent reports; the agent's own config owns its providers and models.".into(),
-                        self.render_acp_test(&page.acp_test, cx),
-                    ));
+                    rows.push(self.render_acp_profiles(page, &current, cx));
                 }
             }
             SettingsSection::Appearance => {

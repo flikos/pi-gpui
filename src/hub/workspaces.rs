@@ -221,51 +221,61 @@ impl HubView {
     fn load_acp_sessions(&mut self, workspace: &Path, cx: &mut Context<Self>) {
         let path = workspace.to_path_buf();
         let settings = Settings::get(cx).clone();
-        let profile =
-            match acp::client::ConnectionProfile::from_settings(&settings, Some(path.clone())) {
-                Ok(profile) => profile,
-                Err(error) => {
-                    if let Some(entry) = self.entry_mut(&path) {
-                        entry.acp_sessions.clear();
-                        entry.acp_error = Some(error);
-                        entry.sessions_state = SessionsState::Loaded;
-                        entry.refreshing = false;
-                    }
-                    cx.notify();
-                    return;
-                }
+        let mut profiles = Vec::new();
+        let mut errors = Vec::new();
+        for profile in &settings.acp_profiles {
+            let agent = profile.label();
+            match acp::client::ConnectionProfile::from_profile(profile, Some(path.clone())) {
+                Ok(connection) => profiles.push((agent, connection)),
+                Err(error) => errors.push(format!("{agent}: {error}")),
+            }
+        }
+        if profiles.is_empty() {
+            let error = if errors.is_empty() {
+                "No ACP profiles are configured: add one in Settings, Agent.".to_string()
+            } else {
+                errors.join("; ")
             };
-        let agent = match settings.acp_name.trim() {
-            "" => profile.command.clone(),
-            name => name.to_string(),
-        };
+            if let Some(entry) = self.entry_mut(&path) {
+                entry.acp_sessions.clear();
+                entry.acp_error = Some(error);
+                entry.sessions_state = SessionsState::Loaded;
+                entry.refreshing = false;
+            }
+            cx.notify();
+            return;
+        }
         let listing = cx.background_spawn({
-            let agent = agent.clone();
             async move {
-                acp::sessions::list_sessions(&profile, &agent, SESSIONS_PER_WORKSPACE)
-                    .map_err(|error| format!("Could not list {agent} sessions: {error}"))
+                let mut sessions = Vec::new();
+                for (agent, profile) in profiles {
+                    match acp::sessions::list_sessions(&profile, &agent, SESSIONS_PER_WORKSPACE) {
+                        Ok(mut listed) => sessions.append(&mut listed),
+                        Err(error) => {
+                            errors.push(format!("Could not list {agent} sessions: {error}"))
+                        }
+                    }
+                }
+                sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+                sessions.truncate(SESSIONS_PER_WORKSPACE);
+                (sessions, errors)
             }
         });
         let task = cx.spawn(async move |this, cx| {
             let result = listing.await;
             this.update(cx, |this, cx| {
                 if let Some(entry) = this.entry_mut(&path) {
-                    match result {
-                        Ok(sessions) => {
-                            eprintln!(
-                                "pi-gpui: listed {} ACP session(s) in {}",
-                                sessions.len(),
-                                path.display()
-                            );
-                            entry.acp_sessions = sessions;
-                            entry.acp_error = None;
-                        }
-                        Err(error) => {
-                            eprintln!("pi-gpui: {error}");
-                            entry.acp_sessions.clear();
-                            entry.acp_error = Some(error);
-                        }
+                    let (sessions, errors) = result;
+                    eprintln!(
+                        "pi-gpui: listed {} ACP session(s) in {}",
+                        sessions.len(),
+                        path.display()
+                    );
+                    for error in &errors {
+                        eprintln!("pi-gpui: {error}");
                     }
+                    entry.acp_sessions = sessions;
+                    entry.acp_error = (!errors.is_empty()).then(|| errors.join("; "));
                     entry.sessions_state = SessionsState::Loaded;
                     entry.refreshing = false;
                     cx.notify();
@@ -430,8 +440,17 @@ impl HubView {
             _ if crate::agent::BackendProfile::choose(Settings::get(cx), session.as_ref())
                 .is_acp() =>
             {
+                let settings = Settings::get(cx);
+                let label = crate::agent::BackendProfile::choose(settings, session.as_ref())
+                    .label()
+                    .to_string();
+                let executable = settings
+                    .acp_profile(&label)
+                    .or_else(|| settings.active_acp_profile())
+                    .map(|profile| PathBuf::from(&profile.command))
+                    .unwrap_or_default();
                 pi::Installation {
-                    executable: PathBuf::from(&Settings::get(cx).acp_command),
+                    executable,
                     version: pi::MIN_PI,
                 }
             }

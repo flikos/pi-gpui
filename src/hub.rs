@@ -332,21 +332,35 @@ struct SettingsPage {
     chat_width: Entity<TextInput>,
     /// Text and number fields of plugin settings, by settings.json key.
     plugin_fields: std::collections::HashMap<String, Entity<TextInput>>,
-    /// The ACP profile fields, edited when the agent is an ACP service.
-    acp_name: Entity<TextInput>,
-    acp_command: Entity<TextInput>,
-    acp_args: Entity<TextInput>,
-    /// One `KEY=VALUE` per line.
-    acp_env: Entity<TextInput>,
+    /// The ACP profiles, in the order the page lists them.
+    acp_profiles: Vec<AcpProfileFields>,
+    /// The label of the profile new chats use.
+    acp_active: String,
     /// Test connection: idle, running, or its last outcome.
     acp_test: AcpTest,
+}
+
+/// The text fields of one ACP profile in the open Settings page.
+struct AcpProfileFields {
+    name: Entity<TextInput>,
+    command: Entity<TextInput>,
+    args: Entity<TextInput>,
+    /// One `KEY=VALUE` per line.
+    env: Entity<TextInput>,
 }
 
 /// The ACP Test connection as the settings page shows it.
 enum AcpTest {
     Idle,
-    Running { id: u64, cancel: Arc<AtomicBool> },
-    Done { report: acp::TestReport },
+    Running {
+        id: u64,
+        profile: usize,
+        cancel: Arc<AtomicBool>,
+    },
+    Done {
+        profile: usize,
+        report: acp::TestReport,
+    },
 }
 
 impl AcpTest {
@@ -356,6 +370,36 @@ impl AcpTest {
 
     fn is_running_id(&self, id: u64) -> bool {
         matches!(self, Self::Running { id: running, .. } if *running == id)
+    }
+
+    /// Which profile the running or finished test belongs to.
+    fn profile(&self) -> Option<usize> {
+        match self {
+            Self::Idle => None,
+            Self::Running { profile, .. } | Self::Done { profile, .. } => Some(*profile),
+        }
+    }
+
+    /// Keeps the outcome attached to its profile after one is removed.
+    fn after_remove(self, index: usize) -> Self {
+        match self {
+            Self::Running { profile, .. } if profile == index => Self::Idle,
+            Self::Running {
+                id,
+                profile,
+                cancel,
+            } if profile > index => Self::Running {
+                id,
+                profile: profile - 1,
+                cancel,
+            },
+            Self::Done { profile, .. } if profile == index => Self::Idle,
+            Self::Done { profile, report } if profile > index => Self::Done {
+                profile: profile - 1,
+                report,
+            },
+            other => other,
+        }
     }
 
     /// Tells the handshake thread to stop; it kills and reaps the agent.

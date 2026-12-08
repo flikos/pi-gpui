@@ -239,15 +239,40 @@ pub struct ConnectionProfile {
 }
 
 impl ConnectionProfile {
+    /// The profile new chats use.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn from_settings(settings: &Settings, cwd: Option<PathBuf>) -> Result<Self, String> {
-        let command = settings.acp_command.trim().to_string();
+        let profile = settings.active_acp_profile().ok_or_else(|| {
+            "No ACP profile is configured: add one in Settings, Agent.".to_string()
+        })?;
+        Self::from_profile(profile, cwd)
+    }
+
+    /// The profile a session was started with; a running chat keeps it even
+    /// when another profile becomes active.
+    pub fn from_settings_for(
+        settings: &Settings,
+        label: &str,
+        cwd: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let profile = settings
+            .acp_profile(label)
+            .ok_or_else(|| format!("The ACP profile `{label}` is no longer configured."))?;
+        Self::from_profile(profile, cwd)
+    }
+
+    pub fn from_profile(
+        profile: &settings::AcpProfile,
+        cwd: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let command = profile.command.trim().to_string();
         if command.is_empty() {
             return Err("An ACP service needs a command, like goose.".to_string());
         }
         Ok(Self {
             command,
-            args: settings::split_args(&settings.acp_args),
-            env: settings::parse_env(&settings.acp_env)
+            args: settings::split_args(&profile.args),
+            env: settings::parse_env(&profile.env)
                 .map_err(|error| format!("The environment has a problem: {error}"))?,
             cwd,
         })
@@ -577,9 +602,13 @@ mod tests {
         let settings = Settings::default();
         let profile = ConnectionProfile::from_settings(
             &Settings {
-                acp_command: "goose".into(),
-                acp_args: "acp --verbose".into(),
-                acp_env: "GOOSE_MODE=auto\nLOG=debug".into(),
+                acp_profiles: vec![crate::settings::AcpProfile {
+                    name: "goose".into(),
+                    command: "goose".into(),
+                    args: "acp --verbose".into(),
+                    env: "GOOSE_MODE=auto\nLOG=debug".into(),
+                }],
+                acp_active: "goose".into(),
                 ..settings
             },
             Some(PathBuf::from("/tmp")),
@@ -599,10 +628,33 @@ mod tests {
     #[test]
     fn an_empty_command_is_rejected_before_spawning() {
         let settings = Settings {
-            acp_command: "   ".into(),
+            acp_profiles: vec![crate::settings::AcpProfile {
+                name: "goose".into(),
+                command: "   ".into(),
+                args: "acp".into(),
+                env: String::new(),
+            }],
             ..Settings::default()
         };
         assert!(ConnectionProfile::from_settings(&settings, None).is_err());
+    }
+
+    #[test]
+    fn a_chat_finds_its_own_profile_by_label() {
+        let settings = Settings {
+            acp_profiles: vec![
+                crate::settings::AcpProfile::goose(),
+                crate::settings::AcpProfile::rpi(),
+            ],
+            acp_active: "rpi".into(),
+            ..Settings::default()
+        };
+        let active = ConnectionProfile::from_settings(&settings, None).unwrap();
+        assert_eq!(active.command, "rpi");
+        assert_eq!(active.args, ["--acp"]);
+        let goose = ConnectionProfile::from_settings_for(&settings, "goose", None).unwrap();
+        assert_eq!(goose.command, "goose");
+        assert!(ConnectionProfile::from_settings_for(&settings, "gone", None).is_err());
     }
 
     /// Run with `cargo test -- --ignored live_goose --nocapture`. It needs

@@ -185,10 +185,10 @@ impl BackendProfile {
 
 /// The agent label from Settings: the name, or the command when unnamed.
 fn acp_label(settings: &Settings) -> String {
-    match settings.acp_name.trim() {
-        "" => settings.acp_command.clone(),
-        name => name.to_string(),
-    }
+    settings
+        .active_acp_profile()
+        .map(settings::AcpProfile::label)
+        .unwrap_or_default()
 }
 
 /// Everything a spawn needs that is not the chat's own choice.
@@ -222,8 +222,9 @@ pub fn spawn_agent(profile: &BackendProfile, request: SpawnRequest<'_>) -> Resul
             )
         }),
         BackendProfile::Acp { label } => {
-            let connection = acp::client::ConnectionProfile::from_settings(
+            let connection = acp::client::ConnectionProfile::from_settings_for(
                 request.settings,
+                label,
                 Some(request.workspace.to_path_buf()),
             )
             .map_err(|error| format!("Could not start the ACP agent: {error}"))?;
@@ -374,7 +375,8 @@ mod tests {
     fn acp_settings() -> Settings {
         Settings {
             agent_kind: settings::AGENT_ACP.to_string(),
-            acp_name: "goose".to_string(),
+            acp_profiles: vec![settings::AcpProfile::goose()],
+            acp_active: "goose".to_string(),
             ..Settings::default()
         }
     }
@@ -394,8 +396,13 @@ mod tests {
 
         // An unnamed service falls back to its command.
         let unnamed = Settings {
-            acp_name: "  ".to_string(),
-            acp_command: "my-agent".to_string(),
+            acp_profiles: vec![settings::AcpProfile {
+                name: "  ".to_string(),
+                command: "my-agent".to_string(),
+                args: "acp".to_string(),
+                env: String::new(),
+            }],
+            acp_active: "my-agent".to_string(),
             ..acp_settings()
         };
         assert_eq!(

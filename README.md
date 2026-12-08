@@ -137,10 +137,10 @@ On Linux `⌘` is `Ctrl` and `⌥` is `Alt`, with one exception: compact is `Ctr
   "verbosity": "balanced",        // "everything" (every call open), "balanced" (one line per step) or "essentials" (conversation only)
   "open_in": "",                  // ⌘E: "zed", "cursor", "vscode", "sublime", "nova", "px0" (a code viewer), "files" or "terminal"; empty is the first editor found
   "agent_kind": "pi",             // "pi" or "acp": the backend new chats use
-  "acp_name": "goose",            // the agent's badge and notice label
-  "acp_command": "goose",         // the ACP service executable; a bare name is looked up in PATH and the usual install folders, otherwise give a full path
-  "acp_args": "acp",              // arguments, split on whitespace
-  "acp_env": "",                  // KEY=VALUE per line, added to the child's environment
+  "acp_profiles": [               // ACP services; new chats use acp_active
+    { "name": "goose", "command": "goose", "args": "acp", "env": "" }
+  ],
+  "acp_active": "goose",          // name of the profile new chats use
   "acp_cwd": "workspace"          // session/new working directory
 }
 ```
@@ -155,7 +155,7 @@ For goose, configure it once in a terminal — this is goose's own setup, Pi GPU
 goose configure
 ```
 
-Then Settings → Agent → `ACP service` with name `goose`, command `goose`, args `acp`, and press `Test connection`. New chats spawn `goose acp`; existing chats keep the agent they were started with, and switching back to `pi` does not interrupt them. `acp_env` adds `KEY=VALUE` lines to the child's environment, and `Test connection` reports the agent's version and capabilities.
+Then Settings → Agent → `ACP service`: the profile list has `goose` (command `goose`, args `acp`) with `Test connection` on each profile. `Add rpi preset` adds pi-rust's ACP profile (`rpi --acp`) with `PI_CODING_AGENT_DIR` prefilled; `Add profile` starts an empty one. The profile marked `Active` is what new chats spawn; existing chats keep the agent they were started with, and switching back to `pi` does not interrupt them. A profile's `env` adds `KEY=VALUE` lines to the child's environment, and `Test connection` reports the agent's version and capabilities.
 
 The agent's own config owns providers and API keys. The chat header shows the agent badge and, when the agent reports them, the open session's `provider/model` (read-only; switching stays in the agent's config). If the agent has no provider, the chat shows `<agent> needs a provider` with an `Authenticate` action: for goose it opens the terminal drawer and runs the command from goose's auth method (`goose configure`). Configure it there and press `Reconnect`; nothing runs hidden or outside the project's terminal.
 
