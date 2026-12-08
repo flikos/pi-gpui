@@ -5,7 +5,9 @@
 //! view. It draws above everything gpui draws, so the panel hides it while a
 //! menu, the palette or a dialog is open (see [`BrowserView::set_covered`]).
 
-use gpui::{Bounds, Context, Pixels, Render, SharedString, Window, canvas, px};
+#[cfg(target_os = "macos")]
+use gpui::{Bounds, Pixels, canvas};
+use gpui::{Context, Render, SharedString, Window, px};
 
 use crate::ui::prelude::*;
 
@@ -37,7 +39,7 @@ impl BrowserView {
             web.load_html(html);
         }
         #[cfg(not(target_os = "macos"))]
-        let _ = window;
+        let _ = (html, window);
         cx.notify();
     }
 
@@ -144,6 +146,8 @@ impl Render for BrowserView {
             .into_any_element();
         }
 
+        #[cfg(not(target_os = "macos"))]
+        let _ = window;
         let message = match &self.page {
             Some(_) => "This page cannot be shown here.",
             None => "Nothing to show yet.",

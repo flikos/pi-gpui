@@ -54,13 +54,16 @@ pub fn bind_keys(cx: &mut App) {
     // app's Ctrl shortcuts. Ctrl+J still toggles the drawer, Ctrl+K opens the
     // palette (as VS Code lets it through), Ctrl+V pastes.
     #[cfg(not(target_os = "macos"))]
-    cx.bind_keys(
-        ('a'..='z')
-            .filter(|letter| !matches!(letter, 'j' | 'k' | 'v'))
-            .map(|letter| {
-                KeyBinding::new(&format!("ctrl-{letter}"), gpui::NoAction, Some(KEY_CONTEXT))
-            }),
-    );
+    {
+        const SHELL_KEYS: [&str; 23] = [
+            "ctrl-a", "ctrl-b", "ctrl-c", "ctrl-d", "ctrl-e", "ctrl-f", "ctrl-g", "ctrl-h",
+            "ctrl-i", "ctrl-l", "ctrl-m", "ctrl-n", "ctrl-o", "ctrl-p", "ctrl-q", "ctrl-r",
+            "ctrl-s", "ctrl-t", "ctrl-u", "ctrl-w", "ctrl-x", "ctrl-y", "ctrl-z",
+        ];
+        cx.bind_keys(
+            SHELL_KEYS.map(|keys| KeyBinding::new(keys, gpui::NoAction, Some(KEY_CONTEXT))),
+        );
+    }
 }
 
 pub enum TerminalEvent {
